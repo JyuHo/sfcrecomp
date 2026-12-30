@@ -65,6 +65,19 @@ fn pattern_offset(pattern: u8, index: usize) -> u8 {
     }
 }
 
+/// Convertit le masque interne (bits 0..11 = B,Y,Select,Start,Up,Down,Left,
+/// Right,A,X,L,R) en mot 16 bits des registres auto $4218/$4219, où le
+/// premier bit transféré (B) occupe le bit 15.
+pub fn auto_joy_word(mask: u16) -> u16 {
+    let mut word = 0u16;
+    for bit in 0..12u16 {
+        if mask & (1 << bit) != 0 {
+            word |= 1 << (15 - bit);
+        }
+    }
+    word
+}
+
 /// Bus mémoire, PPU et contrôleurs matériels de la SNES.
 pub struct Bus {
     pub cart: Cartridge,
@@ -418,14 +431,17 @@ impl Bus {
 
     fn latch_joypads(&mut self) {
         // $4218/$4219 = JOY1L/H, $421A/$421B = JOY2L/H, ports 3-4 à zéro.
-        let j1 = self.joypad1;
-        let j2 = self.joypad2;
-        // Manette standard : octet bas = B,Y,Select,Start,Up,Down,Left,Right ;
-        // octet haut bits 0-3 = A,X,L,R et bits 4-7 = 0 (comme Mesen).
+        let j1 = auto_joy_word(self.joypad1);
+        let j2 = auto_joy_word(self.joypad2);
+        // Le transfert série auto (B,Y,Select,Start,Up,Down,Left,Right,A,X,L,R)
+        // place le premier bit dans le bit 15 du mot 16 bits :
+        //   $4219 (JOY1H) = B,Y,Select,Start,Up,Down,Left,Right
+        //   $4218 (JOY1L) = A,X,L,R,0,0,0,0 (bits 7..4 = A,X,L,R ; 3..0 = 0)
+        // (convention matérielle / Mesen : B=$8000, A=$0080, Down=$0400…).
         self.auto_joy[0] = (j1 & 0xFF) as u8;
-        self.auto_joy[1] = ((j1 >> 8) & 0x0F) as u8;
+        self.auto_joy[1] = (j1 >> 8) as u8;
         self.auto_joy[2] = (j2 & 0xFF) as u8;
-        self.auto_joy[3] = ((j2 >> 8) & 0x0F) as u8;
+        self.auto_joy[3] = (j2 >> 8) as u8;
         self.auto_joy[4..8].fill(0);
     }
 
@@ -1078,15 +1094,34 @@ mod tests {
     }
 
     #[test]
-    fn joypad_standard_high_nibble_is_zero() {
+    fn joypad_auto_read_word_layout_matches_hardware() {
+        // Bits matériels attendus pour le mot $4219:$4218 (B=15, Y=14,
+        // Select=13, Start=12, Up=11, Down=10, Left=9, Right=8, A=7, X=6,
+        // L=5, R=4 ; bits 3..0 = 0).
+        assert_eq!(auto_joy_word(0x0001), 0x8000); // B
+        assert_eq!(auto_joy_word(0x0002), 0x4000); // Y
+        assert_eq!(auto_joy_word(0x0004), 0x2000); // Select
+        assert_eq!(auto_joy_word(0x0008), 0x1000); // Start
+        assert_eq!(auto_joy_word(0x0010), 0x0800); // Up
+        assert_eq!(auto_joy_word(0x0020), 0x0400); // Down
+        assert_eq!(auto_joy_word(0x0040), 0x0200); // Left
+        assert_eq!(auto_joy_word(0x0080), 0x0100); // Right
+        assert_eq!(auto_joy_word(0x0100), 0x0080); // A
+        assert_eq!(auto_joy_word(0x0200), 0x0040); // X
+        assert_eq!(auto_joy_word(0x0400), 0x0020); // L
+        assert_eq!(auto_joy_word(0x0800), 0x0010); // R
+        assert_eq!(auto_joy_word(0x0FFF), 0xFFF0);
+        assert_eq!(auto_joy_word(0xF000), 0x0000);
+
         let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
-        bus.joypad1 = 0x0ABC;
-        bus.joypad2 = 0x0123;
+        bus.joypad1 = 0x0001; // B -> $4219 bit7
+        bus.joypad2 = 0x0100; // A -> $4218 bit7
         bus.latch_joypads();
-        assert_eq!(bus.auto_joy[0], 0xBC);
-        assert_eq!(bus.auto_joy[1], 0x0A);
-        assert_eq!(bus.auto_joy[2], 0x23);
-        assert_eq!(bus.auto_joy[3], 0x01);
+        assert_eq!(bus.auto_joy[0], 0x00);
+        assert_eq!(bus.auto_joy[1], 0x80);
+        assert_eq!(bus.auto_joy[2], 0x80);
+        assert_eq!(bus.auto_joy[3], 0x00);
+        assert_eq!(&bus.auto_joy[4..8], &[0u8; 4]);
         bus.joypad1 = 0;
         bus.joypad2 = 0;
         bus.latch_joypads();
