@@ -1,0 +1,11 @@
+[package]
+name = "sfcrecomp-core"
+description = "SNES hardware core (cartridge, bus, 65816, PPU, APU) for sfcrecomp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]

@@ -1,0 +1,16 @@
+[package]
+name = "sfcrecomp-cli"
+description = "Command-line interface for sfcrecomp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[[bin]]
+name = "sfcrecomp"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true

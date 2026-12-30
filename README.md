@@ -18,7 +18,42 @@ Recompilateur expérimental SNES (65816 → C11 portable) avec cœur matériel e
 
 ## Statut
 
-Le projet est en phase de conception — voir [docs/ROADMAP.md](docs/ROADMAP.md).
+**M0 terminé (2026-12-30)** — jalon actif : **M1** (cartouche, bus, interpréteur
+65816). Voir [docs/ROADMAP.md](docs/ROADMAP.md).
+
+## Structure
+
+```
+crates/sfcrecomp-core/   Cœur matériel Rust (cartouche, bus, 65816, PPU, APU)
+crates/sfcrecomp-cli/    Binaire `sfcrecomp` (clap) : run / recompile / test
+docs/ROADMAP.md          Jalons M0–M6, critères de sortie, risques
+docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
+docs/adr/                Décisions d'architecture (ADR 0001–0005)
+scripts/fetch-test-roms.sh   Télécharge les ROMs de test libres (tests/roms/, ignoré)
+tools/run-mesen-harness.sh   Harnais de hashes de frames via Mesen2 headless
+```
+
+## Démarrage
+
+```sh
+cargo test --workspace          # tests unitaires (aucune ROM requise)
+./scripts/fetch-test-roms.sh    # ROMs de test libres + échantillon 65816 (~28 Mo)
+./tools/run-mesen-harness.sh tests/roms/snes-test-roms/inidisp_brightness_delay.sfc 10
+```
+
+Le harnais Mesen2 exige MesenCE 2.2.1 (binaire local `~/Applications/Mesen2/Mesen`,
+surchargeable par `MESEN_BIN`) et un fichier `~/.config/MesenCE/settings.json`
+existant — détails dans [docs/TESTING.md](docs/TESTING.md).
+
+## Documentation
+
+- [Roadmap](docs/ROADMAP.md)
+- [Tests et validation](docs/TESTING.md)
+- ADR : [frontière Rust/C](docs/adr/0001-frontiere-rust-c-et-abi.md),
+  [temps et synchro](docs/adr/0002-modele-temporel-et-synchronisation.md),
+  [état et save states](docs/adr/0003-etat-et-save-states.md),
+  [génération de C](docs/adr/0004-generation-de-c.md),
+  [licence et zéro ROM](docs/adr/0005-licence-et-regle-zero-rom.md)
 
 ## Licence
 

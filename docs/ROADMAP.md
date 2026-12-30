@@ -38,9 +38,11 @@
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
 support au cas par cas.
 
+**Statut :** M0 terminé (2026-12-30) ; jalon actif : **M1**.
+
 ---
 
-## M0 — Fondations (1–2 semaines)
+## M0 — Fondations (1–2 semaines) — ✅ terminé le 2026-12-30
 
 **Objectif :** poser un cadre sain avant d'écrire du code d'émulation.
 
@@ -213,11 +215,19 @@ et sa validation contre la référence.
 | Scope creep « toute la ludothèque » | Paliers M0→M4 d'abord ; coprocesseurs en M6 uniquement après M4 |
 | Légalité | Aucune ROM/firmware/code généré dans le dépôt ; CI sur homebrew |
 
-## Premières étapes concrètes (2 semaines)
+## M0 — fait (2026-12-30)
 
-1. Créer le workspace Cargo et les 2 premières crates, `.gitignore` déjà en place.
-2. Rédiger les ADR 1 à 4.
-3. Installer/configurer Mesen2 et cloner les ROMs de test libres.
-4. Écrire le harnais de comparaison headless (interface commune Mesen2 / sfcrecomp).
-5. Mettre en place la CI GitHub Actions Linux + Windows.
-6. Attaquer M1 : chargeur de cartouche + bus + interpréteur 65816.
+- [x] Workspace Cargo : `sfcrecomp-core`, `sfcrecomp-cli` (`run`, `recompile`, `test` en stubs).
+- [x] ADR 0001–0005 rédigés (`docs/adr/`).
+- [x] MesenCE 2.2.1 installé et configuré en headless (`~/Applications/Mesen2/Mesen`), mode `--testrunner` validé.
+- [x] Harnais de hashes de frames : `tools/run-mesen-harness.sh` + `tools/mesen/hash_frames.lua` (FNV-1a 64, déterministe, testé sur ROM libre et ROM locale).
+- [x] ROMs de test libres : `scripts/fetch-test-roms.sh` (snes-test-roms v20210217, SingleStepTests 65816 échantillon) ; téléchargées dans `tests/roms/` (ignoré).
+- [x] CI GitHub Actions : fmt + clippy (Linux), tests Linux + Windows (MSVC).
+- [x] Stratégie de tests documentée dans `docs/TESTING.md`.
+
+## M1 — prochaine étape
+
+1. Chargeur de cartouche : header 512 octets, LoROM/HiROM, tailles/miroirs, SRAM, vecteurs.
+2. Bus mémoire + WRAM + registres I/O de base + mul/div + timers.
+3. Interpréteur 65816 complet et validé sur SingleStepTests 65816 (échantillon puis extension du script `fetch-test-roms.sh`).
+4. CLI `run --headless --frames N` fonctionnelle sur homebrew.

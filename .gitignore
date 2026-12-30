@@ -10,6 +10,10 @@
 *.bin
 !tests/fixtures/**/*.bin
 
+# ROMs de test libres téléchargées localement (voir docs/TESTING.md)
+/tests/roms/
+/tests/out/
+
 # Sorties de compilation / recompilation
 /build
 /out

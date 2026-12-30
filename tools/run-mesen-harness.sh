@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Lance Mesen2 en mode headless (--testrunner) sur une ROM et imprime les
+# hashes de frames au format du harnais sfcrecomp.
+#
+# Usage : tools/run-mesen-harness.sh <rom> [frames] [timeout_secondes]
+# Variables :
+#   MESEN_BIN   chemin du binaire Mesen (défaut : ~/Applications/Mesen2/Mesen)
+set -euo pipefail
+
+if [ "$#" -lt 1 ]; then
+  echo "Usage : $0 <rom> [frames=60] [timeout_secondes=60]" >&2
+  exit 2
+fi
+
+ROM="$1"
+FRAMES="${2:-60}"
+TIMEOUT="${3:-60}"
+MESEN_BIN="${MESEN_BIN:-$HOME/Applications/Mesen2/Mesen}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ ! -x "$MESEN_BIN" ]; then
+  echo "Mesen introuvable ou non exécutable : $MESEN_BIN" >&2
+  echo "Installer Mesen2 (MesenCE 2.2.1) ou définir MESEN_BIN." >&2
+  exit 1
+fi
+
+if ! [[ "$FRAMES" =~ ^[0-9]+$ ]] || [ "$FRAMES" -lt 1 ]; then
+  echo "frames doit être un entier >= 1" >&2
+  exit 2
+fi
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+sed "s/^local MAX_FRAMES = 60$/local MAX_FRAMES = ${FRAMES}/" \
+  "$SCRIPT_DIR/mesen/hash_frames.lua" > "$TMP_DIR/hash_frames.lua"
+
+"$MESEN_BIN" --testrunner --novideo --noaudio --noinput --enablestdout \
+  --timeout="$TIMEOUT" "$ROM" "$TMP_DIR/hash_frames.lua" 2>&1 \
+  | grep -E '^(HASH|DONE) ' || {
+    status=${PIPESTATUS[0]}
+    echo "Mesen a échoué (code $status) ou aucun hash produit." >&2
+    exit 1
+  }
