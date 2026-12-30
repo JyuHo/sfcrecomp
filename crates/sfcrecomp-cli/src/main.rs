@@ -20,16 +20,23 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Exécute une ROM avec l'interpréteur (M1 : headless ; M2 : SDL3).
+    /// Exécute une ROM avec l'interpréteur (headless ou fenêtre SDL3).
     Run {
         /// Chemin de la ROM (.sfc / .smc).
         rom: PathBuf,
         /// Désactive la vidéo, l'audio et les entrées (sortie texte).
         #[arg(long)]
         headless: bool,
-        /// Nombre de frames à exécuter avant de s'arrêter (headless).
-        #[arg(long, default_value_t = 60)]
-        frames: u32,
+        /// Nombre de frames à exécuter avant de s'arrêter (défaut headless : 60).
+        #[arg(long)]
+        frames: Option<u32>,
+        /// Émet les hashes de frames au format du harnais Mesen2
+        /// (`HASH <frame> <hex>` puis `DONE ...`).
+        #[arg(long)]
+        hash_frames: bool,
+        /// Écrit la dernière frame en RGB24 brut (256×239×3 octets).
+        #[arg(long)]
+        dump_frame: Option<PathBuf>,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -54,15 +61,22 @@ fn main() -> ExitCode {
             rom,
             headless,
             frames,
+            hash_frames,
+            dump_frame,
         } => {
-            if !headless {
-                eprintln!(
-                    "sfcrecomp: le frontend SDL3 sera disponible au jalon M2 ; \
-                     utilisez `--headless` pour exécuter la ROM sans affichage."
-                );
-                return ExitCode::from(2);
-            }
-            match run_headless(&rom, frames) {
+            let result = if headless {
+                run_headless(
+                    &rom,
+                    frames.unwrap_or(60),
+                    hash_frames,
+                    dump_frame.as_deref(),
+                )
+            } else if hash_frames || dump_frame.is_some() {
+                Err("--hash-frames et --dump-frame nécessitent --headless".to_string())
+            } else {
+                run_gui(&rom, frames.map(u64::from))
+            };
+            match result {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(msg) => {
                     eprintln!("sfcrecomp: {msg}");
@@ -83,8 +97,32 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_headless(rom: &std::path::Path, frames: u32) -> Result<(), String> {
-    let cart = Cartridge::from_file(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
+fn load_cartridge(rom: &std::path::Path) -> Result<Cartridge, String> {
+    Cartridge::from_file(rom).map_err(|e| format!("{}: {e}", rom.display()))
+}
+
+fn run_gui(rom: &std::path::Path, frames: Option<u64>) -> Result<(), String> {
+    let cart = load_cartridge(rom)?;
+    let title = if cart.title.is_empty() {
+        "sfcrecomp".to_string()
+    } else {
+        format!("sfcrecomp - {}", cart.title)
+    };
+    let mut snes = Snes::new(cart, None);
+    let mut frontend = sfcrecomp_frontend::Frontend::new(&title)?;
+    eprintln!(
+        "sfcrecomp: Échap pour quitter ; flèches = D-pad, Z/X = B/A, A/S = Y/X, C/Espace = L/R, Entrée = Start, Retour arrière = Select."
+    );
+    frontend.run(&mut snes, frames)
+}
+
+fn run_headless(
+    rom: &std::path::Path,
+    frames: u32,
+    hash_frames: bool,
+    dump_frame: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let cart = load_cartridge(rom)?;
     println!("ROM : {}", rom.display());
     println!(
         "Titre : {}",
@@ -113,16 +151,72 @@ fn run_headless(rom: &std::path::Path, frames: u32) -> Result<(), String> {
 
     let mut snes = Snes::new(cart, None);
     snes.reset();
-    snes.run_until_frames(frames as u64);
-
+    if hash_frames {
+        snes.bus.record_hashes = true;
+    }
+    let target = frames as u64;
+    while snes.bus.frames < target {
+        snes.step();
+        if snes.cpu.halt == sfcrecomp_core::cpu::HaltState::Stopped {
+            break;
+        }
+    }
+    let hashes = snes.bus.frame_hashes.clone();
+    let emitted = (target as usize).min(hashes.len());
+    if hash_frames {
+        for (i, h) in hashes.iter().take(emitted).enumerate() {
+            println!("HASH {} {:016x}", i + 1, h);
+        }
+        let (w, h) = snes.frame_dimensions();
+        println!(
+            "DONE frames={} cycles={} master={} width={} height={}",
+            emitted, snes.cpu.cycles, snes.bus.master_cycles, w, h
+        );
+    }
+    if let Some(path) = dump_frame {
+        let rgb = snes.frame_rgb();
+        std::fs::write(path, rgb).map_err(|e| format!("écriture {}: {e}", path.display()))?;
+        let (w, h) = snes.frame_dimensions();
+        println!("Frame écrite : {} ({}×{} RGB24)", path.display(), w, h);
+    }
+    let ppu = &snes.bus.ppu;
     println!(
-        "Exécuté : {} frame(s), {} cycles CPU, {} cycles master, PC={:04x}, PBR={:02x}, état={:?}",
+        "Exécuté : {} frame(s), {} cycles CPU, {} cycles master, PC={:04x}, PBR={:02x}, état={:?}\n\
+         PPU : INIDISP={:02x} BGMODE={:02x} TM={:02x} TS={:02x} OBSEL={:02x} SETINI={:02x} COLD={:02x?} CGWSEL={:02x} CGADSUB={:02x} LN={}/{} DOT={}",
         snes.frames(),
         snes.cpu.cycles,
         snes.bus.master_cycles,
         snes.cpu.state.pc,
         snes.cpu.state.pbr,
-        snes.cpu.halt
+        snes.cpu.halt,
+        ppu.inidisp,
+        ppu.bgmode,
+        ppu.tm,
+        ppu.ts,
+        ppu.obsel,
+        ppu.setini,
+        ppu.coldata,
+        ppu.cgwsel,
+        ppu.cgadsub,
+        snes.bus.v_line,
+        match snes.region {
+            sfcrecomp_core::Region::Ntsc => 262,
+            sfcrecomp_core::Region::Pal => 312,
+        },
+        snes.bus.h_dot
+    );
+    let apu = &snes.bus.apu;
+    println!(
+        "APU : running={} PC={:04x} IN={:02x?} OUT={:02x?} A={:02x} X={:02x} Y={:02x} SP={:02x} PSW={:02x}",
+        apu.is_running(),
+        apu.pc,
+        apu.in_port,
+        apu.out_port,
+        apu.a,
+        apu.x,
+        apu.y,
+        apu.sp,
+        apu.psw
     );
     Ok(())
 }
@@ -162,21 +256,25 @@ mod tests {
                 rom,
                 headless,
                 frames,
+                hash_frames,
+                dump_frame,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(headless);
-                assert_eq!(frames, 60);
+                assert_eq!(frames, Some(60));
+                assert!(!hash_frames);
+                assert!(dump_frame.is_none());
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
     }
 
     #[test]
-    fn run_default_frames_is_60() {
+    fn run_without_frames_is_none() {
         let cli = Cli::try_parse_from(["sfcrecomp", "run", "--headless", "rom.sfc"])
             .expect("arguments valides");
         match cli.command {
-            Command::Run { frames, .. } => assert_eq!(frames, 60),
+            Command::Run { frames, .. } => assert_eq!(frames, None),
             other => panic!("sous-commande inattendue : {other:?}"),
         }
     }

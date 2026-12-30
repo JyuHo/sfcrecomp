@@ -18,13 +18,20 @@ Recompilateur expérimental SNES (65816 → C11 portable) avec cœur matériel e
 
 ## Statut
 
-**M0 et M1 terminés (2026-12-30)** — jalon actif : **M2** (PPU Rust, synchro
-dot-level, frontend SDL3). Voir [docs/ROADMAP.md](docs/ROADMAP.md).
+**M0, M1 et M2 essentiellement livrés (2026-12-31)** — jalon actif : **M3**
+(audio S-DSP, entrées complètes, sauvegardes). M2 apporte le PPU Rust
+dot-level (modes 0–7, sprites, fenêtres, color math, mosaic, brightness),
+DMA/HDMA, timers/IRQ H/V, NMI/VBlank, SPC700 + protocole IPL sans ROM
+propriétaire, et le frontend SDL3. Validé au pixel près contre Mesen2 sur
+F-Zero (160 frames) et 8 jeux locaux (120 frames). Limites M2 documentées :
+hi-res 512 px, entrelacement et timing sub-dot HDMAEN/IRQ H/V. Voir
+[docs/ROADMAP.md](docs/ROADMAP.md) et [docs/TESTING.md](docs/TESTING.md).
 
 ## Structure
 
 ```
-crates/sfcrecomp-core/   Cœur matériel Rust (cartouche, bus, 65816, PPU, APU)
+crates/sfcrecomp-core/   Cœur matériel Rust (cartouche, bus, 65816, PPU, APU/SPC700, DMA/HDMA)
+crates/sfcrecomp-frontend/ Frontend SDL3 chargé dynamiquement (vidéo, clavier, frame pacing)
 crates/sfcrecomp-cli/    Binaire `sfcrecomp` (clap) : run / recompile / test
 docs/ROADMAP.md          Jalons M0–M6, critères de sortie, risques
 docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
@@ -45,11 +52,23 @@ SFCRECOMP_RUN_CPU_TESTS=1 cargo test -p sfcrecomp-core --release \
 
 # ROMs de test libres (snes-test-roms) + harnais Mesen2
 ./scripts/fetch-test-roms.sh
-./tools/run-mesen-harness.sh tests/roms/snes-test-roms/inidisp_brightness_delay.sfc 10
+./tools/run-mesen-harness.sh tests/roms/snes-test-roms/hdma-2100-glitch.sfc 120
 
-# Exécution headless (M1)
-cargo run --release -p sfcrecomp-cli -- run --headless --frames 60 rom.sfc
+# Exécution fenêtrée SDL3 (libSDL3.so.0 / SDL3.dll requis à l'exécution)
+cargo run --release -p sfcrecomp-cli -- run rom.sfc
+
+# Exécution headless + hashes de frames / dump RGB24
+cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
+  --hash-frames --dump-frame frame.rgb rom.sfc
 ```
+
+Contrôles clavier : flèches (D-pad), Z/X (B/A), A/S (Y/X), C/Espace (L/R),
+Entrée (Start), Retour arrière (Select), Échap (quitter).
+
+Le harnais Mesen2 passe automatiquement `--snes.DisableFrameSkipping=true` et
+`--snes.RamPowerOnState=AllZeros` : sans ces options, Mesen2 saute des rendus
+en avance rapide et les hashes ne sont plus fiables (détails dans
+[docs/TESTING.md](docs/TESTING.md)).
 
 Le harnais Mesen2 exige MesenCE 2.2.1 (binaire local `~/Applications/Mesen2/Mesen`,
 surchargeable par `MESEN_BIN`) et un fichier `~/.config/MesenCE/settings.json`

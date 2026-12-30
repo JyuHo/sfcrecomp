@@ -1,8 +1,1672 @@
-//! PPU SNES (S-PPU1 / S-PPU2).
+//! PPU SNES (S-PPU1 / S-PPU2) en Rust.
 //!
-//! Prévu au jalon M2 : rendu à la dot, modes BG 0–7, sprites, CGRAM/VRAM/OAM
-//! et latches, fenêtres, color math, mosaic, hi-res/pseudo-hi-res, interlace,
-//! overscan, brightness, NMI/VBlank, IRQ H/V, open bus.
-//!
-//! Le PPU vit dans Rust et rend un framebuffer RGB24 ; le frontend SDL3
-//! l'affiche. Le CPU rattrape le PPU à la dot avant chaque accès registre.
+//! Jalon M2 : registres, VRAM 64 Ko, CGRAM, OAM, rendu pixel par pixel
+//! (modes BG 0–7, sprites, fenêtres, color math, mosaic, mode 7, brightness,
+//! pseudo-hi-res/hi-res partiel) et framebuffer RGB24. Le timing fin (VBlank,
+//! HBlank, HDMA, IRQ H/V) est piloté par `Bus`, qui appelle `render_pixel` aux
+//! dots actifs et `prepare_line` au début de chaque ligne visible.
+
+use crate::Region;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct LayerPixel {
+    r: u8,
+    g: u8,
+    b: u8,
+    layer: u8,
+    rank: u8,
+    obj_palette: u8,
+}
+
+#[derive(Debug, Clone)]
+pub struct Ppu {
+    region: Region,
+
+    // Mémoires internes.
+    pub vram: Box<[u16; 0x8000]>,
+    pub cgram: [u16; 0x100],
+    pub oam: [u8; 544],
+
+    // Registres $2100-$2133.
+    pub inidisp: u8,
+    pub obsel: u8,
+    pub oamadd_l: u8,
+    pub oamadd_h: u8,
+    pub oam_internal: u16,
+    pub oam_latch: u8,
+    pub bgmode: u8,
+    pub mosaic: u8,
+    pub bgsc: [u8; 4],
+    pub bg_nba: [u8; 4],
+    pub bg_hofs: [u16; 4],
+    pub bg_vofs: [u16; 4],
+    pub scroll_ofs_latch: u8,
+    pub scroll_hofs_latch: u8,
+    pub vmain: u8,
+    pub vmadd: u16,
+    pub vram_latch: u16,
+    pub vram_write_latch: u8,
+    pub m7sel: u8,
+    pub m7_latch: u8,
+    pub m7: [i16; 4],
+    pub m7b_factor: i8,
+    pub mpy: i32,
+    pub m7x: i16,
+    pub m7y: i16,
+    pub m7hofs: i16,
+    pub m7vofs: i16,
+    m7_h_latch: i16,
+    m7_v_latch: i16,
+    pub cgadd: u16,
+    pub cgram_byte: bool,
+    pub cgram_latch: u8,
+    pub w12sel: u8,
+    pub w34sel: u8,
+    pub wobjsel: u8,
+    pub wh: [u8; 4],
+    pub wbglog: u8,
+    pub wobjlog: u8,
+    pub tm: u8,
+    pub ts: u8,
+    pub tmw: u8,
+    pub tsw: u8,
+    pub cgwsel: u8,
+    pub cgadsub: u8,
+    pub coldata: [u8; 3],
+    pub setini: u8,
+
+    // Compteurs/statuts.
+    pub vblank: bool,
+    pub field: bool,
+    pub slhv_latch: bool,
+    pub ophct: u16,
+    pub opvct: u16,
+    pub ophct_toggle: bool,
+    pub opvct_toggle: bool,
+    pub time_over: bool,
+    pub range_over: bool,
+
+    // Framebuffer RGB24.
+    fb: Vec<u8>,
+    pub width: usize,
+    pub height: usize,
+    pub visible_lines: usize,
+    pub row_offset: usize,
+    pub hires: bool,
+    sprite_row: Vec<u16>,
+    line_prepared: bool,
+    mosaic_counter: u8,
+    line_v: u16,
+}
+
+impl Ppu {
+    pub fn new(region: Region) -> Self {
+        let height = match region {
+            Region::Ntsc => 224,
+            Region::Pal => 239,
+        };
+        Self {
+            region,
+            vram: Box::new([0u16; 0x8000]),
+            cgram: [0u16; 0x100],
+            oam: [0u8; 544],
+            inidisp: 0x80,
+            obsel: 0,
+            oamadd_l: 0,
+            oamadd_h: 0,
+            oam_internal: 0,
+            oam_latch: 0,
+            bgmode: 0,
+            mosaic: 0,
+            bgsc: [0; 4],
+            bg_nba: [0; 4],
+            bg_hofs: [0; 4],
+            bg_vofs: [0; 4],
+            scroll_ofs_latch: 0,
+            scroll_hofs_latch: 0,
+            vmain: 0,
+            vmadd: 0,
+            vram_latch: 0,
+            vram_write_latch: 0,
+            m7sel: 0,
+            m7_latch: 0,
+            m7: [0; 4],
+            m7b_factor: 0,
+            mpy: 0,
+            m7x: 0,
+            m7y: 0,
+            m7hofs: 0,
+            m7vofs: 0,
+            m7_h_latch: 0,
+            m7_v_latch: 0,
+            cgadd: 0,
+            cgram_byte: false,
+            cgram_latch: 0,
+            w12sel: 0,
+            w34sel: 0,
+            wobjsel: 0,
+            wh: [0; 4],
+            wbglog: 0,
+            wobjlog: 0,
+            tm: 0,
+            ts: 0,
+            tmw: 0,
+            tsw: 0,
+            cgwsel: 0,
+            cgadsub: 0,
+            coldata: [0; 3],
+            setini: 0,
+            vblank: false,
+            field: false,
+            slhv_latch: false,
+            ophct: 0,
+            opvct: 0,
+            ophct_toggle: false,
+            opvct_toggle: false,
+            time_over: false,
+            range_over: false,
+            fb: vec![0u8; 256 * 239 * 3],
+            width: 256,
+            height: 239,
+            visible_lines: height,
+            row_offset: 7,
+            hires: false,
+            sprite_row: vec![0u16; 512],
+            line_prepared: false,
+            mosaic_counter: 0,
+            line_v: 0,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.vram.fill(0);
+        self.cgram.fill(0);
+        self.oam.fill(0);
+        self.inidisp = 0x80;
+        self.obsel = 0;
+        self.oamadd_l = 0;
+        self.oamadd_h = 0;
+        self.oam_internal = 0;
+        self.oam_latch = 0;
+        self.bgmode = 0;
+        self.mosaic = 0;
+        self.mosaic_counter = 0;
+        self.line_v = 0;
+        self.bgsc = [0; 4];
+        self.bg_nba = [0; 4];
+        self.bg_hofs = [0; 4];
+        self.bg_vofs = [0; 4];
+        self.scroll_ofs_latch = 0;
+        self.scroll_hofs_latch = 0;
+        self.vmain = 0;
+        self.vmadd = 0;
+        self.vram_latch = 0;
+        self.vram_write_latch = 0;
+        self.m7sel = 0;
+        self.m7_latch = 0;
+        self.m7 = [0; 4];
+        self.m7b_factor = 0;
+        self.mpy = 0;
+        self.m7x = 0;
+        self.m7y = 0;
+        self.m7hofs = 0;
+        self.m7vofs = 0;
+        self.m7_h_latch = 0;
+        self.m7_v_latch = 0;
+        self.cgadd = 0;
+        self.cgram_byte = false;
+        self.cgram_latch = 0;
+        self.w12sel = 0;
+        self.w34sel = 0;
+        self.wobjsel = 0;
+        self.wh = [0; 4];
+        self.wbglog = 0;
+        self.wobjlog = 0;
+        self.tm = 0;
+        self.ts = 0;
+        self.tmw = 0;
+        self.tsw = 0;
+        self.cgwsel = 0;
+        self.cgadsub = 0;
+        self.coldata = [0; 3];
+        self.setini = 0;
+        self.vblank = false;
+        self.field = false;
+        self.slhv_latch = false;
+        self.ophct_toggle = false;
+        self.opvct_toggle = false;
+        self.time_over = false;
+        self.range_over = false;
+        self.fb.fill(0);
+        self.line_prepared = false;
+    }
+
+    // ------------------------------------------------------- framebuffer
+
+    /// Prépare une frame : sortie 256×239 comme Mesen (zone active centrée
+    /// avec 7 lignes noires en haut et 8 en bas si l'overscan est désactivé ;
+    /// plein cadre 239 lignes si overscan activé).
+    pub fn begin_frame(&mut self, visible_lines: usize, overscan: bool) {
+        let mode = self.bgmode & 7;
+        let hires = (self.setini & 0x08) != 0 || mode == 5 || mode == 6;
+        self.hires = hires;
+        // Baseline M2 : rendu 256 px (hi-res à compléter si nécessaire).
+        self.width = 256;
+        self.height = 239;
+        self.visible_lines = visible_lines.min(239);
+        self.row_offset = if overscan { 0 } else { 7 };
+        self.time_over = false;
+        self.range_over = false;
+        self.line_prepared = false;
+        let bytes = self.width * self.height * 3;
+        if self.fb.len() < bytes {
+            self.fb.resize(256 * 239 * 3, 0);
+        }
+        self.fb[..bytes].fill(0);
+    }
+
+    pub fn frame_rgb(&self) -> &[u8] {
+        let bytes = self.width * self.height * 3;
+        &self.fb[..bytes]
+    }
+
+    /// Hash FNV-1a 64 canonique (protocole du harnais, voir docs/TESTING.md).
+    pub fn frame_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf29ce484222325;
+        let mut feed = |b: u8| {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        };
+        for &b in b"SFCF" {
+            feed(b);
+        }
+        for b in (self.width as u32).to_le_bytes() {
+            feed(b);
+        }
+        for b in (self.height as u32).to_le_bytes() {
+            feed(b);
+        }
+        for &b in self.frame_rgb() {
+            feed(b);
+        }
+        h
+    }
+
+    // ------------------------------------------------------------ VRAM
+
+    pub fn map_vram_addr(&self, addr: u16) -> u16 {
+        let a = addr & 0x7FFF;
+        match (self.vmain >> 2) & 3 {
+            0 => a,
+            1 => {
+                // 2bpp: rrrrrrrr YYYccccc -> rrrrrrrr cccccYYY
+                (a & 0xFF00) | ((a & 0x001F) << 3) | ((a & 0x00E0) >> 5)
+            }
+            2 => {
+                // 4bpp: rrrrrrrY YYcccccP -> rrrrrrrc ccccPYYY
+                (a & 0xFE00) | ((a & 0x003E) << 3) | ((a & 0x0001) << 3) | ((a >> 6) & 0x0007)
+            }
+            _ => {
+                // 8bpp: rrrrrrYY YcccccPP -> rrrrrrcc cccPPYYY
+                (a & 0xFC00) | ((a & 0x007C) << 3) | ((a & 0x0003) << 3) | ((a >> 7) & 0x0007)
+            }
+        }
+    }
+
+    fn vram_step(&self) -> u16 {
+        match self.vmain & 3 {
+            0 => 1,
+            1 => 32,
+            _ => 128,
+        }
+    }
+
+    fn vram_inc(&mut self) {
+        let step = self.vram_step();
+        self.vmadd = self.vmadd.wrapping_add(step);
+        let mapped = self.map_vram_addr(self.vmadd);
+        self.vram_latch = self.vram[mapped as usize];
+    }
+
+    fn vram_accessible(&self) -> bool {
+        self.inidisp & 0x80 != 0 || self.vblank
+    }
+
+    fn vram_read_word(&self, addr: u16) -> u16 {
+        self.vram[(addr & 0x7FFF) as usize]
+    }
+
+    // ------------------------------------------------------- registres
+
+    pub fn write_reg(&mut self, reg: u16, val: u8) {
+        match reg {
+            0x00 => self.inidisp = val,
+            0x01 => self.obsel = val,
+            0x02 => {
+                self.oamadd_l = val;
+                self.oam_internal = (self.oam_word_addr() & 0x1FF) << 1;
+            }
+            0x03 => {
+                self.oamadd_h = val;
+                self.oam_internal = (self.oam_word_addr() & 0x1FF) << 1;
+            }
+            0x04 => self.write_oamdata(val),
+            0x05 => self.bgmode = val,
+            0x06 => {
+                let old_enabled = self.mosaic & 0x0F != 0;
+                self.mosaic = val;
+                let new_enabled = val & 0x0F != 0;
+                if !old_enabled && new_enabled {
+                    // Mesen : si le mosaic est activé en cours de trame, le
+                    // bloc vertical courant démarre à la scanline courante.
+                    self.mosaic_counter = self.mosaic_size().saturating_add(1);
+                }
+            }
+            0x07..=0x0A => self.bgsc[(reg - 0x07) as usize] = val,
+            0x0B => {
+                self.bg_nba[0] = val & 0x0F;
+                self.bg_nba[1] = (val >> 4) & 0x0F;
+            }
+            0x0C => {
+                self.bg_nba[2] = val & 0x0F;
+                self.bg_nba[3] = (val >> 4) & 0x0F;
+            }
+            0x0D..=0x14 => self.write_scroll(reg, val),
+            0x15 => self.vmain = val,
+            0x16 => {
+                self.vmadd = (self.vmadd & 0xFF00) | val as u16;
+                self.vram_latch = self.vram[self.map_vram_addr(self.vmadd) as usize];
+            }
+            0x17 => {
+                self.vmadd = (self.vmadd & 0x00FF) | ((val as u16) << 8);
+                self.vram_latch = self.vram[self.map_vram_addr(self.vmadd) as usize];
+            }
+            0x18 => {
+                self.vram_write_latch = val;
+                let mapped = self.map_vram_addr(self.vmadd) as usize;
+                if self.vram_accessible() {
+                    self.vram[mapped] = (self.vram[mapped] & 0xFF00) | val as u16;
+                }
+                if self.vmain & 0x80 == 0 {
+                    self.vram_inc();
+                }
+            }
+            0x19 => {
+                let mapped = self.map_vram_addr(self.vmadd) as usize;
+                if self.vram_accessible() {
+                    self.vram[mapped] = (self.vram[mapped] & 0x00FF) | ((val as u16) << 8);
+                }
+                if self.vmain & 0x80 != 0 {
+                    self.vram_inc();
+                }
+            }
+            0x1A => self.m7sel = val,
+            0x1B..=0x20 => self.write_m7(reg, val),
+            0x21 => {
+                self.cgadd = val as u16;
+                self.cgram_byte = false;
+            }
+            0x22 => {
+                if !self.cgram_byte {
+                    self.cgram_latch = val;
+                    self.cgram_byte = true;
+                } else {
+                    self.cgram[(self.cgadd & 0xFF) as usize] =
+                        ((val as u16) << 8) | self.cgram_latch as u16;
+                    self.cgadd = (self.cgadd + 1) & 0xFF;
+                    self.cgram_byte = false;
+                }
+            }
+            0x23 => self.w12sel = val,
+            0x24 => self.w34sel = val,
+            0x25 => self.wobjsel = val,
+            0x26..=0x29 => self.wh[(reg - 0x26) as usize] = val,
+            0x2A => self.wbglog = val,
+            0x2B => self.wobjlog = val,
+            0x2C => self.tm = val,
+            0x2D => self.ts = val,
+            0x2E => self.tmw = val,
+            0x2F => self.tsw = val,
+            0x30 => self.cgwsel = val,
+            0x31 => self.cgadsub = val,
+            0x32 => {
+                let v = val & 0x1F;
+                if val & 0x20 != 0 {
+                    self.coldata[0] = v;
+                }
+                if val & 0x40 != 0 {
+                    self.coldata[1] = v;
+                }
+                if val & 0x80 != 0 {
+                    self.coldata[2] = v;
+                }
+            }
+            0x33 => {
+                let old_interlace = self.setini & 1;
+                self.setini = val;
+                if (val & 1) != 0 && old_interlace == 0 {
+                    self.field = false;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn oam_word_addr(&self) -> u16 {
+        ((self.oamadd_h as u16 & 1) << 8) | self.oamadd_l as u16
+    }
+
+    fn write_oamdata(&mut self, val: u8) {
+        if !(self.vram_accessible()) {
+            return;
+        }
+        let addr = self.oam_internal;
+        if addr < 0x200 {
+            if addr & 1 == 0 {
+                self.oam_latch = val;
+            } else {
+                let lo = (addr - 1) as usize;
+                if lo + 1 < 544 {
+                    self.oam[lo] = self.oam_latch;
+                    self.oam[lo + 1] = val;
+                }
+            }
+        } else {
+            // Table haute (512..543) : écriture octet par octet immédiate.
+            let i = addr as usize;
+            if i < 544 {
+                self.oam[i] = val;
+            }
+        }
+        self.oam_internal = (self.oam_internal + 1) & 0x3FF;
+    }
+
+    fn write_scroll(&mut self, reg: u16, val: u8) {
+        // $210D-$2114 : BG1..BG4 HOFS/VOFS (2 octets partagés).
+        if reg == 0x0D || reg == 0x0E {
+            // Adresses partagées avec M7HOFS/M7VOFS.
+            if reg == 0x0D {
+                self.m7hofs = ((val as i16) << 8) | (self.m7_latch as i16);
+            } else {
+                self.m7vofs = ((val as i16) << 8) | (self.m7_latch as i16);
+            }
+            self.m7_latch = val;
+        }
+        let is_h = (reg & 1) == 1;
+        let layer = ((reg - 0x0D) / 2) as usize;
+        if is_h {
+            let v = (val as u16) << 8
+                | (self.scroll_ofs_latch as u16 & !7)
+                | (self.scroll_hofs_latch as u16 & 7);
+            self.bg_hofs[layer] = v & 0x03FF;
+            self.scroll_ofs_latch = val;
+            self.scroll_hofs_latch = val;
+        } else {
+            let v = (val as u16) << 8 | self.scroll_ofs_latch as u16;
+            self.bg_vofs[layer] = v & 0x03FF;
+            self.scroll_ofs_latch = val;
+        }
+    }
+
+    fn write_m7(&mut self, reg: u16, val: u8) {
+        let v = ((val as i16) << 8) | self.m7_latch as i16;
+        self.m7_latch = val;
+        match reg {
+            0x1B => {
+                self.m7[0] = v;
+                self.update_mpy();
+            }
+            0x1C => {
+                self.m7[1] = v;
+                self.m7b_factor = val as i8;
+                self.update_mpy();
+            }
+            0x1D => self.m7[2] = v,
+            0x1E => self.m7[3] = v,
+            0x1F => self.m7x = v & 0x1FFF,
+            0x20 => self.m7y = v & 0x1FFF,
+            _ => {}
+        }
+    }
+
+    fn update_mpy(&mut self) {
+        self.mpy = (self.m7[0] as i32) * (self.m7b_factor as i32);
+    }
+
+    /// Lecture registres $2134-$213F (reg = adresse - $2100).
+    pub fn read_reg(&mut self, reg: u16, open_bus: u8) -> u8 {
+        match reg {
+            0x34 => (self.mpy & 0xFF) as u8,
+            0x35 => ((self.mpy >> 8) & 0xFF) as u8,
+            0x36 => ((self.mpy >> 16) & 0xFF) as u8,
+            0x37 => {
+                // SLHV : verrouille les compteurs H/V (via Bus qui fournit
+                // les valeurs courantes avant lecture).
+                self.slhv_latch = true;
+                open_bus
+            }
+            0x38 => {
+                if (self.oam_internal as usize) < 544 {
+                    let v = self.oam[self.oam_internal as usize];
+                    self.oam_internal = (self.oam_internal + 1) & 0x3FF;
+                    v
+                } else {
+                    self.oam_internal = (self.oam_internal + 1) & 0x3FF;
+                    0
+                }
+            }
+            0x39 => {
+                let v = self.vram_latch as u8;
+                if self.vmain & 0x80 == 0 {
+                    let mapped = self.map_vram_addr(self.vmadd) as usize;
+                    self.vram_latch = self.vram[mapped];
+                    self.vram_inc();
+                }
+                v
+            }
+            0x3A => {
+                let v = (self.vram_latch >> 8) as u8;
+                if self.vmain & 0x80 != 0 {
+                    let mapped = self.map_vram_addr(self.vmadd) as usize;
+                    self.vram_latch = self.vram[mapped];
+                    self.vram_inc();
+                }
+                v
+            }
+            0x3B => {
+                let w = self.cgram[(self.cgadd & 0xFF) as usize];
+                if !self.cgram_byte {
+                    self.cgram_byte = true;
+                    (w & 0xFF) as u8 | (open_bus & 0x80)
+                } else {
+                    self.cgram_byte = false;
+                    let hi = ((w >> 8) & 0x7F) as u8;
+                    self.cgadd = (self.cgadd + 1) & 0xFF;
+                    hi | (open_bus & 0x80)
+                }
+            }
+            0x3C => {
+                if !self.ophct_toggle {
+                    self.ophct_toggle = true;
+                    self.ophct as u8
+                } else {
+                    self.ophct_toggle = false;
+                    ((self.ophct >> 8) & 0x01) as u8 | (open_bus & 0xFE)
+                }
+            }
+            0x3D => {
+                if !self.opvct_toggle {
+                    self.opvct_toggle = true;
+                    self.opvct as u8
+                } else {
+                    self.opvct_toggle = false;
+                    ((self.opvct >> 8) & 0x01) as u8 | (open_bus & 0xFE)
+                }
+            }
+            0x3E => {
+                let mut v = 0x01u8; // version PPU1
+                if self.range_over {
+                    v |= 0x40;
+                }
+                if self.time_over {
+                    v |= 0x80;
+                }
+                v |= open_bus & 0x10;
+                v
+            }
+            0x3F => {
+                let mut v = 0x03u8; // version PPU2
+                if self.field {
+                    v |= 0x80;
+                }
+                if self.slhv_latch {
+                    v |= 0x40;
+                }
+                if matches!(self.region, Region::Pal) {
+                    v |= 0x10;
+                }
+                self.slhv_latch = false;
+                self.ophct_toggle = false;
+                self.opvct_toggle = false;
+                v
+            }
+            _ => open_bus,
+        }
+    }
+
+    /// Au début du VBlank, l'adresse OAM interne est réinitialisée à partir
+    /// de OAMADDR si l'écran n'est pas en blanking forcé (nécessaire à la
+    /// rotation de priorité OAM).
+    pub fn on_vblank_start(&mut self) {
+        if self.inidisp & 0x80 == 0 {
+            self.oam_internal = (self.oam_word_addr() & 0x1FF) << 1;
+        }
+    }
+
+    /// Met à jour les compteurs H/V verrouillés (appelé par le Bus sur $2137).
+    pub fn latch_counters(&mut self, h: u16, v: u16) {
+        self.ophct = h & 0x1FF;
+        self.opvct = v & 0x1FF;
+        self.slhv_latch = true;
+    }
+
+    // ------------------------------------------------------ rendu ligne
+
+    /// Prépare les données de sprites pour la ligne visible `v_line`
+    /// (1..=hauteur visible). `row` = v_line - 1.
+    fn mosaic_size(&self) -> u8 {
+        (self.mosaic >> 4) + 1
+    }
+
+    /// Fin de scanline (0..lignes visibles) : compteur vertical de mosaic.
+    pub fn finish_scanline(&mut self, v_line: u16) {
+        if v_line == 0 {
+            self.mosaic_counter = if self.mosaic & 0x0F != 0 {
+                self.mosaic_size().saturating_add(1)
+            } else {
+                0
+            };
+        }
+        if self.mosaic_counter != 0 {
+            self.mosaic_counter -= 1;
+            if self.mosaic & 0x0F != 0 && self.mosaic_counter == 0 {
+                self.mosaic_counter = self.mosaic_size();
+            }
+        }
+    }
+
+    pub fn prepare_line(&mut self, v_line: u16, _row: usize) {
+        self.line_prepared = true;
+        self.line_v = v_line;
+        self.m7_h_latch = self.m7hofs;
+        self.m7_v_latch = self.m7vofs;
+        self.sprite_row[..self.width].fill(0);
+        let row = v_line as i32 - 1;
+        let obsel = self.obsel;
+        let (base_small, base_large) = sprite_sizes(obsel >> 5);
+        let name_base: u16 = ((obsel & 0x07) as u16) << 13;
+        let name_sel: u16 = ((((obsel >> 3) & 0x03) as u16) + 1) << 12;
+
+        // Limite de 32 sprites par ligne, dans l'ordre d'évaluation OAM.
+        // Si la rotation de priorité OAM ($2103.7) est active, l'évaluation
+        // commence à l'index dérivé de l'adresse OAM interne (comme Mesen).
+        let rot_start = if self.oamadd_h & 0x80 != 0 {
+            ((self.oam_internal & 0x1FC) >> 2) as usize
+        } else {
+            0
+        };
+        let mut selected: [usize; 32] = [0; 32];
+        let mut count = 0usize;
+        for k in 0..128 {
+            let i = (rot_start + k) & 0x7F;
+            let x_raw = self.oam[i * 4] as u16;
+            let x_hi = (self.oam[512 + i / 4] >> ((i % 4) * 2)) & 1;
+            let x = if x_hi != 0 {
+                x_raw as i32 - 256
+            } else {
+                x_raw as i32
+            };
+            let y = self.oam[i * 4 + 1] as i32;
+            let size_sel = (self.oam[512 + i / 4] >> ((i % 4) * 2 + 1)) & 1;
+            let (w, h) = if size_sel == 0 {
+                base_small
+            } else {
+                base_large
+            };
+            let top = y;
+            if row < top || row >= top + h {
+                continue;
+            }
+            // Bug matériel : x = -256 compte dans la limite.
+            let _ = (x, w);
+            if count < 32 {
+                selected[count] = i;
+                count += 1;
+            } else {
+                self.time_over = true;
+                break;
+            }
+        }
+
+        // Limite de 34 slivers (8 pixels de large) par ligne, évaluée en
+        // ordre OAM inverse : les slivers des index OAM les plus petits sont
+        // éliminés en premier.
+        let mut kept_masks = [0u16; 32];
+        let mut sliver_count = 0u32;
+        for pos in (0..count).rev() {
+            let i = selected[pos];
+            let x_raw = self.oam[i * 4] as u16;
+            let x_hi = (self.oam[512 + i / 4] >> ((i % 4) * 2)) & 1;
+            let x = if x_hi != 0 {
+                x_raw as i32 - 256
+            } else {
+                x_raw as i32
+            };
+            let size_sel = (self.oam[512 + i / 4] >> ((i % 4) * 2 + 1)) & 1;
+            let (w, _h) = if size_sel == 0 {
+                base_small
+            } else {
+                base_large
+            };
+            let mut mask = 0u16;
+            let n_slivers = (w / 8).max(1);
+            let x_is_minus_256 = x == -256;
+            for k in 0..n_slivers {
+                let x0 = x + k * 8;
+                let onscreen = x0 + 7 >= 0 && x0 <= 255;
+                if (onscreen || x_is_minus_256) && sliver_count < 34 {
+                    sliver_count += 1;
+                    mask |= 1 << (k as u16);
+                }
+            }
+            kept_masks[pos] = mask;
+        }
+
+        // Rendu des sprites du plus grand index au plus petit : le plus petit
+        // index OAM reste au-dessus.
+        for pos in (0..count).rev() {
+            let i = selected[pos];
+            let keep = kept_masks[pos];
+            let x_raw = self.oam[i * 4] as u16;
+            let x_hi = (self.oam[512 + i / 4] >> ((i % 4) * 2)) & 1;
+            let x = if x_hi != 0 {
+                x_raw as i32 - 256
+            } else {
+                x_raw as i32
+            };
+            let y = self.oam[i * 4 + 1] as i32;
+            let size_sel = (self.oam[512 + i / 4] >> ((i % 4) * 2 + 1)) & 1;
+            let (w, h) = if size_sel == 0 {
+                base_small
+            } else {
+                base_large
+            };
+            let tile_lo = self.oam[i * 4 + 2] as u16;
+            let attr = self.oam[i * 4 + 3];
+            let tile_hi = (attr & 1) as u16;
+            let palette = (attr >> 1) & 7;
+            let prio = (attr >> 4) & 3;
+            let hflip = attr & 0x40 != 0;
+            let vflip = attr & 0x80 != 0;
+            let mut ry = row - y;
+            if vflip {
+                ry = h - 1 - ry;
+            }
+            let tile_page_base = if tile_hi != 0 {
+                name_base.wrapping_add(name_sel)
+            } else {
+                name_base
+            };
+            let tile9 = tile_lo; // 8 bits de tuile bas + page sélectionnée
+            for sx in 0..w {
+                let px = x + sx;
+                if !(0..256).contains(&px) {
+                    continue;
+                }
+                if keep & (1 << ((sx / 8) as u16)) == 0 {
+                    continue;
+                }
+                let mut cx = sx;
+                if hflip {
+                    cx = w - 1 - cx;
+                }
+                let tile_x = (cx / 8) as u16;
+                let tile_y = (ry / 8) as u16;
+                let tile_idx = (tile9 + tile_x + tile_y * 16) & 0xFF;
+                let word_base = tile_page_base.wrapping_add(tile_idx * 16);
+                let ly = (ry & 7) as u16;
+                let lx = (cx & 7) as u32;
+                let bit = 7 - lx;
+                let w0 = self.vram_read_word(word_base + ly);
+                let w1 = self.vram_read_word(word_base + 8 + ly);
+                let p0 = ((w0 >> bit) & 1) as u8;
+                let p1 = (((w0 >> 8) >> bit) & 1) as u8;
+                let p2 = ((w1 >> bit) & 1) as u8;
+                let p3 = (((w1 >> 8) >> bit) & 1) as u8;
+                let color = p0 | (p1 << 1) | (p2 << 2) | (p3 << 3);
+                if color != 0 {
+                    let packed = color as u16 | ((palette as u16) << 4) | ((prio as u16) << 7);
+                    self.sprite_row[px as usize] = packed;
+                }
+            }
+        }
+    }
+
+    fn cgram_rgb(&self, idx: u8) -> (u8, u8, u8) {
+        let c = self.cgram[idx as usize];
+        (
+            (c & 0x1F) as u8,
+            ((c >> 5) & 0x1F) as u8,
+            ((c >> 10) & 0x1F) as u8,
+        )
+    }
+
+    fn direct_color(pixel: u8, palette: u8, m7: bool) -> (u8, u8, u8) {
+        if m7 {
+            let r = (pixel & 0x07) << 2;
+            let g = ((pixel >> 3) & 0x07) << 2;
+            let b = ((pixel >> 6) & 0x03) << 3;
+            (r, g, b)
+        } else {
+            let r = ((pixel & 0x07) << 2) | ((palette & 1) << 1);
+            let g = (((pixel >> 3) & 0x07) << 2) | (palette & 2);
+            let b = (((pixel >> 6) & 0x03) << 3) | (palette & 4);
+            (r, g, b)
+        }
+    }
+
+    fn mode_rank(&self, layer: u8, prio_bit: u8) -> u8 {
+        let mode = self.bgmode & 7;
+        match mode {
+            0 => match (layer, prio_bit != 0) {
+                (0, true) => 115,
+                (0, false) => 100,
+                (1, true) => 110,
+                (1, false) => 95,
+                (2, true) => 85,
+                (2, false) => 70,
+                (3, true) => 80,
+                (3, false) => 65,
+                _ => 0,
+            },
+            1 => {
+                let bg3_hi = self.bgmode & 0x08 != 0;
+                match layer {
+                    0 => {
+                        if prio_bit != 0 {
+                            115
+                        } else {
+                            100
+                        }
+                    }
+                    1 => {
+                        if prio_bit != 0 {
+                            110
+                        } else {
+                            95
+                        }
+                    }
+                    2 => {
+                        if prio_bit != 0 {
+                            if bg3_hi { 125 } else { 85 }
+                        } else {
+                            70
+                        }
+                    }
+                    _ => 0,
+                }
+            }
+            2..=6 => match (layer, prio_bit != 0) {
+                (0, true) => 115,
+                (0, false) => 95,
+                (1, true) => 105,
+                (1, false) => 85,
+                _ => 0,
+            },
+            7 => {
+                let extbg = self.setini & 0x40 != 0;
+                match layer {
+                    0 => 95,
+                    1 => {
+                        if !extbg {
+                            0
+                        } else if prio_bit != 0 {
+                            105
+                        } else {
+                            85
+                        }
+                    }
+                    _ => 0,
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn obj_rank(&self, prio: u8) -> u8 {
+        let mode = self.bgmode & 7;
+        match mode {
+            0 => match prio {
+                3 => 120,
+                2 => 105,
+                1 => 90,
+                _ => 75,
+            },
+            1 => match prio {
+                3 => 120,
+                2 => 105,
+                1 => 90,
+                _ => 75,
+            },
+            7 => match prio {
+                3 => 120,
+                2 => 110,
+                1 => 100,
+                _ => 90,
+            },
+            _ => match prio {
+                3 => 120,
+                2 => 110,
+                1 => 100,
+                _ => 90,
+            },
+        }
+    }
+
+    fn sample_bg(&self, layer: usize, x: u16, row: usize) -> Option<LayerPixel> {
+        let mode = self.bgmode & 7;
+        if mode == 7 {
+            return self.sample_mode7(layer, x, row);
+        }
+        let bpp = match (mode, layer) {
+            (0, 0..=3) => 2,
+            (1, 0 | 1) => 4,
+            (1, 2) => 2,
+            (2, 0 | 1) => 4,
+            (3, 0) => 8,
+            (3, 1) => 4,
+            (4, 0) => 8,
+            (4, 1) => 2,
+            (5, 0) => 4,
+            (5, 1) => 2,
+            (6, 0) => 4,
+            _ => return None,
+        };
+        // Modes 5/6 : largeur de tuile 16 px forcée.
+        let mut tile16 = self.bgmode & (0x10 << layer) != 0;
+        if mode == 5 || mode == 6 {
+            tile16 = true; // 16x8 ou 16x16
+        }
+        // Hi-res : en modes 5/6, la largeur de sortie est doublée.
+        // x est l'indice de pixel basse résolution 0..255 ; on projette en
+        // haute résolution (512) en doublant l'échantillon horizontal.
+        let (sample_x, _is_hires) = if self.hires && (mode == 5 || mode == 6) {
+            (x as u32 * 2, true)
+        } else if self.hires {
+            // Pseudo-hi-res : main sur colonnes paires, sub sur impaires ;
+            // géré au niveau compositeur via screen pair. Ici on rend la
+            // résolution native.
+            (x as u32, false)
+        } else {
+            (x as u32, false)
+        };
+
+        let hofs = self.bg_hofs[layer] as u32;
+        let vofs = self.bg_vofs[layer] as u32;
+        let mosaic_en = (self.mosaic & (1 << layer)) != 0;
+        let mosaic_size = self.mosaic_size() as u32;
+        let sx_screen = if mosaic_en && self.hires && (mode == 5 || mode == 6) {
+            let hs = sample_x / 2;
+            let m = (hs / mosaic_size) * mosaic_size;
+            m * 2 + (sample_x & 1)
+        } else if mosaic_en {
+            (sample_x / mosaic_size) * mosaic_size
+        } else {
+            sample_x
+        };
+        // Ligne source verticale : Mesen conserve la scanline du début du
+        // bloc de mosaic (compteur global `mosaic_counter`).
+        let sy = if mosaic_en {
+            let real_y = self.line_v as i32 - (mosaic_size as i32 - self.mosaic_counter as i32);
+            real_y.max(0) as u32
+        } else {
+            row as u32 + 1 // ligne 0 cachée
+        };
+
+        let tile_px: u32 = if tile16 { 16 } else { 8 };
+        let bgsc = self.bgsc[layer];
+        let h_screens = if bgsc & 1 != 0 { 2 } else { 1 };
+        let v_screens = if bgsc & 2 != 0 { 2 } else { 1 };
+        let map_w_px = h_screens * 32 * tile_px;
+        let map_h_px = v_screens * 32 * tile_px;
+
+        let scroll_x = (hofs + sx_screen) & (map_w_px - 1);
+        let scroll_y = (vofs + sy) & (map_h_px - 1);
+        let mut map_x = scroll_x;
+        let mut map_y = scroll_y;
+
+        // Offset-per-tile (modes 2, 4, 6) : approximation fidèle pour BG1/BG2.
+        if (mode == 2 || mode == 4 || mode == 6) && layer < 2 {
+            let tile_col = (hofs + sx_screen) / 8;
+            let first_col = hofs / 8;
+            if tile_col > first_col && tile_col - first_col <= 32 {
+                let entry_idx = tile_col - first_col - 1;
+                let opt_sel = bgsc & 3;
+                let _ = opt_sel;
+                let bg3_sc = self.bgsc[2];
+                let bg3_h_screens = if bg3_sc & 1 != 0 { 2 } else { 1 };
+                let bg3_v_screens = if bg3_sc & 2 != 0 { 2 } else { 1 };
+                let bg3_hofs = self.bg_hofs[2] as u32;
+                let bg3_vofs = self.bg_vofs[2] as u32;
+                let col3 = ((bg3_hofs / 8) + entry_idx) & (bg3_h_screens * 32 - 1);
+                let base3 = ((bg3_sc >> 2) as u16) << 10;
+                let opt_tile16 = mode == 6 || (mode != 4 && mode != 6 && (self.bgmode & 0x40) != 0);
+                let row3 = bg3_vofs / 8;
+                let entry_h =
+                    self.fetch_tilemap_entry(base3, col3, row3, bg3_h_screens, bg3_v_screens)?;
+                let row3_v = if mode == 4 {
+                    row3 + 1
+                } else {
+                    (bg3_vofs + 8) / 8
+                };
+                let entry_v =
+                    self.fetch_tilemap_entry(base3, col3, row3_v, bg3_h_screens, bg3_v_screens)?;
+                let _ = opt_tile16;
+                let override_layer = if layer == 0 { 0x2000 } else { 0x4000 };
+                if entry_h & override_layer != 0 {
+                    let new_h = (entry_h & 0x3FF) as u32;
+                    // Seuls les bits >= 3 remplacent HOFS.
+                    map_x = (new_h & !7) | ((hofs + sx_screen) & 7);
+                }
+                if mode == 4 {
+                    if entry_v & 0x8000 == 0 && entry_v & override_layer != 0 {
+                        map_y = (entry_v & 0x3FF) as u32;
+                    } else if entry_v & 0x8000 != 0 && entry_v & override_layer != 0 {
+                        map_x = ((entry_v & 0x3FF) as u32 & !7) | ((hofs + sx_screen) & 7);
+                    }
+                } else if entry_v & override_layer != 0 {
+                    map_y = (entry_v & 0x3FF) as u32;
+                }
+                let _ = (bg3_h_screens, bg3_v_screens);
+            }
+        }
+
+        let tx = (map_x / tile_px) & (h_screens * 32 - 1);
+        let ty = (map_y / tile_px) & (v_screens * 32 - 1);
+        let mut in_x = map_x % tile_px;
+        let mut in_y = map_y % tile_px;
+
+        let base_words = ((bgsc >> 2) as u16) << 10;
+        let screen = ((tx >= 32) as u16) | (((ty >= 32) as u16) << 1);
+        let local_tx = tx & 31;
+        let local_ty = ty & 31;
+        let entry_addr = base_words
+            .wrapping_add(screen * 0x400)
+            .wrapping_add(local_ty as u16 * 32)
+            .wrapping_add(local_tx as u16);
+        let entry = self.vram_read_word(entry_addr);
+        let mut tile = entry & 0x3FF;
+        let palette = ((entry >> 10) & 7) as u8;
+        let prio = ((entry >> 13) & 1) as u8;
+        let hflip = entry & 0x4000 != 0;
+        let vflip = entry & 0x8000 != 0;
+
+        if tile16 {
+            if hflip {
+                in_x = 15 - in_x;
+            }
+            if vflip {
+                in_y = 15 - in_y;
+            }
+            let sub_x = in_x / 8;
+            let sub_y = in_y / 8;
+            tile = (tile + sub_x as u16 + sub_y as u16 * 16) & 0x3FF;
+            in_x &= 7;
+            in_y &= 7;
+            let bit = 7 - in_x;
+            let row_w = in_y as u16;
+            let chr_base = (self.bg_nba[layer] as u16) << 12;
+            let color = self.fetch_tile_pixel(chr_base, tile, bpp, row_w, bit)?;
+            return self.bg_pixel_to_layer(mode, layer, color, palette, prio);
+        }
+        let row_w = if vflip { 7 - in_y } else { in_y } as u16;
+        let bit = if hflip { in_x } else { 7 - in_x };
+        let chr_base = (self.bg_nba[layer] as u16) << 12;
+        let color = self.fetch_tile_pixel(chr_base, tile, bpp, row_w, bit)?;
+        self.bg_pixel_to_layer(mode, layer, color, palette, prio)
+    }
+
+    fn fetch_tilemap_entry(
+        &self,
+        base_words: u16,
+        col: u32,
+        row: u32,
+        h_screens: u32,
+        v_screens: u32,
+    ) -> Option<u16> {
+        let tx = col & (h_screens * 32 - 1);
+        let ty = row & (v_screens * 32 - 1);
+        let screen = ((tx >= 32) as u16) | (((ty >= 32) as u16) << 1);
+        let addr = base_words
+            .wrapping_add(screen * 0x400)
+            .wrapping_add((ty & 31) as u16 * 32)
+            .wrapping_add((tx & 31) as u16);
+        Some(self.vram_read_word(addr))
+    }
+
+    /// Lit un pixel 2/4/8 bpp dans une tuile. Retourne None si transparent.
+    fn fetch_tile_pixel(
+        &self,
+        chr_base: u16,
+        tile: u16,
+        bpp: u8,
+        row: u16,
+        bit: u32,
+    ) -> Option<u8> {
+        let words_per_tile: u16 = match bpp {
+            2 => 8,
+            4 => 16,
+            _ => 32,
+        };
+        let base = chr_base.wrapping_add(tile.wrapping_mul(words_per_tile));
+        let rowoff = row & 7;
+        let mut color = 0u8;
+        let groups = match bpp {
+            2 => 1,
+            4 => 2,
+            _ => 4,
+        };
+        for g in 0..groups {
+            let w = self.vram_read_word(base.wrapping_add(g * 8 + rowoff));
+            let p0 = ((w as u32 >> bit) & 1) as u8;
+            let p1 = (((w >> 8) as u32 >> bit) & 1) as u8;
+            color |= (p0 | (p1 << 1)) << (g * 2);
+        }
+        if color == 0 { None } else { Some(color) }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bg_pixel_to_layer(
+        &self,
+        mode: u8,
+        layer: usize,
+        color: u8,
+        palette: u8,
+        prio: u8,
+    ) -> Option<LayerPixel> {
+        if color == 0 {
+            return None;
+        }
+        let bpp = match (mode, layer) {
+            (0, 0..=3) => 2,
+            (1, 0 | 1) => 4,
+            (1, 2) => 2,
+            (2, 0 | 1) => 4,
+            (3, 0) => 8,
+            (3, 1) => 4,
+            (4, 0) => 8,
+            (4, 1) => 2,
+            (5, 0) => 4,
+            (5, 1) => 2,
+            (6, 0) => 4,
+            _ => return None,
+        };
+        let (r, g, b) = if bpp == 8 {
+            if self.cgwsel & 1 != 0 && (mode == 3 || mode == 4) {
+                Self::direct_color(color, palette, false)
+            } else {
+                self.cgram_rgb(color)
+            }
+        } else if bpp == 4 {
+            let idx = palette as usize * 16 + color as usize;
+            self.cgram_rgb(idx as u8)
+        } else {
+            let base = if mode == 0 { layer * 32 } else { 0 };
+            let idx = base + palette as usize * 4 + color as usize;
+            self.cgram_rgb(idx as u8)
+        };
+        let rank = self.mode_rank(layer as u8, prio);
+        Some(LayerPixel {
+            r,
+            g,
+            b,
+            layer: layer as u8,
+            rank,
+            obj_palette: 0,
+        })
+    }
+
+    fn sample_mode7(&self, layer: usize, x: u16, row: usize) -> Option<LayerPixel> {
+        let extbg = self.setini & 0x40 != 0;
+        if layer == 1 && !extbg {
+            return None;
+        }
+        if layer > 1 {
+            return None;
+        }
+        if (self.bgmode & 7) != 7 {
+            return None;
+        }
+        let sign13 = |v: i16| -> i32 {
+            let x = (v as i32) & 0x1FFF;
+            if x & 0x1000 != 0 { x - 0x2000 } else { x }
+        };
+        let clip = |v: i32| -> i32 {
+            if v & 0x2000 != 0 {
+                v | !0x3FF
+            } else {
+                v & 0x3FF
+            }
+        };
+        let hscroll = sign13(self.m7_h_latch);
+        let vscroll = sign13(self.m7_v_latch);
+        let cx = sign13(self.m7x);
+        let cy = sign13(self.m7y);
+        let a = self.m7[0] as i32;
+        let b = self.m7[1] as i32;
+        let c = self.m7[2] as i32;
+        let d = self.m7[3] as i32;
+        let vflip = self.m7sel & 2 != 0;
+        let hflip = self.m7sel & 1 != 0;
+        let scanline = row as i32 + 1;
+        let mut real_y = if vflip { 255 - scanline } else { scanline };
+        // Mosaic (vertical) sur le scanline réel.
+        if self.mosaic >> 4 != 0 && (self.mosaic & 0x80) == 0 {
+            // pas de mosaic mode7 ici
+        }
+        let _ = &mut real_y;
+        let dx = clip(hscroll - cx);
+        let dy = clip(vscroll - cy);
+        let x_value0 = (a.wrapping_mul(dx) & !63)
+            .wrapping_add(b.wrapping_mul(real_y) & !63)
+            .wrapping_add(b.wrapping_mul(dy) & !63)
+            .wrapping_add(cx << 8);
+        let y_value0 = (c.wrapping_mul(dx) & !63)
+            .wrapping_add(d.wrapping_mul(real_y) & !63)
+            .wrapping_add(d.wrapping_mul(dy) & !63)
+            .wrapping_add(cy << 8);
+        let (mut x_step, mut y_step) = (a, c);
+        let mut x_value = x_value0;
+        let mut y_value = y_value0;
+        if hflip {
+            x_value = x_value.wrapping_add(x_step.wrapping_mul(255));
+            y_value = y_value.wrapping_add(y_step.wrapping_mul(255));
+            x_step = -x_step;
+            y_step = -y_step;
+        }
+        let xi = x as i32;
+        x_value = x_value.wrapping_add(x_step.wrapping_mul(xi));
+        y_value = y_value.wrapping_add(y_step.wrapping_mul(xi));
+        let mut tx = x_value >> 8;
+        let mut ty = y_value >> 8;
+        let large_map = self.m7sel & 0x80 != 0;
+        let pixel: u8;
+        if !large_map {
+            tx &= 0x3FF;
+            ty &= 0x3FF;
+            pixel = self.mode7_texel(tx, ty);
+        } else if !(0..=0x3FF).contains(&tx) || !(0..=0x3FF).contains(&ty) {
+            if self.m7sel & 0x40 != 0 {
+                let px = tx.rem_euclid(8) as u16;
+                let py = ty.rem_euclid(8) as u16;
+                let w = self.vram_read_word(py * 8 + px);
+                pixel = (w >> 8) as u8;
+            } else {
+                return None;
+            }
+        } else {
+            pixel = self.mode7_texel(tx, ty);
+        }
+        if pixel == 0 {
+            return None;
+        }
+        let (color_idx, rank) = if layer == 0 {
+            (pixel, self.mode_rank(0, 0))
+        } else {
+            let col = pixel & 0x7F;
+            if col == 0 {
+                return None;
+            }
+            let prio_bit = if pixel & 0x80 != 0 { 1 } else { 0 };
+            (col, self.mode_rank(1, prio_bit))
+        };
+        let (r, g, b) = if layer == 0 && (self.cgwsel & 1 != 0) {
+            Self::direct_color(pixel, 0, true)
+        } else {
+            self.cgram_rgb(color_idx)
+        };
+        Some(LayerPixel {
+            r,
+            g,
+            b,
+            layer: layer as u8,
+            rank,
+            obj_palette: 0,
+        })
+    }
+
+    fn mode7_texel(&self, tx: i32, ty: i32) -> u8 {
+        let tx = tx as u32 & 0x3FF;
+        let ty = ty as u32 & 0x3FF;
+        let tile_x = tx >> 3;
+        let tile_y = ty >> 3;
+        let map_word = tile_y * 128 + tile_x;
+        let tile = self.vram[(map_word & 0x3FFF) as usize] as u8;
+        let px = (tx & 7) as u16;
+        let py = (ty & 7) as u16;
+        let word = (tile as u16) * 64 + py * 8 + px;
+        (self.vram[(word & 0x7FFF) as usize] >> 8) as u8
+    }
+
+    // --------------------------------------------------- fenêtres / couleurs
+
+    fn window_inside(&self, x: u16, win: usize) -> bool {
+        let left = self.wh[win * 2] as u16;
+        let right = self.wh[win * 2 + 1] as u16;
+        left <= x && x <= right
+    }
+
+    /// Masque de fenêtre (1 = cacher) pour un groupe de 4 bits et une logique.
+    fn window_mask(&self, x: u16, group: u8, logic: u8) -> bool {
+        let en1 = group & 0x02 != 0;
+        let inv1 = group & 0x01 != 0;
+        let en2 = group & 0x08 != 0;
+        let inv2 = group & 0x04 != 0;
+        let v1 = if en1 {
+            self.window_inside(x, 0) ^ inv1
+        } else {
+            false
+        };
+        let v2 = if en2 {
+            self.window_inside(x, 1) ^ inv2
+        } else {
+            false
+        };
+        match (en1, en2) {
+            (false, false) => false,
+            (true, false) => v1,
+            (false, true) => v2,
+            (true, true) => match logic & 3 {
+                0 => v1 || v2,
+                1 => v1 && v2,
+                2 => v1 ^ v2,
+                _ => !(v1 ^ v2),
+            },
+        }
+    }
+
+    fn bg_window_group(&self, layer: usize) -> u8 {
+        match layer {
+            0 => self.w12sel & 0x0F,
+            1 => self.w12sel >> 4,
+            2 => self.w34sel & 0x0F,
+            3 => self.w34sel >> 4,
+            _ => self.wobjsel & 0x0F,
+        }
+    }
+
+    fn layer_win_mask(&self, layer: usize, x: u16) -> bool {
+        let group = self.bg_window_group(layer);
+        let logic = if layer < 4 {
+            (self.wbglog >> (layer * 2)) & 3
+        } else {
+            self.wobjlog & 3
+        };
+        self.window_mask(x, group, logic)
+    }
+
+    fn sprite_pixel_at(&self, x: usize) -> Option<LayerPixel> {
+        let packed = *self.sprite_row.get(x)?;
+        if packed == 0 {
+            return None;
+        }
+        let color = (packed & 0x0F) as u8;
+        let palette = ((packed >> 4) & 7) as u8;
+        let prio = ((packed >> 7) & 3) as u8;
+        let idx = 128 + palette as usize * 16 + color as usize;
+        let (r, g, b) = self.cgram_rgb(idx as u8);
+        Some(LayerPixel {
+            r,
+            g,
+            b,
+            layer: 4,
+            rank: self.obj_rank(prio),
+            obj_palette: palette,
+        })
+    }
+
+    fn scale_channel(c5: u8, brightness: u8) -> u8 {
+        // Calibré sur Mesen : out5 = (c5 * brightness) / 15, puis expansion
+        // 5 bits -> 8 bits (c << 3) | (c >> 2).
+        let b5 = (c5 as u32 * brightness as u32) / 15;
+        let b5 = b5.min(31) as u8;
+        (b5 << 3) | (b5 >> 2)
+    }
+
+    /// Calcule un pixel de la ligne visible et l'écrit dans le framebuffer.
+    pub fn render_pixel(&mut self, x: usize, row_active: usize) {
+        if row_active >= self.visible_lines || x >= self.width {
+            return;
+        }
+        let row = row_active + self.row_offset;
+        if row >= self.height {
+            return;
+        }
+        let x16 = x as u16;
+        let mode = self.bgmode & 7;
+
+        let mut bg_samples: [Option<LayerPixel>; 4] = [None; 4];
+        for (layer, sample) in bg_samples.iter_mut().enumerate() {
+            if (self.tm | self.ts) & (1 << layer) == 0 {
+                continue;
+            }
+            *sample = self.sample_bg(layer, x16, row_active);
+        }
+        let sprite_sample = if (self.tm | self.ts) & 0x10 != 0 {
+            self.sprite_pixel_at(x)
+        } else {
+            None
+        };
+
+        let mut main: Option<LayerPixel> = None;
+        let mut sub: Option<LayerPixel> = None;
+
+        for (layer, sample) in bg_samples.iter().enumerate() {
+            if let Some(px) = *sample {
+                let win = self.layer_win_mask(layer, x16);
+                if self.tm & (1 << layer) != 0
+                    && (self.tmw & (1 << layer) == 0 || !win)
+                    && main.is_none_or(|m| px.rank > m.rank)
+                {
+                    main = Some(px);
+                }
+                if self.ts & (1 << layer) != 0
+                    && (self.tsw & (1 << layer) == 0 || !win)
+                    && sub.is_none_or(|m| px.rank > m.rank)
+                {
+                    sub = Some(px);
+                }
+            }
+        }
+        if let Some(px) = sprite_sample {
+            let win = self.layer_win_mask(4, x16);
+            if self.tm & 0x10 != 0
+                && (self.tmw & 0x10 == 0 || !win)
+                && main.is_none_or(|m| px.rank > m.rank)
+            {
+                main = Some(px);
+            }
+            if self.ts & 0x10 != 0
+                && (self.tsw & 0x10 == 0 || !win)
+                && sub.is_none_or(|m| px.rank > m.rank)
+            {
+                sub = Some(px);
+            }
+        }
+
+        let backdrop = LayerPixel {
+            r: self.cgram[0] as u8 & 0x1F,
+            g: ((self.cgram[0] >> 5) & 0x1F) as u8,
+            b: ((self.cgram[0] >> 10) & 0x1F) as u8,
+            layer: 5,
+            rank: 0,
+            obj_palette: 0,
+        };
+        let main = main.unwrap_or(backdrop);
+        let sub = sub.unwrap_or(backdrop);
+        let _ = mode;
+
+        // Fenêtre couleur.
+        let color_group = self.wobjsel >> 4;
+        let color_logic = (self.wobjlog >> 2) & 3;
+        let inside_color = self.window_mask(x16, color_group, color_logic);
+        let region = |r: u8| -> bool {
+            match r {
+                0 => false,
+                1 => !inside_color,
+                2 => inside_color,
+                _ => true,
+            }
+        };
+        let mm_region = (self.cgwsel >> 6) & 3;
+        let ss_region = (self.cgwsel >> 4) & 3;
+        let mut mr = main.r;
+        let mut mg = main.g;
+        let mut mb = main.b;
+        if region(mm_region) {
+            mr = 0;
+            mg = 0;
+            mb = 0;
+        }
+        let mut sr = sub.r;
+        let mut sg = sub.g;
+        let mut sb = sub.b;
+        if region(ss_region) {
+            sr = 0;
+            sg = 0;
+            sb = 0;
+        }
+
+        // Color math.
+        let math_layer_enabled = match main.layer {
+            0..=3 => (self.cgadsub & (1 << main.layer)) != 0,
+            4 => (self.cgadsub & 0x10) != 0 && main.obj_palette >= 4,
+            5 => (self.cgadsub & 0x20) != 0,
+            _ => false,
+        };
+        if math_layer_enabled {
+            let (ar, ag, ab) = if self.cgwsel & 0x02 != 0 {
+                (sr, sg, sb)
+            } else {
+                (self.coldata[0], self.coldata[1], self.coldata[2])
+            };
+            let subtract = self.cgadsub & 0x80 != 0;
+            let half = self.cgadsub & 0x40 != 0;
+            let blend = |m: u8, a: u8| -> u8 {
+                let mut v = if subtract {
+                    m as i32 - a as i32
+                } else {
+                    m as i32 + a as i32
+                };
+                if half {
+                    v >>= 1;
+                }
+                v.clamp(0, 31) as u8
+            };
+            mr = blend(mr, ar);
+            mg = blend(mg, ag);
+            mb = blend(mb, ab);
+        }
+
+        let brightness = self.inidisp & 0x0F;
+        let (or, og, ob) = if self.inidisp & 0x80 != 0 || brightness == 0 {
+            (0u8, 0u8, 0u8)
+        } else {
+            (
+                Self::scale_channel(mr, brightness),
+                Self::scale_channel(mg, brightness),
+                Self::scale_channel(mb, brightness),
+            )
+        };
+        let off = (row * self.width + x) * 3;
+        if off + 2 < self.fb.len() {
+            self.fb[off] = or;
+            self.fb[off + 1] = og;
+            self.fb[off + 2] = ob;
+        }
+    }
+}
+
+fn sprite_sizes(code: u8) -> ((i32, i32), (i32, i32)) {
+    match code & 7 {
+        0 => ((8, 8), (16, 16)),
+        1 => ((8, 8), (32, 32)),
+        2 => ((8, 8), (64, 64)),
+        3 => ((16, 16), (32, 32)),
+        4 => ((16, 16), (64, 64)),
+        5 => ((32, 32), (64, 64)),
+        6 => ((16, 32), (32, 64)),
+        _ => ((16, 32), (32, 32)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Region;
+
+    #[test]
+    fn brightness_calibration_matches_mesen() {
+        assert_eq!(Ppu::scale_channel(31, 15), 0xFF);
+        assert_eq!(Ppu::scale_channel(31, 8), 0x84);
+        assert_eq!(Ppu::scale_channel(31, 1), 0x10);
+        assert_eq!(Ppu::scale_channel(0, 15), 0);
+    }
+
+    #[test]
+    fn mosaic_counter_restarts_mid_frame_and_wraps() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.write_reg(0x06, 0xE1); // taille 15, BG1
+        assert_eq!(ppu.mosaic_size(), 15);
+        assert_eq!(ppu.mosaic_counter, 16);
+        ppu.finish_scanline(0);
+        assert_eq!(ppu.mosaic_counter, 15);
+        for line in 1..=14 {
+            ppu.finish_scanline(line);
+        }
+        assert_eq!(ppu.mosaic_counter, 1);
+        ppu.finish_scanline(15);
+        assert_eq!(ppu.mosaic_counter, 15);
+
+        // Désactivé : le compteur existant continue de descendre jusqu'à 0.
+        ppu.write_reg(0x06, 0x00);
+        for line in 16..=30 {
+            ppu.finish_scanline(line);
+        }
+        assert_eq!(ppu.mosaic_counter, 0);
+        // Réactivé en cours de trame : le compteur repart à taille + 1.
+        ppu.write_reg(0x06, 0xD1); // taille 14
+        assert_eq!(ppu.mosaic_counter, 15);
+    }
+
+    #[test]
+    fn oam_priority_rotation_changes_winner() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        // Deux sprites 8x8 superposés en (0,0), tuile 0, palettes 0 et 1.
+        ppu.oam[0] = 0;
+        ppu.oam[1] = 0;
+        ppu.oam[2] = 0;
+        ppu.oam[3] = 0x30; // palette 0, prio 3
+        ppu.oam[4] = 0;
+        ppu.oam[5] = 0;
+        ppu.oam[6] = 0;
+        ppu.oam[7] = 0x32; // palette 1, prio 3
+        // Pixel (0,0) de la tuile = couleur 1 (plan 0 bit 7).
+        ppu.vram[0] = 0x0080;
+        ppu.cgram[0] = 0;
+        ppu.cgram[128 + 1] = 0x001F; // rouge, palette 0 couleur 1
+        ppu.cgram[128 + 16 + 1] = 0x03E0; // vert, palette 1 couleur 1
+        ppu.obsel = 0;
+        ppu.bgmode = 0;
+        ppu.tm = 0x10; // OBJ seulement
+        ppu.inidisp = 0x0F;
+        ppu.begin_frame(224, false);
+        ppu.width = 256;
+        ppu.height = 239;
+
+        // Sans rotation : sprite 0 (index OAM le plus petit) gagne.
+        ppu.oamadd_h = 0;
+        ppu.oam_internal = 0;
+        let off = ppu.row_offset * 256 * 3;
+        ppu.prepare_line(1, 0);
+        ppu.render_pixel(0, 0);
+        assert_eq!(&ppu.fb[off..off + 3], &[0xFF, 0x00, 0x00]);
+
+        // Rotation activée avec adresse OAM interne au sprite 1 : il gagne.
+        ppu.oamadd_h = 0x80;
+        ppu.oam_internal = 4;
+        ppu.prepare_line(1, 0);
+        ppu.render_pixel(0, 0);
+        assert_eq!(&ppu.fb[off..off + 3], &[0x00, 0xFF, 0x00]);
+    }
+}

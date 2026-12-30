@@ -554,6 +554,7 @@ impl<B: CpuBus> Exec<'_, B> {
 
     fn emit(&mut self, addr: Option<u32>, value: Option<u8>, bus_flags: u8, read: bool) {
         self.cycles = self.cycles.wrapping_add(1);
+        self.bus.cpu_cycle(1);
         let fb = self.flag_bits();
         if let Some(trace) = self.trace.as_deref_mut() {
             let mut f = bus_flags | fb;
@@ -630,6 +631,7 @@ impl<B: CpuBus> Exec<'_, B> {
 
     fn halted_cycle(&mut self) {
         self.cycles = self.cycles.wrapping_add(1);
+        self.bus.cpu_cycle(1);
         if let Some(trace) = self.trace.as_deref_mut() {
             trace.push(Cycle {
                 addr: None,

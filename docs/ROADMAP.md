@@ -38,7 +38,8 @@
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
 support au cas par cas.
 
-**Statut :** M0 et M1 terminés (2026-12-30) ; jalon actif : **M2**.
+**Statut :** M0, M1 et M2 livrés (M2 : 2026-12-31, limites de finition
+documentées ci-dessous) ; jalon actif : **M3**.
 
 ---
 
@@ -91,7 +92,24 @@ comparaison documenté.
 **Sortie :** trace CPU identique à la référence sur les suites de tests ; une ROM
 de test s'exécute jusqu'à son point d'arrêt attendu en headless.
 
-## M2 — PPU en Rust, synchro, SDL3 (6–10 semaines)
+## M2 — PPU en Rust, synchro, SDL3 (6–10 semaines) — ✅ sortie atteinte le 2026-12-31
+
+**Livré :** PPU Rust dot-level (BG modes 0–7 dont Mode 7, sprites avec limite
+32/34 slivers et rotation de priorité OAM, fenêtres, color math, mosaic avec
+compteur vertical, brightness, overscan) ; synchro master clock, DRAM refresh,
+ligne 240 raccourcie, alignement power-on CPU/PPU ; DMA/HDMA 8 canaux avec
+coûts/alignements Mesen ; NMI/VBlank/RDNMI et timers IRQ H/V ; SPC700 + ARAM +
+handshake IPL sans ROM propriétaire (latence calibrée sur Mesen) ; frontend
+SDL3 dynamique (clavier, frame pacing NTSC/PAL, vsync). Validation : F-Zero
+160/160 frames identiques à Mesen2, 8 jeux locaux 120/120, 7/30 ROMs
+snes-test-roms à 120 frames ; SingleStepTests 65816 toujours 0 échec sur
+5 080 400 cas.
+
+**Limites restantes (finitions M2, non bloquantes pour M3) :** hi-res/pseudo-
+hi-res 512 px, entrelacement, précision des modes 5/6 et offset-per-tile,
+timing sub-dot exact des courses HDMAEN/INIDISP et compteurs IRQ H/V de Mesen
+(tests `hdmaen_latch_test*`, `inidisp_brightness_delay`, `scpu-a-dma-bug-*`),
+plusieurs jeux du corpus encore bloqués au boot faute de S-DSP/APU complet.
 
 **Objectif :** image exacte, premier jeu jouable.
 
@@ -236,9 +254,11 @@ et sa validation contre la référence.
 
 **Limites connues M1 (prévues M2/M3) :** PPU/APU/DMA/timers sont des stubs (pas de rendu, pas d'audio, pas d'IRQ H/V) ; les ROMs commerciales ne sont pas encore jouables. ExHiROM et base de cartouches : M5–M6.
 
-## M2 — prochaine étape
+## M2 — fait (2026-12-31, limites de finition listées ci-dessus)
 
-1. PPU Rust dot-level (BG 0–7, sprites, CGRAM/VRAM/OAM, fenêtres, color math, hi-res, interlace, overscan, latches) et framebuffer RGB24.
-2. Synchro CPU/PPU précise : DMA/HDMA 8 canaux, timers, IRQ H/V, NMI/VBlank réels, effet mid-scanline.
-3. Frontend SDL3 (fenêtre, texture, clavier, frame pacing NTSC/PAL, mode headless partageant le rendu).
-4. Harnais de comparaison frames contre Mesen2 sur ROMs libres puis ROMs locales.
+- [x] PPU Rust dot-level : BG 0–7, Mode 7 et EXTBG, sprites (limites 32/34 slivers, priorité OAM, rotation), CGRAM/VRAM/OAM, fenêtres, color math, mosaic, brightness, overscan, latchs et buffer de lecture.
+- [x] Synchro CPU/PPU master clock, DRAM refresh, ligne 240 raccourcie, alignement power-on ; DMA/HDMA 8 canaux avec coûts/alignements Mesen ; NMI/VBlank/RDNMI et timers IRQ H/V ; WAI.
+- [x] APU S-SMP/SPC700 (ARAM 64 Ko, table 256 opcodes, timers, ports) + protocole IPL natif sans ROM propriétaire, latence calibrée sur Mesen ; DSP encore en stub (M3).
+- [x] Frontend SDL3 chargé dynamiquement (`libSDL3.so.0`/`SDL3.dll`) : fenêtre 256×239×3, vsync, clavier, frame pacing NTSC/PAL ; mode headless partageant le même cœur.
+- [x] Harnais Mesen2 fiabilisé (`--snes.DisableFrameSkipping=true`, `RamPowerOnState=AllZeros`) et validé : F-Zero 160/160, 8 jeux locaux 120/120, snes-test-roms 7/30 identiques sur 120 frames ; 65816 toujours 512 fichiers / 5 080 400 cas OK.
+- [ ] Finitions M2 : hi-res/pseudo-hi-res 512 px, interlace, précision modes 5/6 et offset-per-tile, timing sub-dot HDMAEN/INIDISP/IRQ H-V des tests matériels.

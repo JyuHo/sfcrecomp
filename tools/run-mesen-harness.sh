@@ -35,8 +35,13 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 sed "s/^local MAX_FRAMES = 60$/local MAX_FRAMES = ${FRAMES}/" \
   "$SCRIPT_DIR/mesen/hash_frames.lua" > "$TMP_DIR/hash_frames.lua"
 
+# --snes.DisableFrameSkipping=true est indispensable : sans lui, le mode
+# testrunner saute des rendus de frames en avance rapide et les hashes ne
+# correspondent plus aux frames émulées. RamPowerOnState=AllZeros fige l'état
+# initial de la RAM (comme sfcrecomp).
 "$MESEN_BIN" --testrunner --novideo --noaudio --noinput --enablestdout \
-  --timeout="$TIMEOUT" "$ROM" "$TMP_DIR/hash_frames.lua" 2>&1 \
+  --timeout="$TIMEOUT" --snes.DisableFrameSkipping=true \
+  --snes.RamPowerOnState=AllZeros "$ROM" "$TMP_DIR/hash_frames.lua" 2>&1 \
   | grep -E '^(HASH|DONE) ' || {
     status=${PIPESTATUS[0]}
     echo "Mesen a échoué (code $status) ou aucun hash produit." >&2

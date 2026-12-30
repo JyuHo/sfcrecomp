@@ -1,0 +1,13 @@
+[package]
+name = "sfcrecomp-frontend"
+description = "SDL3 frontend (dynamic loading) for sfcrecomp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+libloading.workspace = true
+sfcrecomp-core = { path = "../sfcrecomp-core" }

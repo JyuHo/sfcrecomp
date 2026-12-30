@@ -1,14 +1,14 @@
-//! Machine SNES complète (M1) : CPU + bus + cartouche + timing vidéo stub.
-//!
-//! En M2, le timing vidéo stub de `Bus` cède la place au vrai PPU (dot-level)
-//! et à son ordonnanceur ; l'API `step`/`run_until_frames` reste la même.
+//! Machine SNES complète : CPU 65816 + bus + PPU + timing vidéo réel.
 
 use crate::Region;
 use crate::bus::Bus;
 use crate::cartridge::Cartridge;
-use crate::cpu::{Cpu, HaltState, VECTOR_NMI_EMULATION, VECTOR_NMI_NATIVE};
+use crate::cpu::{
+    Cpu, FLAG_I, HaltState, VECTOR_IRQ_EMULATION, VECTOR_IRQ_NATIVE, VECTOR_NMI_EMULATION,
+    VECTOR_NMI_NATIVE,
+};
 
-/// Console SNES : CPU 65816, bus et horloge vidéo.
+/// Console SNES : CPU 65816, bus, PPU et horloge vidéo.
 pub struct Snes {
     pub cpu: Cpu,
     pub bus: Bus,
@@ -26,68 +26,80 @@ impl Snes {
         }
     }
 
-    /// Réinitialise le CPU depuis le vecteur reset de la cartouche.
+    /// Réinitialise la machine (CPU + PPU + timing) depuis le vecteur reset.
     pub fn reset(&mut self) {
+        self.bus.reset_machine();
         self.cpu.reset(&mut self.bus);
         self.cpu.halt = HaltState::Running;
     }
 
-    /// Nombre de frames commencées (entrées en VBlank depuis le reset).
+    /// Nombre de frames terminées (entrées en VBlank).
     pub fn frames(&self) -> u64 {
         self.bus.frames
     }
 
-    /// Avance d'une instruction (ou d'une attente WAI/STP) et retourne les
-    /// cycles 65816 consommés. Les NMI en attente sont prises aux frontières
-    /// d'instructions.
+    /// Hash FNV-1a 64 de la dernière frame rendue (protocole docs/TESTING.md).
+    pub fn frame_hash(&self) -> u64 {
+        self.bus.ppu.frame_hash()
+    }
+
+    pub fn frame_rgb(&self) -> &[u8] {
+        self.bus.ppu.frame_rgb()
+    }
+
+    pub fn frame_dimensions(&self) -> (usize, usize) {
+        (self.bus.ppu.width, self.bus.ppu.height)
+    }
+
+    fn deliver_interrupts(&mut self) -> u32 {
+        if self.cpu.halt == HaltState::Stopped {
+            return 0;
+        }
+        let mut total = 0u32;
+        if self.bus.take_pending_nmi() {
+            total = total.wrapping_add(self.cpu.interrupt(
+                &mut self.bus,
+                VECTOR_NMI_NATIVE,
+                VECTOR_NMI_EMULATION,
+            ));
+        }
+        if self.bus.irq_line {
+            let masked = self.cpu.state.p & FLAG_I != 0;
+            if !masked {
+                total = total.wrapping_add(self.cpu.interrupt(
+                    &mut self.bus,
+                    VECTOR_IRQ_NATIVE,
+                    VECTOR_IRQ_EMULATION,
+                ));
+            } else if self.cpu.halt == HaltState::WaitingInterrupt {
+                // WAI est réveillé par IRQ même si I=1 : reprise à l'instruction
+                // suivante sans vecteur.
+                self.cpu.halt = HaltState::Running;
+            }
+        }
+        total
+    }
+
+    /// Avance d'une instruction (ou d'une attente WAI/STP) ; le temps matériel
+    /// est avancé cycle par cycle par le bus à chaque cycle CPU.
     pub fn step(&mut self) -> u32 {
         if self.cpu.halt == HaltState::Stopped {
             return 0;
         }
-
-        let mut total = 0u32;
-
-        // NMI déjà en attente : prise avant l'instruction suivante.
-        if self.bus.take_pending_nmi() {
-            let c = self
-                .cpu
-                .interrupt(&mut self.bus, VECTOR_NMI_NATIVE, VECTOR_NMI_EMULATION);
-            self.bus.tick(c);
-            total += c;
-        }
+        let mut total = self.deliver_interrupts();
 
         if self.cpu.halt == HaltState::WaitingInterrupt {
-            // WAI : avance le temps jusqu'à la prochaine NMI (IRQ : M2).
-            let mut waited = 0u32;
-            loop {
-                self.bus.tick(1);
-                waited = waited.wrapping_add(1);
-                if self.bus.take_pending_nmi() {
-                    let c =
-                        self.cpu
-                            .interrupt(&mut self.bus, VECTOR_NMI_NATIVE, VECTOR_NMI_EMULATION);
-                    self.bus.tick(c);
-                    waited = waited.wrapping_add(c);
-                    break;
-                }
-                if waited > 400_000 {
-                    break;
-                }
-            }
-            return total.wrapping_add(waited);
+            // WAI : le CPU est en veille, le temps matériel continue
+            // d'avancer par petits pas ; la NMI/IRQ est délivrée au début du
+            // prochain `step` (ou reste en attente si les interruptions sont
+            // masquées).
+            self.bus.idle_cpu_cycles(4);
+            return total.wrapping_add(4);
         }
 
-        let cycles = self.cpu.step(&mut self.bus);
-        self.bus.tick(cycles);
-        total = total.wrapping_add(cycles);
-
-        if self.bus.take_pending_nmi() {
-            let c = self
-                .cpu
-                .interrupt(&mut self.bus, VECTOR_NMI_NATIVE, VECTOR_NMI_EMULATION);
-            self.bus.tick(c);
-            total = total.wrapping_add(c);
-        }
+        self.bus.cpu_pbr = self.cpu.state.pbr;
+        total = total.wrapping_add(self.cpu.step(&mut self.bus));
+        self.bus.apu.service_ipl();
         total
     }
 
@@ -140,7 +152,6 @@ mod tests {
 
     #[test]
     fn wai_wakes_on_vblank_nmi() {
-        // SEI? Non : activer NMI via $4200, puis WAI.
         // LDA #$80 ; STA $4200 ; WAI ; NOP
         let code = [0xA9, 0x80, 0x8D, 0x00, 0x42, 0xCB, 0xEA];
         let cart = tiny_lorom_with_code(&code);
@@ -150,16 +161,12 @@ mod tests {
         snes.step(); // STA $4200
         snes.step(); // WAI
         assert_eq!(snes.cpu.halt, HaltState::WaitingInterrupt);
-        // Avance jusqu'à la prochaine NMI (une frame).
         let mut guard = 0;
-        while snes.cpu.halt == HaltState::WaitingInterrupt && guard < 200_000 {
+        while snes.cpu.halt == HaltState::WaitingInterrupt && guard < 100_000 {
             snes.step();
             guard += 1;
         }
         assert_eq!(snes.cpu.halt, HaltState::Running);
         assert!(snes.frames() >= 1);
-        // La NMI a poussé l'état et sauté au vecteur NMI émulé ($FFFA).
-        // (Le vecteur de notre ROM factice pointe sur 0x0000 ; on vérifie
-        // simplement que le CPU est sorti de WAI.)
     }
 }

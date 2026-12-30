@@ -210,6 +210,8 @@ impl CpuState {
 pub trait CpuBus {
     fn cpu_read(&mut self, addr: u32) -> u8;
     fn cpu_write(&mut self, addr: u32, value: u8);
+    /// Appelé une fois par cycle 65816, après l'accès bus éventuel du cycle.
+    fn cpu_cycle(&mut self, _cycles: u32) {}
 }
 
 /// État de veille du CPU.

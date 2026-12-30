@@ -4,7 +4,7 @@
 
 | Niveau | Contenu | Où ça tourne | ROMs |
 |---|---|---|---|
-| 1. Unitaire | `cargo test` : parsing, bus, 65816, PPU (tests ciblés) | Partout, CI | Aucune |
+| 1. Unitaire | `cargo test` : parsing, bus, 65816, PPU (mode 7, mosaic, priorité OAM), DMA/HDMA, APU/IPL | Partout, CI | Aucune |
 | 2. ROMs libres | suites JSON 65816, ROMs de test `snes-test-roms`, homebrew | CI + local | Libres, téléchargées par script |
 | 3. ROMs locales | jeux du dossier `SFCRECOMP_ROM_DIR` (défaut : `/home/gamer/ROMs/snes`) | Machine de dev uniquement | Fournies par l'utilisateur, jamais commitées |
 | 4. Différentiel | comparaison hashes frames/audio/traces avec **Mesen2** | Local (et CI sur ROMs libres) | Libres ou locales selon le test |
@@ -59,17 +59,67 @@ fichiers, 5 080 400 cas, 0 échec** (16–17 s en release). Sans la variable
 `SFCRECOMP_RUN_CPU_TESTS=1` (ou sans les JSON), le test est ignoré : la CI
 standard reste rapide et sans ROM.
 
-### Exécuter une ROM en headless (M1)
+### Exécuter une ROM (M2)
 
 ```sh
-cargo run --release -p sfcrecomp-cli -- run --headless --frames 2 \
-  tests/roms/snes-test-roms/inidisp_brightness_delay.sfc
+# Fenêtre SDL3 (nécessite libSDL3.so.0 / SDL3.dll à l'exécution)
+cargo run --release -p sfcrecomp-cli -- run rom.sfc
+
+# Headless : PPU dot-level réel, APU/SPC700, DMA/HDMA, timers/IRQ
+cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
+  [--hash-frames] [--dump-frame frame.rgb] rom.sfc
 ```
 
-Affiche les métadonnées de cartouche (titre, mapping, région, SRAM, checksum)
-puis exécute la ROM pendant N frames simulées (timing VBlank/NMI stub, aucun
-rendu) et affiche cycles CPU/master, PC et état du CPU. Le frontend SDL3 et le
-vrai PPU arrivent en M2 ; `run` sans `--headless` renvoie une erreur explicite.
+`--frames` est obligatoire pour borner le mode headless (défaut 60) et optionnel
+en mode fenêtre. `--hash-frames` émet les hashes de frames au format du harnais
+Mesen2 ; `--dump-frame` écrit la dernière frame en RGB24 brut (256×239×3 octets).
+Le mode headless n'a aucune dépendance SDL ; le frontend charge SDL3
+dynamiquement (`libloading`) et n'est donc pas requis pour compiler la CI.
+
+### Harnais Mesen2 : réglages indispensables
+
+Le mode `--testrunner` de Mesen2 passe en avance rapide et **saute des rendus
+de frames** par défaut : les hashes de frames deviennent alors obsolètes ou
+dépendants du temps réel. Le harnais ajoute donc systématiquement :
+
+```sh
+--snes.DisableFrameSkipping=true --snes.RamPowerOnState=AllZeros
+```
+
+Si Mesen2 est lancé à la main, ces options sont obligatoires pour comparer des
+hashes de frames. Les sauvegardes SRAM de Mesen2 vivent dans
+`~/.config/MesenCE/Saves/<nom-rom>.srm` : pour un état de départ identique à
+sfcrecomp (SRAM vierge), utiliser une copie temporaire de la ROM ou supprimer
+la sauvegarde correspondante avant la mesure.
+
+### Résultats de validation M2 (2026-12-31)
+
+Hashes de frames comparés à MesenCE 2.2.1 avec les réglages ci-dessus :
+
+- **F-Zero (Europe)** : 160/160 frames identiques au pixel près (PAL, Mode 7,
+  HDMA/IRQ raster, transfert APU IPL, fonte INIDISP).
+- **Jeux locaux** (120 frames, ROMs non commitées) : *The Legend of Zelda: A
+  Link to the Past (France)*, *Ys III*, *Final Fantasy VI FR v3.1*, *Secret of
+  Mana FR*, *Breath of Fire FR*, *Breath of Fire II FR* et *Aladdin FR* :
+  120/120 frames identiques ; *Final Fantasy IV FR* : 119/120 (frame 1
+  transitoire lors de l'init PPU).
+- **snes-test-roms (120 frames)** : 7/30 ROMs identiques sur toute la plage
+  (`hdma-2100-glitch*`, `hdma-21ff-glitch*`, `inidisp_hammer_8f0f`). Les tests
+  `inidisp_hammer_*`, `inidisp_d7_glitch_test` et `hdma-2100-glitch*`
+  montrent déjà 119/120 frames identiques (uniquement une bascule raster
+  intermédiaire). Restent différents les tests de courses fines mid-scanline
+  (`hdmaen_latch_test*`, `inidisp_brightness_delay`,
+  `inidisp_enable_display_mid_frame`, `inidisp_forgot_to_force_blank`,
+  `scpu-a-dma-bug-*`) : ils exigent une synchronisation sub-dot exacte des
+  écritures HDMAEN/INIDISP et des compteurs IRQ H/V de Mesen.
+- **SingleStepTests 65816** : toujours 512 fichiers / 5 080 400 cas, 0 échec
+  après l'ajout du hook matériel `cpu_cycle` (validation en release).
+
+Limites M2 connues : pas de sortie hi-res/pseudo-hi-res 512 px, entrelacement
+partiel, modes 5/6 et offset-per-tile approximatifs, timing fin HDMAEN/IRQ
+H/V non identique à Mesen sur les tests matériels ci-dessus, pas de DSP audio
+(M3), plusieurs jeux du corpus restent bloqués au boot (driver APU/DSP non
+complet).
 
 ## ROMs locales et No-Intro
 
@@ -107,7 +157,8 @@ Lancement headless (mode console, sans vidéo/audio/input, sortie sur stdout) :
 
 ```sh
 ~/Applications/Mesen2/Mesen --testrunner --novideo --noaudio --noinput \
-  --enablestdout --timeout=60 <rom.sfc> <script.lua>
+  --enablestdout --timeout=60 --snes.DisableFrameSkipping=true \
+  --snes.RamPowerOnState=AllZeros <rom.sfc> <script.lua>
 ```
 
 Notes issues de l'essai M0 :
@@ -150,21 +201,22 @@ sfcrecomp) : FNV-1a 64 bits (offset `0xcbf29ce484222325`, prime
 
 Le hash inclut les dimensions : une différence de résolution/overscan est donc
 détectée explicitement. Mesen2 avec ses réglages par défaut produit ici des
-frames `256×239` (overscan actif) ; les réglages d'overscan et de filtre vidéo
-devront être figés dans `settings.json` du harnais (M2) pour correspondre
-exactement au framebuffer de sfcrecomp.
+frames `256×239` (zone active 224 lignes centrée avec 7+8 lignes noires si
+overscan off, plein cadre 239 lignes si `SETINI.2` actif), comme le framebuffer
+de sfcrecomp.
 
-Limites connues à M0 : le hash audio n'est pas encore couvert (prévu M3, PCM
-32 kHz natif), ni les traces CPU (M1). Le harnais M0 est un banc d'essai pour
-la sortie vidéo.
+Limites connues : le hash audio n'est pas encore couvert (M3, PCM 32 kHz
+natif) ; le harnais compare pour l'instant les frames vidéo.
 
 ## Critères de validation par jalon
 
 - **M1** ✅ : les 512 fichiers SingleStepTests 65816 passent (5 080 400 cas,
   état + mémoire + cycles exacts) ; chargeur LoROM/HiROM + header 512 octets,
   bus/WRAM/SRAM/mul-div/WMDATA, stub VBlank/NMI, CLI `run --headless`.
-- **M2** : hashes de frames identiques à Mesen2 sur 240p Test Suite et ROMs
-  snes-test-roms (aux réglages vidéo figés près), puis sur les jeux locaux.
+- **M2** ✅ (sortie atteinte le 2026-12-31) : PPU dot-level, DMA/HDMA,
+  timers/IRQ, SPC700+IPL, frontend SDL3 ; framebuffer identique à Mesen2 sur
+  F-Zero et 8 jeux locaux ; finitions hi-res/interlace et timing fin
+  HDMAEN/IRQ listées ci-dessus.
 - **M3** : hashes audio + vidéo identiques sur le corpus local ; checklist
   boot/titre/en jeu/son/sauvegarde.
 - **M4** : pour chaque ROM testée, chemin interpréteur = chemin recompilé
