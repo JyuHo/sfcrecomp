@@ -7,7 +7,7 @@
 ## Principes directeurs
 
 1. **Exactitude d'abord, performance ensuite.** On mesure tout contre un émulateur
-   de référence (ares et/ou Mesen2) : hash de framebuffer par frame, hash audio,
+   de référence (Mesen2) : hash de framebuffer par frame, hash audio,
    traces CPU.
 2. **Interpréteur d'abord, recompilation ensuite.** L'interpréteur 65816 est
    l'oracle de validation et restera le **chemin de repli obligatoire** de la
@@ -54,17 +54,17 @@ support au cas par cas.
   2. Modèle de synchro : unité de temps (master cycles), rattrapage PPU/APU, polling des interruptions aux frontières de blocs.
   3. Layout de l'état et format de sérialisation (save states).
   4. Génération C : C11 portable, GCC/Clang/MSVC, pas de `computed goto` obligatoire ; découpage par banque ; règles anti-UB.
-  5. Politique de licence (MIT OR Apache-2.0, à confirmer) et règle « zéro ROM dans le dépôt ».
-- Outillage de validation : installer ares et Mesen2, écrire le harnais de comparaison
+  5. Licence MIT et règle « zéro ROM dans le dépôt ».
+- Outillage de validation : installer Mesen2 et écrire le harnais de comparaison
   (mode headless : dump hash frame par frame + hash audio + trace CPU).
-  - **Mesen2 = oracle principal** (exactitude, debugger, scripting pour automatiser
-    les captures) ; **ares = second oracle** (implémentation indépendante, pour
-    éviter de valider nos bugs contre ceux d'un seul émulateur).
-  - **Snes9x est optionnel** (smoke tests rapides, comparaison de performances) :
-    il est plus léger mais moins précis sur la synchro CPU/PPU/APU, les quirks PPU,
-    l'open bus et les coprocesseurs. On ne s'en sert pas comme référence
-    d'exactitude : la vitesse du harnais se règle par le mode headless et
-    l'avance déterministe (sans rendu, sans vsync), pas en dégradant l'oracle.
+  - **Mesen2 = oracle de référence** (exactitude, debugger, scripting pour
+    automatiser les captures).
+  - **Snes9x / ares restent optionnels** (smoke tests rapides, second avis ponctuel,
+    comparaison de performances) et ne font pas partie de la chaîne de validation.
+    Snes9x est plus léger mais moins précis sur la synchro CPU/PPU/APU, les quirks
+    PPU, l'open bus et les coprocesseurs : jamais utilisé comme référence
+    d'exactitude. La vitesse du harnais se règle par le mode headless et l'avance
+    déterministe (sans rendu, sans vsync), pas en dégradant l'oracle.
 - ROMs de test libres : tests 65816 (SingleStepTests / blargg), 240p Test Suite,
   homebrew LibSFX, quelques démos.
 - CI GitHub Actions : `fmt`, `clippy`, `test`, build Linux + Windows (MSVC),
@@ -84,7 +84,7 @@ comparaison documenté.
 - Interpréteur 65816 complet : mode natif et mode émulation, M/X 8/16 bits,
   adressages, BCD (ADC/SBC), `WAI`/`STP`, `BRK`/`COP`, NMI/IRQ/RTI, cycles exacts,
   pénalités de page/direct page.
-- Tests : suite 65816 libre + comparaison de traces avec ares sur homebrew.
+- Tests : suite 65816 libre + comparaison de traces avec Mesen2 sur homebrew.
 
 **Sortie :** trace CPU identique à la référence sur les suites de tests ; une ROM
 de test s'exécute jusqu'à son point d'arrêt attendu en headless.
@@ -104,7 +104,7 @@ de test s'exécute jusqu'à son point d'arrêt attendu en headless.
 - Frontend SDL3 : fenêtre + texture, rendu 256×224 (et extensions hi-res),
   clavier, frame pacing (NTSC 60,0988 Hz / PAL 50 Hz), vsync, mode headless
   réutilisant le même code.
-- Validation : 240p Test Suite ; comparaison frame par frame à ares sur homebrew ;
+- Validation : 240p Test Suite ; comparaison frame par frame à Mesen2 sur homebrew ;
   puis les jeux du corpus : boot → titre → première scène jouable.
 
 **Sortie :** au moins un jeu commercial du corpus est jouable au clavier (sans son)
@@ -122,7 +122,7 @@ c'est l'oracle maison qui servira de vérité en M4.
 - Entrées : auto-joypad read, manettes/clavier via SDL3, souris, multitap, SuperScope.
 - SRAM persistante, FastROM/SlowROM, PAL/NTSC, réinitialisation propre.
 - Validation : les 18 ROMs du corpus jouables de bout en bout (vidéo + audio +
-  sauvegarde) ; comparaison audio et vidéo avec ares.
+  sauvegarde) ; comparaison audio et vidéo avec Mesen2.
 
 **Sortie :** émulateur/interpréteur SNES maison fiable ; checklist corpus remplie
 (boot, titre, en jeu, son, sauvegarde) ; aucun crash.
@@ -217,7 +217,7 @@ et sa validation contre la référence.
 
 1. Créer le workspace Cargo et les 2 premières crates, `.gitignore` déjà en place.
 2. Rédiger les ADR 1 à 4.
-3. Installer/configurer ares + Mesen2 et cloner les ROMs de test libres.
-4. Écrire le harnais de comparaison headless (interface commune ares / sfcrecomp).
+3. Installer/configurer Mesen2 et cloner les ROMs de test libres.
+4. Écrire le harnais de comparaison headless (interface commune Mesen2 / sfcrecomp).
 5. Mettre en place la CI GitHub Actions Linux + Windows.
 6. Attaquer M1 : chargeur de cartouche + bus + interpréteur 65816.
