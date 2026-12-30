@@ -57,6 +57,14 @@ support au cas par cas.
   5. Politique de licence (MIT OR Apache-2.0, à confirmer) et règle « zéro ROM dans le dépôt ».
 - Outillage de validation : installer ares et Mesen2, écrire le harnais de comparaison
   (mode headless : dump hash frame par frame + hash audio + trace CPU).
+  - **Mesen2 = oracle principal** (exactitude, debugger, scripting pour automatiser
+    les captures) ; **ares = second oracle** (implémentation indépendante, pour
+    éviter de valider nos bugs contre ceux d'un seul émulateur).
+  - **Snes9x est optionnel** (smoke tests rapides, comparaison de performances) :
+    il est plus léger mais moins précis sur la synchro CPU/PPU/APU, les quirks PPU,
+    l'open bus et les coprocesseurs. On ne s'en sert pas comme référence
+    d'exactitude : la vitesse du harnais se règle par le mode headless et
+    l'avance déterministe (sans rendu, sans vsync), pas en dégradant l'oracle.
 - ROMs de test libres : tests 65816 (SingleStepTests / blargg), 240p Test Suite,
   homebrew LibSFX, quelques démos.
 - CI GitHub Actions : `fmt`, `clippy`, `test`, build Linux + Windows (MSVC),
