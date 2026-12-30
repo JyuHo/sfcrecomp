@@ -1,0 +1,215 @@
+# Roadmap — sfcrecomp
+
+> Ordres de grandeur indicatifs pour un développement solo ; à ajuster selon le
+> temps disponible. Chaque jalon a un **critère de sortie vérifiable** : on ne
+> passe au suivant que lorsqu'il est atteint.
+
+## Principes directeurs
+
+1. **Exactitude d'abord, performance ensuite.** On mesure tout contre un émulateur
+   de référence (ares et/ou Mesen2) : hash de framebuffer par frame, hash audio,
+   traces CPU.
+2. **Interpréteur d'abord, recompilation ensuite.** L'interpréteur 65816 est
+   l'oracle de validation et restera le **chemin de repli obligatoire** de la
+   recompilation (code copié en WRAM, code auto-modifiant, sauts indirects non
+   résolus statiquement, données mêlées au code).
+3. **État centralisé et sérialisable.** CPU, PPU, APU, mémoires, timers dans des
+   structs sérialisables dès le départ → save states, rewind, déterminisme, tests
+   différentiels sans dette technique.
+4. **Frontière C/Rust = accès bus + points de synchro**, jamais par instruction ou
+   par dot. Le C généré ne contient que le CPU ; tout le reste (bus, PPU, APU,
+   timers, frontend) est en Rust.
+5. **Rien de copyrighté dans le dépôt.** Pas de ROMs commerciales, pas de code C
+   généré à partir de celles-ci, pas de firmware de coprocesseur. La CI tourne sur
+   des ROMs homebrew et des tests libres.
+
+## Vue d'ensemble
+
+| Jalon | Thème | Durée indicative | Critère de sortie |
+|-------|-------|------------------|-------------------|
+| **M0** | Fondations, décisions, CI | 1–2 sem. | Squelette Cargo + CI Linux/Windows verte + ADR rédigés |
+| **M1** | 65816 + bus + cartouche + CLI headless | 3–5 sem. | CPU validé instruction par instruction contre la référence |
+| **M2** | PPU Rust + synchro + frontend SDL3 | 6–10 sem. | Premiers jeux du corpus jouables (image exacte, sans son) |
+| **M3** | APU (SPC700 + S-DSP), audio, entrées, sauvegardes | 4–8 sem. | Les 18 ROMs du corpus jouables de bout en bout ; oracle maison fiable |
+| **M4** | Recompilateur 65816 → C11 v1 (hybride) | 6–10 sem. | Corpus identique interpréteur vs recompilé ; gain mesuré ; build MSVC |
+| **M5** | Outils, robustesse, confort | 4–6 sem. (continu) | Save states, debug, base de cartouches, patches, packaging |
+| **M6** | Extension ludothèque (mappings, coprocesseurs) | long terme | Matrice de compatibilité mesurée sur DAT |
+
+Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
+support au cas par cas.
+
+---
+
+## M0 — Fondations (1–2 semaines)
+
+**Objectif :** poser un cadre sain avant d'écrire du code d'émulation.
+
+- Workspace Cargo :
+  - `crates/sfcrecomp-core` : cœur matériel (cartouche, bus, CPU, PPU, APU, état).
+  - `crates/sfcrecomp-cli` : binaire `sfcrecomp` (commandes `run`, `recompile`, `test`).
+  - `crates/sfcrecomp-recomp` (créé en M4) : analyse + génération C.
+  - `crates/sfcrecomp-frontend` (créé en M2) : SDL3 (vidéo, audio, input).
+- **ADR** (docs/adr/) à rédiger maintenant :
+  1. Découpage des responsabilités Rust/C et ABI C (en-tête généré via `cbindgen`, pas d'unwind à travers FFI, `panic = "abort"`).
+  2. Modèle de synchro : unité de temps (master cycles), rattrapage PPU/APU, polling des interruptions aux frontières de blocs.
+  3. Layout de l'état et format de sérialisation (save states).
+  4. Génération C : C11 portable, GCC/Clang/MSVC, pas de `computed goto` obligatoire ; découpage par banque ; règles anti-UB.
+  5. Politique de licence (MIT OR Apache-2.0, à confirmer) et règle « zéro ROM dans le dépôt ».
+- Outillage de validation : installer ares et Mesen2, écrire le harnais de comparaison
+  (mode headless : dump hash frame par frame + hash audio + trace CPU).
+- ROMs de test libres : tests 65816 (SingleStepTests / blargg), 240p Test Suite,
+  homebrew LibSFX, quelques démos.
+- CI GitHub Actions : `fmt`, `clippy`, `test`, build Linux + Windows (MSVC),
+  cache cargo.
+
+**Sortie :** `cargo test` et CI verts sur un squelette vide, ADR relues, harnais de
+comparaison documenté.
+
+## M1 — Cœur 65816, bus, cartouche (3–5 semaines)
+
+**Objectif :** un CPU 65816 juste, exécutable en headless.
+
+- Chargeur de cartouche : détection header copier 512 octets, LoROM/HiROM,
+  tailles/miroirs, SRAM, extraction des vecteurs (reset, NMI, IRQ, BRK).
+- Bus mémoire : WRAM 128 Ko + miroirs, ROM LoROM/HiROM, registres I/O (stubs),
+  open bus, `$4202/$4203` mul/div, timers (basiques), mémoire `$7E/$7F`.
+- Interpréteur 65816 complet : mode natif et mode émulation, M/X 8/16 bits,
+  adressages, BCD (ADC/SBC), `WAI`/`STP`, `BRK`/`COP`, NMI/IRQ/RTI, cycles exacts,
+  pénalités de page/direct page.
+- Tests : suite 65816 libre + comparaison de traces avec ares sur homebrew.
+
+**Sortie :** trace CPU identique à la référence sur les suites de tests ; une ROM
+de test s'exécute jusqu'à son point d'arrêt attendu en headless.
+
+## M2 — PPU en Rust, synchro, SDL3 (6–10 semaines)
+
+**Objectif :** image exacte, premier jeu jouable.
+
+- PPU dans `sfcrecomp-core` :
+  - étapes : rendu scanline puis dot-level ; le CPU/HDMA rattrape le PPU avant
+    chaque écriture de registre PPU (effets mid-scanline).
+  - BG modes 0–7 (dont Mode 7 et offset-per-tile), sprites (limites, priorités,
+    évaluation), CGRAM/VRAM/OAM + latches et buffer de lecture, fenêtres, color
+    math, mosaic, brightness, pseudo-hi-res, interlace, overscan.
+  - VBlank/forced blank, NMI, IRQ H/V, open bus PPU.
+- DMA/HDMA 8 canaux avec vol de cycles et timing correct.
+- Frontend SDL3 : fenêtre + texture, rendu 256×224 (et extensions hi-res),
+  clavier, frame pacing (NTSC 60,0988 Hz / PAL 50 Hz), vsync, mode headless
+  réutilisant le même code.
+- Validation : 240p Test Suite ; comparaison frame par frame à ares sur homebrew ;
+  puis les jeux du corpus : boot → titre → première scène jouable.
+
+**Sortie :** au moins un jeu commercial du corpus est jouable au clavier (sans son)
+avec un framebuffer conforme à la référence sur les scènes testées.
+
+## M3 — APU, audio, entrées, sauvegardes (4–8 semaines)
+
+**Objectif :** compléter le matériel pour que le corpus tourne de bout en bout ;
+c'est l'oracle maison qui servira de vérité en M4.
+
+- SPC700 : interpréteur complet, 64 Ko ARAM, timers, DSP registers, ports
+  `$2140–$217F` avec handshake fidèle (source classique de blocage au boot).
+- S-DSP : BRR, ADSR, écho/FIR, bruit, pitch modulation, interpolation gaussienne.
+- Audio SDL3 : 32 kHz → 48 kHz, ring buffer, synchro A/V sans dérive (rate control).
+- Entrées : auto-joypad read, manettes/clavier via SDL3, souris, multitap, SuperScope.
+- SRAM persistante, FastROM/SlowROM, PAL/NTSC, réinitialisation propre.
+- Validation : les 18 ROMs du corpus jouables de bout en bout (vidéo + audio +
+  sauvegarde) ; comparaison audio et vidéo avec ares.
+
+**Sortie :** émulateur/interpréteur SNES maison fiable ; checklist corpus remplie
+(boot, titre, en jeu, son, sauvegarde) ; aucun crash.
+
+## M4 — Recompilateur 65816 → C11 v1 (6–10 semaines)
+
+**Objectif :** le cœur du projet — générer du C natif pour le code 65816, avec
+repli interpréteur transparent.
+
+- Analyse statique :
+  - points d'entrée : reset, vecteurs NMI/IRQ/BRK/COP, cibles directes
+    `JSR`/`JMP`/`JML`, retours de `RTS`/`RTL` (pile simulée), tables de saut
+    (`JMP (abs)`, `JMP (abs,X)`, `JSR (abs,X)`).
+  - CFG par banque, propagation des modes M/X par dataflow, détection
+    code/données, zones non résolues.
+- Génération C11 :
+  - une fonction par bloc de base (ou par point d'entrée), état CPU en struct,
+    registres 16 bits explicites, zéro UB (non signé, masques, pas d'aliasing).
+  - chaque instruction comptabilise ses cycles ; interruption/NMI/IRQ vérifiées
+    aux frontières de blocs ; appels runtime : `sfc_read8/16`, `sfc_write8/16`,
+    `sfc_sync(cycles)`, `sfc_take_interrupt()`.
+  - un fichier `.c`/`.h` par banque + manifeste (adresse ROM → fonction, cycles),
+    compilable GCC/Clang/MSVC.
+- Repli interpréteur : tout PC non couvert (WRAM, code auto-modifiant, cible
+  indirecte inconnue) est exécuté par l'interpréteur jusqu'à retomber sur une
+  entrée recompilée. Choix explicite, pas un échec.
+- Intégration : `sfcrecomp recompile rom.sfc -o build/` ; compilation des objets C
+  via `cc`, liaison au binaire Rust ; build Linux + Windows CI.
+- Validation : pour chaque ROM du corpus, le chemin recompilé produit **les mêmes
+  hashes frame/audio** que l'interpréteur ; comparaison de vitesse ; tests MSVC.
+
+**Sortie :** les 18 ROMs tournent via le chemin recompilé avec des résultats
+identiques à l'interpréteur ; gain de perf mesuré et documenté ; build Windows OK.
+
+## M5 — Outils, robustesse, confort (4–6 semaines, puis continu)
+
+- Save states, rewind, frame advance, replay déterministe.
+- Debug : mapping ROM → fonction C générée, import de symboles `.sym` (WLA-DX),
+  trace CPU, breakpoints, viewers VRAM/OAM/CGRAM, désassemblage autour du PC.
+- Base de cartouches (No-Intro/Redump, tables de boards type ares/bsnes) avec
+  heuristiques en secours ; support IPS/BPS ; détection CRC32/SHA-256 ;
+  tolérance aux checksums invalides (romhacks).
+- Cheats Game Genie / Pro Action Replay.
+- Quirks de précision : open bus, latches, comportements de révision PPU1/PPU2.
+- Performance : profiling, regroupement de blocs, options de compilation.
+- Packaging Linux et Windows (archive + SDL3), documentation utilisateur.
+
+**Sortie :** outil utilisable au quotidien par quelqu'un d'autre que le développeur.
+
+## M6 — Extension de la ludothèque (long terme)
+
+- Mappings exotiques : ExHiROM, cartouches à tailles/miroirs particuliers.
+- Coprocesseurs, par ordre effort/valeur :
+  1. DSP-1/2/3/4 (HLE math, firmware non embarqué de préférence),
+  2. CX4, ST010/ST011, OBC-1, MSX,
+  3. S-DD1, SPC7110 (décompression),
+  4. SuperFX (GSU : véritable second CPU à interpréter puis recompiler),
+  5. SA-1 (second 65816 + MMC + timers).
+- Support des cas particuliers : Satellaview/BS-X, périphériques exotiques.
+- Matrice de compatibilité générée automatiquement à partir d'un DAT (boot, en jeu,
+  son, sauvegarde), publiée dans le dépôt sans ROMs.
+
+**Sortie :** couverture mesurée et publiée ; chaque nouveau coprocesseur a ses tests
+et sa validation contre la référence.
+
+---
+
+## Sujets transverses
+
+- **Tests :** chaque jalon ajoute ses tests ; les tests dépendant de ROMs
+  commerciales restent locaux (cible Cargo ignorée en CI), seuls les tests
+  homebrew/fixtures libres tournent en CI.
+- **Déterminisme :** pas de thread APU non synchronisé ; toute parallélisation
+  éventuelle doit être déterministe.
+- **Performance :** ne pas optimiser avant M4 ; mesurer à chaque jalon (IPS/temps
+  par frame, coût de la synchro).
+- **Documentation :** ADR pour chaque décision structurante, notes de précision
+  matérielle dans `docs/`.
+
+## Risques principaux et parades
+
+| Risque | Parade |
+|--------|---------|
+| Précision cycle/dot insuffisante (effets mid-scanline, HDMA) | Rendu rattrapé par le CPU à la dot, harnais de comparaison dès M2 |
+| Blocage CPU↔APU (handshake des ports) | SPC700 lockstep avec le 65816 dès M3, pas de thread audio séparé |
+| Recompilation statique incomplète (sauts indirects, code en RAM) | Architecture hybride avec repli interpréteur, validée par hashes |
+| Code C généré cassé par l'optimiseur (UB) | Règles anti-UB, tests GCC/Clang/MSVC, comparaison interpréteur vs recompilé |
+| Scope creep « toute la ludothèque » | Paliers M0→M4 d'abord ; coprocesseurs en M6 uniquement après M4 |
+| Légalité | Aucune ROM/firmware/code généré dans le dépôt ; CI sur homebrew |
+
+## Premières étapes concrètes (2 semaines)
+
+1. Créer le workspace Cargo et les 2 premières crates, `.gitignore` déjà en place.
+2. Rédiger les ADR 1 à 4.
+3. Installer/configurer ares + Mesen2 et cloner les ROMs de test libres.
+4. Écrire le harnais de comparaison headless (interface commune ares / sfcrecomp).
+5. Mettre en place la CI GitHub Actions Linux + Windows.
+6. Attaquer M1 : chargeur de cartouche + bus + interpréteur 65816.

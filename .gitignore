@@ -1,0 +1,28 @@
+/target
+**/*.rs.bk
+
+# ROMs et fichiers de cartouches (jamais dans le dépôt)
+*.sfc
+*.smc
+*.fig
+*.swc
+*.ufo
+*.bin
+!tests/fixtures/**/*.bin
+
+# Sorties de compilation / recompilation
+/build
+/out
+/generated
+*.o
+*.obj
+*.a
+*.lib
+*.dll
+*.so
+*.exe
+*.pdb
+
+# Divers
+.DS_Store
+*.log
