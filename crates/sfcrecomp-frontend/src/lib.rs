@@ -32,6 +32,13 @@ const SC_LEFT: c_int = 80;
 const SC_DOWN: c_int = 81;
 const SC_UP: c_int = 82;
 
+// Keycodes SDL (libellés des touches, indépendants de la disposition).
+const SDLK_A: u32 = 0x61;
+const SDLK_C: u32 = 0x63;
+const SDLK_S: u32 = 0x73;
+const SDLK_X: u32 = 0x78;
+const SDLK_Z: u32 = 0x7a;
+
 #[repr(C)]
 struct FRect {
     x: f32,
@@ -58,6 +65,7 @@ type FnRenderTexture =
 type FnRenderPresent = unsafe extern "C" fn(*mut c_void) -> u8;
 type FnPollEvent = unsafe extern "C" fn(*mut c_void) -> u8;
 type FnGetKeyboardState = unsafe extern "C" fn(*mut c_int) -> *const u8;
+type FnGetScancodeFromKey = unsafe extern "C" fn(u32, *mut c_void) -> c_int;
 
 struct Sdl {
     _lib: Library,
@@ -78,6 +86,7 @@ struct Sdl {
     render_present: FnRenderPresent,
     poll_event: FnPollEvent,
     get_keyboard_state: FnGetKeyboardState,
+    get_scancode_from_key: Option<FnGetScancodeFromKey>,
 }
 
 impl Sdl {
@@ -106,6 +115,11 @@ impl Sdl {
                 }
             }};
         }
+        let get_scancode_from_key = unsafe {
+            lib.get::<FnGetScancodeFromKey>(b"SDL_GetScancodeFromKey\0")
+                .ok()
+                .map(|s| *s)
+        };
         let sdl = Self {
             init: sym!(b"SDL_Init\0": FnInit),
             quit: sym!(b"SDL_Quit\0": FnQuit),
@@ -124,6 +138,7 @@ impl Sdl {
             render_present: sym!(b"SDL_RenderPresent\0": FnRenderPresent),
             poll_event: sym!(b"SDL_PollEvent\0": FnPollEvent),
             get_keyboard_state: sym!(b"SDL_GetKeyboardState\0": FnGetKeyboardState),
+            get_scancode_from_key,
             _lib: lib,
         };
         Ok(sdl)
@@ -139,6 +154,19 @@ impl Sdl {
             }
         }
     }
+
+    /// Scancode physique correspondant au libellé de touche `keycode` dans la
+    /// disposition clavier courante (AZERTY, QWERTY, QWERTZ…), avec repli sur
+    /// le scancode QWERTY si l'API SDL 3.2+ n'est pas disponible.
+    fn scancode_for_key(&self, keycode: u32, fallback: c_int) -> c_int {
+        if let Some(f) = self.get_scancode_from_key {
+            let sc = unsafe { f(keycode, std::ptr::null_mut()) };
+            if (0..512).contains(&sc) {
+                return sc;
+            }
+        }
+        fallback
+    }
 }
 
 /// Fenêtre SDL3 + texture de rendu.
@@ -152,6 +180,11 @@ pub struct Frontend {
     height: i32,
     scale: i32,
     pub quit: bool,
+    key_b: c_int,
+    key_a: c_int,
+    key_y: c_int,
+    key_x: c_int,
+    key_l: c_int,
 }
 
 impl Frontend {
@@ -203,6 +236,14 @@ impl Frontend {
             }
             return Err(format!("SDL_CreateTexture a échoué : {e}"));
         }
+        // Correspondance par libellé de touche : sur AZERTY, Z est au
+        // scancode physique W et A au scancode physique Q ; sur QWERTY ce
+        // sont Z et A. Les autres touches (X, S, C, Espace…) sont communes.
+        let key_b = sdl.scancode_for_key(SDLK_Z, SC_Z);
+        let key_a = sdl.scancode_for_key(SDLK_X, SC_X);
+        let key_y = sdl.scancode_for_key(SDLK_A, SC_A);
+        let key_x = sdl.scancode_for_key(SDLK_S, SC_S);
+        let key_l = sdl.scancode_for_key(SDLK_C, SC_C);
         Ok(Self {
             sdl,
             window,
@@ -213,6 +254,11 @@ impl Frontend {
             height: 239,
             scale,
             quit: false,
+            key_b,
+            key_a,
+            key_y,
+            key_x,
+            key_l,
         })
     }
 
@@ -243,12 +289,12 @@ impl Frontend {
         }
         // Format joypad SNES : B,Y,Select,Start,Up,Down,Left,Right,A,X,L,R.
         let mut j = 0u16;
-        if down(SC_Z) {
+        if down(self.key_b) {
             j |= 1 << 0;
-        } // B
-        if down(SC_A) {
+        } // B (touche Z)
+        if down(self.key_y) {
             j |= 1 << 1;
-        } // Y
+        } // Y (touche A)
         if down(SC_BACKSPACE) {
             j |= 1 << 2;
         } // Select
@@ -267,15 +313,15 @@ impl Frontend {
         if down(SC_RIGHT) {
             j |= 1 << 7;
         }
-        if down(SC_X) {
+        if down(self.key_a) {
             j |= 1 << 8;
-        } // A
-        if down(SC_S) {
+        } // A (touche X)
+        if down(self.key_x) {
             j |= 1 << 9;
-        } // X
-        if down(SC_C) {
+        } // X (touche S)
+        if down(self.key_l) {
             j |= 1 << 10;
-        } // L
+        } // L (touche C)
         if down(SC_SPACE) {
             j |= 1 << 11;
         } // R

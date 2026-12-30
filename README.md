@@ -62,7 +62,8 @@ cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
   --hash-frames --dump-frame frame.rgb rom.sfc
 ```
 
-Contrôles clavier : flèches (D-pad), Z/X (B/A), A/S (Y/X), C/Espace (L/R),
+Contrôles clavier (d’après le libellé des touches, donc valables en AZERTY
+comme en QWERTY) : flèches (D-pad), Z/X (B/A), A/S (Y/X), C/Espace (L/R),
 Entrée (Start), Retour arrière (Select), Échap (quitter).
 
 Le harnais Mesen2 passe automatiquement `--snes.DisableFrameSkipping=true` et
