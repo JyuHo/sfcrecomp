@@ -62,9 +62,14 @@ cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
   --hash-frames --dump-frame frame.rgb rom.sfc
 ```
 
-Contrôles clavier (d’après le libellé des touches, donc valables en AZERTY
-comme en QWERTY) : flèches (D-pad), Z/X (B/A), A/S (Y/X), C/Espace (L/R),
-Entrée (Start), Retour arrière (Select), Échap (quitter).
+Contrôles clavier (AZERTY et QWERTY, les deux positions physiques de Z et A
+sont prises en charge) : flèches (D-pad), Z/X (B/A), A/S (Y/X), C/Espace
+(L/R), Entrée (Start), Retour arrière (Select), Échap (quitter).
+
+Manette SDL Gamepad (DualShock 4, etc.) : Croix = B, Rond = A, Carré = Y,
+Triangle = X, croix directionnelle = D-pad, L1/R1 ou L2/R2 = L/R, Share/Back =
+Select, Options/Start = Start. Branchement à chaud géré ; pour diagnostiquer
+les entrées : `SFCRECOMP_INPUT_DEBUG=1 ./target/release/sfcrecomp run rom.sfc`.
 
 Le harnais Mesen2 passe automatiquement `--snes.DisableFrameSkipping=true` et
 `--snes.RamPowerOnState=AllZeros` : sans ces options, Mesen2 saute des rendus

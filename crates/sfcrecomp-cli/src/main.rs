@@ -111,7 +111,7 @@ fn run_gui(rom: &std::path::Path, frames: Option<u64>) -> Result<(), String> {
     let mut snes = Snes::new(cart, None);
     let mut frontend = sfcrecomp_frontend::Frontend::new(&title)?;
     eprintln!(
-        "sfcrecomp: Échap pour quitter ; flèches = D-pad, Z/X = B/A, A/S = Y/X, C/Espace = L/R (touches selon leur libellé AZERTY/QWERTY), Entrée = Start, Retour arrière = Select."
+        "sfcrecomp: Échap pour quitter. Clavier (AZERTY/QWERTY) : flèches = D-pad, Z/X = B/A, A/S = Y/X, C/Espace = L/R, Entrée = Start, Retour arrière = Select. Manette : Croix=B, Rond=A, Carré=Y, Triangle=X, L1/R1 ou L2/R2=L/R, Share=Select, Options=Start."
     );
     frontend.run(&mut snes, frames)
 }

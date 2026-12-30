@@ -4,6 +4,9 @@
 //! afin que le dépôt et la CI compilent sans dépendre des bibliothèques de
 //! développement SDL. Le rendu utilise une texture XRGB8888 256×239 mise à
 //! l'échelle ×3 dans une fenêtre 768×717, avec vsync.
+//!
+//! Entrées : clavier (touches repérées par leur position physique compatible
+//! AZERTY et QWERTY) + manettes SDL Gamepad (DualShock 4, Xbox, etc.).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::time::{Duration, Instant};
@@ -13,14 +16,17 @@ use sfcrecomp_core::cpu::HaltState;
 use sfcrecomp_core::{Region, Snes};
 
 const SDL_INIT_VIDEO: u32 = 0x0000_0020;
+const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
 const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
 const SDL_PIXELFORMAT_XRGB8888: u32 = 0x1616_1804;
 const SDL_EVENT_QUIT: u32 = 0x100;
 
-// Scancodes SDL3.
+// Scancodes physiques SDL3 (positions USB HID).
 const SC_A: c_int = 4;
 const SC_C: c_int = 6;
+const SC_Q: c_int = 20;
 const SC_S: c_int = 22;
+const SC_W: c_int = 26;
 const SC_X: c_int = 27;
 const SC_Z: c_int = 29;
 const SC_RETURN: c_int = 40;
@@ -32,12 +38,22 @@ const SC_LEFT: c_int = 80;
 const SC_DOWN: c_int = 81;
 const SC_UP: c_int = 82;
 
-// Keycodes SDL (libellés des touches, indépendants de la disposition).
-const SDLK_A: u32 = 0x61;
-const SDLK_C: u32 = 0x63;
-const SDLK_S: u32 = 0x73;
-const SDLK_X: u32 = 0x78;
-const SDLK_Z: u32 = 0x7a;
+// Boutons SDL_Gamepad (SDL3).
+const GP_BUTTON_SOUTH: c_int = 0; // Croix (PS) / A (Xbox)
+const GP_BUTTON_EAST: c_int = 1; // Rond (PS) / B (Xbox)
+const GP_BUTTON_WEST: c_int = 2; // Carré (PS) / X (Xbox)
+const GP_BUTTON_NORTH: c_int = 3; // Triangle (PS) / Y (Xbox)
+const GP_BUTTON_BACK: c_int = 4; // Share / Back
+const GP_BUTTON_START: c_int = 6;
+const GP_BUTTON_LEFT_SHOULDER: c_int = 9;
+const GP_BUTTON_RIGHT_SHOULDER: c_int = 10;
+const GP_BUTTON_DPAD_UP: c_int = 11;
+const GP_BUTTON_DPAD_DOWN: c_int = 12;
+const GP_BUTTON_DPAD_LEFT: c_int = 13;
+const GP_BUTTON_DPAD_RIGHT: c_int = 14;
+
+const GP_AXIS_LEFT_TRIGGER: c_int = 4;
+const GP_AXIS_RIGHT_TRIGGER: c_int = 5;
 
 #[repr(C)]
 struct FRect {
@@ -48,6 +64,7 @@ struct FRect {
 }
 
 type FnInit = unsafe extern "C" fn(u32) -> u8;
+type FnInitSubSystem = unsafe extern "C" fn(u32) -> u8;
 type FnQuit = unsafe extern "C" fn();
 type FnGetError = unsafe extern "C" fn() -> *const c_char;
 type FnCreateWindow = unsafe extern "C" fn(*const c_char, c_int, c_int, u64) -> *mut c_void;
@@ -65,11 +82,19 @@ type FnRenderTexture =
 type FnRenderPresent = unsafe extern "C" fn(*mut c_void) -> u8;
 type FnPollEvent = unsafe extern "C" fn(*mut c_void) -> u8;
 type FnGetKeyboardState = unsafe extern "C" fn(*mut c_int) -> *const u8;
-type FnGetScancodeFromKey = unsafe extern "C" fn(u32, *mut c_void) -> c_int;
+type FnGetGamepads = unsafe extern "C" fn(*mut c_int) -> *mut u32;
+type FnFree = unsafe extern "C" fn(*mut c_void);
+type FnOpenGamepad = unsafe extern "C" fn(u32) -> *mut c_void;
+type FnCloseGamepad = unsafe extern "C" fn(*mut c_void);
+type FnGetGamepadButton = unsafe extern "C" fn(*mut c_void, c_int) -> u8;
+type FnGetGamepadAxis = unsafe extern "C" fn(*mut c_void, c_int) -> i16;
+type FnGamepadConnected = unsafe extern "C" fn(*mut c_void) -> u8;
+type FnGetGamepadName = unsafe extern "C" fn(*mut c_void) -> *const c_char;
 
 struct Sdl {
     _lib: Library,
     init: FnInit,
+    init_subsystem: FnInitSubSystem,
     quit: FnQuit,
     get_error: FnGetError,
     create_window: FnCreateWindow,
@@ -86,7 +111,14 @@ struct Sdl {
     render_present: FnRenderPresent,
     poll_event: FnPollEvent,
     get_keyboard_state: FnGetKeyboardState,
-    get_scancode_from_key: Option<FnGetScancodeFromKey>,
+    get_gamepads: FnGetGamepads,
+    free: FnFree,
+    open_gamepad: FnOpenGamepad,
+    close_gamepad: FnCloseGamepad,
+    get_gamepad_button: FnGetGamepadButton,
+    get_gamepad_axis: FnGetGamepadAxis,
+    gamepad_connected: FnGamepadConnected,
+    get_gamepad_name: FnGetGamepadName,
 }
 
 impl Sdl {
@@ -115,13 +147,9 @@ impl Sdl {
                 }
             }};
         }
-        let get_scancode_from_key = unsafe {
-            lib.get::<FnGetScancodeFromKey>(b"SDL_GetScancodeFromKey\0")
-                .ok()
-                .map(|s| *s)
-        };
         let sdl = Self {
             init: sym!(b"SDL_Init\0": FnInit),
+            init_subsystem: sym!(b"SDL_InitSubSystem\0": FnInitSubSystem),
             quit: sym!(b"SDL_Quit\0": FnQuit),
             get_error: sym!(b"SDL_GetError\0": FnGetError),
             create_window: sym!(b"SDL_CreateWindow\0": FnCreateWindow),
@@ -138,7 +166,14 @@ impl Sdl {
             render_present: sym!(b"SDL_RenderPresent\0": FnRenderPresent),
             poll_event: sym!(b"SDL_PollEvent\0": FnPollEvent),
             get_keyboard_state: sym!(b"SDL_GetKeyboardState\0": FnGetKeyboardState),
-            get_scancode_from_key,
+            get_gamepads: sym!(b"SDL_GetGamepads\0": FnGetGamepads),
+            free: sym!(b"SDL_free\0": FnFree),
+            open_gamepad: sym!(b"SDL_OpenGamepad\0": FnOpenGamepad),
+            close_gamepad: sym!(b"SDL_CloseGamepad\0": FnCloseGamepad),
+            get_gamepad_button: sym!(b"SDL_GetGamepadButton\0": FnGetGamepadButton),
+            get_gamepad_axis: sym!(b"SDL_GetGamepadAxis\0": FnGetGamepadAxis),
+            gamepad_connected: sym!(b"SDL_GamepadConnected\0": FnGamepadConnected),
+            get_gamepad_name: sym!(b"SDL_GetGamepadName\0": FnGetGamepadName),
             _lib: lib,
         };
         Ok(sdl)
@@ -154,22 +189,9 @@ impl Sdl {
             }
         }
     }
-
-    /// Scancode physique correspondant au libellé de touche `keycode` dans la
-    /// disposition clavier courante (AZERTY, QWERTY, QWERTZ…), avec repli sur
-    /// le scancode QWERTY si l'API SDL 3.2+ n'est pas disponible.
-    fn scancode_for_key(&self, keycode: u32, fallback: c_int) -> c_int {
-        if let Some(f) = self.get_scancode_from_key {
-            let sc = unsafe { f(keycode, std::ptr::null_mut()) };
-            if (0..512).contains(&sc) {
-                return sc;
-            }
-        }
-        fallback
-    }
 }
 
-/// Fenêtre SDL3 + texture de rendu.
+/// Fenêtre SDL3 + texture de rendu + entrées clavier/manette.
 pub struct Frontend {
     sdl: Sdl,
     window: *mut c_void,
@@ -180,11 +202,12 @@ pub struct Frontend {
     height: i32,
     scale: i32,
     pub quit: bool,
-    key_b: c_int,
-    key_a: c_int,
-    key_y: c_int,
-    key_x: c_int,
-    key_l: c_int,
+    gamepad: *mut c_void,
+    gamepad_name: String,
+    next_gamepad_scan: Instant,
+    input_debug: bool,
+    debug_last_input: u16,
+    debug_last_scancodes: [u64; 8],
 }
 
 impl Frontend {
@@ -194,6 +217,9 @@ impl Frontend {
             if (sdl.init)(SDL_INIT_VIDEO) == 0 {
                 return Err(format!("SDL_Init a échoué : {}", sdl.err()));
             }
+            // Sous-système manette optionnel : si son initialisation échoue,
+            // le clavier reste utilisable.
+            let _ = (sdl.init_subsystem)(SDL_INIT_GAMEPAD);
         }
         let c_title = CString::new(title).unwrap_or_else(|_| CString::new("sfcrecomp").unwrap());
         // 256×239 ×3 = 768×717.
@@ -236,15 +262,8 @@ impl Frontend {
             }
             return Err(format!("SDL_CreateTexture a échoué : {e}"));
         }
-        // Correspondance par libellé de touche : sur AZERTY, Z est au
-        // scancode physique W et A au scancode physique Q ; sur QWERTY ce
-        // sont Z et A. Les autres touches (X, S, C, Espace…) sont communes.
-        let key_b = sdl.scancode_for_key(SDLK_Z, SC_Z);
-        let key_a = sdl.scancode_for_key(SDLK_X, SC_X);
-        let key_y = sdl.scancode_for_key(SDLK_A, SC_A);
-        let key_x = sdl.scancode_for_key(SDLK_S, SC_S);
-        let key_l = sdl.scancode_for_key(SDLK_C, SC_C);
-        Ok(Self {
+        let input_debug = std::env::var_os("SFCRECOMP_INPUT_DEBUG").is_some();
+        let mut frontend = Self {
             sdl,
             window,
             renderer,
@@ -254,12 +273,55 @@ impl Frontend {
             height: 239,
             scale,
             quit: false,
-            key_b,
-            key_a,
-            key_y,
-            key_x,
-            key_l,
-        })
+            gamepad: std::ptr::null_mut(),
+            gamepad_name: String::new(),
+            next_gamepad_scan: Instant::now(),
+            input_debug,
+            debug_last_input: 0,
+            debug_last_scancodes: [0; 8],
+        };
+        frontend.try_open_gamepad();
+        if input_debug {
+            eprintln!(
+                "sfcrecomp: input debug actif (clavier AZERTY/QWERTY + manette) ; \
+                 Z/W = B, X = A, A/Q = Y, S = X, C = L, Espace = R"
+            );
+        }
+        Ok(frontend)
+    }
+
+    fn try_open_gamepad(&mut self) {
+        if !self.gamepad.is_null() {
+            return;
+        }
+        let mut count: c_int = 0;
+        let ids = unsafe { (self.sdl.get_gamepads)(&mut count) };
+        if ids.is_null() || count <= 0 {
+            if !ids.is_null() {
+                unsafe { (self.sdl.free)(ids as *mut c_void) };
+            }
+            self.next_gamepad_scan = Instant::now() + Duration::from_secs(2);
+            return;
+        }
+        for i in 0..count {
+            let id = unsafe { *ids.add(i as usize) };
+            let gp = unsafe { (self.sdl.open_gamepad)(id) };
+            if !gp.is_null() {
+                let name_ptr = unsafe { (self.sdl.get_gamepad_name)(gp) };
+                let name = if name_ptr.is_null() {
+                    "manette".to_string()
+                } else {
+                    unsafe { CStr::from_ptr(name_ptr).to_string_lossy().into_owned() }
+                };
+                unsafe { (self.sdl.free)(ids as *mut c_void) };
+                self.gamepad = gp;
+                self.gamepad_name = name;
+                eprintln!("sfcrecomp: manette connectée : {}", self.gamepad_name);
+                return;
+            }
+        }
+        unsafe { (self.sdl.free)(ids as *mut c_void) };
+        self.next_gamepad_scan = Instant::now() + Duration::from_secs(2);
     }
 
     fn poll_events(&mut self) {
@@ -287,20 +349,37 @@ impl Frontend {
         if down(SC_ESCAPE) {
             self.quit = true;
         }
+        if self.input_debug {
+            let mut mask = [0u64; 8];
+            for (i, &v) in keys.iter().enumerate().take(512) {
+                if v != 0 {
+                    mask[i / 64] |= 1u64 << (i % 64);
+                }
+            }
+            if mask != self.debug_last_scancodes {
+                let active: Vec<usize> = (0..512)
+                    .filter(|&i| mask[i / 64] & (1u64 << (i % 64)) != 0)
+                    .collect();
+                eprintln!("sfcrecomp: scancodes clavier actifs = {active:?}");
+                self.debug_last_scancodes = mask;
+            }
+        }
         // Format joypad SNES : B,Y,Select,Start,Up,Down,Left,Right,A,X,L,R.
+        // Les libellés Z/A diffèrent entre AZERTY et QWERTY : on accepte les
+        // deux positions physiques pour Z (scancodes W et Z) et A (Q et A).
         let mut j = 0u16;
-        if down(self.key_b) {
-            j |= 1 << 0;
-        } // B (touche Z)
-        if down(self.key_y) {
-            j |= 1 << 1;
-        } // Y (touche A)
+        if down(SC_W) || down(SC_Z) {
+            j |= 1 << 0; // B : touche Z (AZERTY physique W, QWERTY physique Z)
+        }
+        if down(SC_Q) || down(SC_A) {
+            j |= 1 << 1; // Y : touche A (AZERTY physique Q, QWERTY physique A)
+        }
         if down(SC_BACKSPACE) {
-            j |= 1 << 2;
-        } // Select
+            j |= 1 << 2; // Select
+        }
         if down(SC_RETURN) {
-            j |= 1 << 3;
-        } // Start
+            j |= 1 << 3; // Start
+        }
         if down(SC_UP) {
             j |= 1 << 4;
         }
@@ -313,18 +392,80 @@ impl Frontend {
         if down(SC_RIGHT) {
             j |= 1 << 7;
         }
-        if down(self.key_a) {
-            j |= 1 << 8;
-        } // A (touche X)
-        if down(self.key_x) {
-            j |= 1 << 9;
-        } // X (touche S)
-        if down(self.key_l) {
-            j |= 1 << 10;
-        } // L (touche C)
+        if down(SC_X) {
+            j |= 1 << 8; // A : touche X
+        }
+        if down(SC_S) {
+            j |= 1 << 9; // X : touche S
+        }
+        if down(SC_C) {
+            j |= 1 << 10; // L : touche C
+        }
         if down(SC_SPACE) {
-            j |= 1 << 11;
-        } // R
+            j |= 1 << 11; // R : Espace
+        }
+        j
+    }
+
+    fn poll_gamepad(&mut self) -> u16 {
+        if self.gamepad.is_null() {
+            if Instant::now() >= self.next_gamepad_scan {
+                self.try_open_gamepad();
+            }
+            if self.gamepad.is_null() {
+                return 0;
+            }
+        }
+        let gp = self.gamepad;
+        if unsafe { (self.sdl.gamepad_connected)(gp) } == 0 {
+            eprintln!("sfcrecomp: manette déconnectée");
+            unsafe { (self.sdl.close_gamepad)(gp) };
+            self.gamepad = std::ptr::null_mut();
+            self.gamepad_name.clear();
+            self.next_gamepad_scan = Instant::now();
+            return 0;
+        }
+        let pressed = |b: c_int| -> bool { unsafe { (self.sdl.get_gamepad_button)(gp, b) != 0 } };
+        let axis = |a: c_int| -> i16 { unsafe { (self.sdl.get_gamepad_axis)(gp, a) } };
+        // Disposition SNES (B bas, A droite, Y gauche, X haut) = positions
+        // DualShock 4 (Croix bas, Rond droite, Carré gauche, Triangle haut).
+        let mut j = 0u16;
+        if pressed(GP_BUTTON_SOUTH) {
+            j |= 1 << 0; // B
+        }
+        if pressed(GP_BUTTON_WEST) {
+            j |= 1 << 1; // Y
+        }
+        if pressed(GP_BUTTON_BACK) {
+            j |= 1 << 2; // Select (Share)
+        }
+        if pressed(GP_BUTTON_START) {
+            j |= 1 << 3; // Start (Options)
+        }
+        if pressed(GP_BUTTON_DPAD_UP) {
+            j |= 1 << 4;
+        }
+        if pressed(GP_BUTTON_DPAD_DOWN) {
+            j |= 1 << 5;
+        }
+        if pressed(GP_BUTTON_DPAD_LEFT) {
+            j |= 1 << 6;
+        }
+        if pressed(GP_BUTTON_DPAD_RIGHT) {
+            j |= 1 << 7;
+        }
+        if pressed(GP_BUTTON_EAST) {
+            j |= 1 << 8; // A
+        }
+        if pressed(GP_BUTTON_NORTH) {
+            j |= 1 << 9; // X
+        }
+        if pressed(GP_BUTTON_LEFT_SHOULDER) || axis(GP_AXIS_LEFT_TRIGGER) > 16000 {
+            j |= 1 << 10; // L (L1 ou L2)
+        }
+        if pressed(GP_BUTTON_RIGHT_SHOULDER) || axis(GP_AXIS_RIGHT_TRIGGER) > 16000 {
+            j |= 1 << 11; // R (R1 ou R2)
+        }
         j
     }
 
@@ -379,7 +520,28 @@ impl Frontend {
         let mut next_frame = Instant::now() + frame_period;
         while !self.quit {
             self.poll_events();
-            snes.bus.joypad1 = self.read_keys();
+            let kb = self.read_keys();
+            let gp = self.poll_gamepad();
+            let input = kb | gp;
+            if self.input_debug && input != self.debug_last_input {
+                eprintln!(
+                    "sfcrecomp: joypad=0x{input:04x} B={} Y={} Select={} Start={} Up={} Down={} Left={} Right={} A={} X={} L={} R={}",
+                    input & 1,
+                    (input >> 1) & 1,
+                    (input >> 2) & 1,
+                    (input >> 3) & 1,
+                    (input >> 4) & 1,
+                    (input >> 5) & 1,
+                    (input >> 6) & 1,
+                    (input >> 7) & 1,
+                    (input >> 8) & 1,
+                    (input >> 9) & 1,
+                    (input >> 10) & 1,
+                    (input >> 11) & 1,
+                );
+                self.debug_last_input = input;
+            }
+            snes.bus.joypad1 = input;
             // Avance d'une frame (ou s'arrête si STP).
             let before = snes.frames();
             let mut guard = 0u32;
@@ -426,6 +588,9 @@ impl Frontend {
 impl Drop for Frontend {
     fn drop(&mut self) {
         unsafe {
+            if !self.gamepad.is_null() {
+                (self.sdl.close_gamepad)(self.gamepad);
+            }
             (self.sdl.destroy_texture)(self.texture);
             (self.sdl.destroy_renderer)(self.renderer);
             (self.sdl.destroy_window)(self.window);
