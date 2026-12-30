@@ -18,8 +18,8 @@ Recompilateur expérimental SNES (65816 → C11 portable) avec cœur matériel e
 
 ## Statut
 
-**M0 terminé (2026-12-30)** — jalon actif : **M1** (cartouche, bus, interpréteur
-65816). Voir [docs/ROADMAP.md](docs/ROADMAP.md).
+**M0 et M1 terminés (2026-12-30)** — jalon actif : **M2** (PPU Rust, synchro
+dot-level, frontend SDL3). Voir [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ## Structure
 
@@ -37,8 +37,18 @@ tools/run-mesen-harness.sh   Harnais de hashes de frames via Mesen2 headless
 
 ```sh
 cargo test --workspace          # tests unitaires (aucune ROM requise)
-./scripts/fetch-test-roms.sh    # ROMs de test libres + échantillon 65816 (~28 Mo)
+
+# Interpréteur 65816 validé sur SingleStepTests (512 fichiers, ~2,6 Go)
+./scripts/fetch-test-roms.sh --cpu-tests=full
+SFCRECOMP_RUN_CPU_TESTS=1 cargo test -p sfcrecomp-core --release \
+  --test single_step_65816 -- --nocapture
+
+# ROMs de test libres (snes-test-roms) + harnais Mesen2
+./scripts/fetch-test-roms.sh
 ./tools/run-mesen-harness.sh tests/roms/snes-test-roms/inidisp_brightness_delay.sfc 10
+
+# Exécution headless (M1)
+cargo run --release -p sfcrecomp-cli -- run --headless --frames 60 rom.sfc
 ```
 
 Le harnais Mesen2 exige MesenCE 2.2.1 (binaire local `~/Applications/Mesen2/Mesen`,

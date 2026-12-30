@@ -1,7 +1,448 @@
 //! Chargement et description d'une cartouche SNES.
 //!
-//! Prévu au jalon M1 :
-//! - détection du header copier de 512 octets (`.smc` vs `.sfc`) ;
-//! - mappings LoROM / HiROM (ExHiROM en M6), tailles, miroirs, SRAM ;
-//! - vecteurs 65816 (reset, NMI, IRQ, BRK, COP) ;
-//! - identification par SHA-256 / CRC32 et base de cartouches (M5).
+//! Jalon M1 : détection du header copier de 512 octets, mapping LoROM/HiROM,
+//! métadonnées du header interne (titre, type, tailles, pays, checksum),
+//! région NTSC/PAL et taille de SRAM. ExHiROM et la base de cartouches
+//! (identification SHA-256/CRC32) viendront en M5–M6.
+
+use std::fmt;
+use std::fs;
+use std::path::Path;
+
+use crate::Region;
+
+/// Taille du header copier ajouté par certains dumps (`.smc`).
+pub const COPIER_HEADER_SIZE: usize = 512;
+const MIN_ROM_SIZE: usize = 0x8000;
+
+/// Mapping mémoire de la cartouche.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mapping {
+    LoRom,
+    HiRom,
+}
+
+impl fmt::Display for Mapping {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Mapping::LoRom => write!(f, "LoROM"),
+            Mapping::HiRom => write!(f, "HiROM"),
+        }
+    }
+}
+
+/// Erreurs de chargement d'une cartouche.
+#[derive(Debug)]
+pub enum CartridgeError {
+    Io(std::io::Error),
+    TooSmall(usize),
+    UnsupportedSize(usize),
+}
+
+impl fmt::Display for CartridgeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            CartridgeError::Io(e) => write!(f, "lecture de la ROM : {e}"),
+            CartridgeError::TooSmall(n) => {
+                write!(f, "ROM trop petite ({n} octets, minimum {MIN_ROM_SIZE})")
+            }
+            CartridgeError::UnsupportedSize(n) => {
+                write!(f, "taille de ROM non supportée en M1 : {n} octets")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CartridgeError {}
+
+impl From<std::io::Error> for CartridgeError {
+    fn from(e: std::io::Error) -> Self {
+        CartridgeError::Io(e)
+    }
+}
+
+/// Cartouche SNES chargée (ROM sans header copier + métadonnées).
+#[derive(Debug, Clone)]
+pub struct Cartridge {
+    /// Données ROM, header copier retiré.
+    pub rom: Vec<u8>,
+    /// Vrai si un header copier de 512 octets a été retiré.
+    pub had_copier_header: bool,
+    pub mapping: Mapping,
+    /// Offset du header interne dans `rom` (0x7FC0 ou 0xFFC0).
+    pub header_offset: usize,
+    pub title: String,
+    pub map_mode: u8,
+    pub rom_type: u8,
+    pub rom_size_code: u8,
+    pub sram_size_code: u8,
+    pub country: u8,
+    pub version: u8,
+    pub checksum: u16,
+    pub checksum_complement: u16,
+    pub checksum_valid: bool,
+    pub region: Region,
+}
+
+impl Cartridge {
+    /// Charge une cartouche depuis un fichier.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CartridgeError> {
+        let data = fs::read(path)?;
+        Self::from_bytes(data)
+    }
+
+    /// Charge une cartouche depuis des octets bruts (header copier inclus ou non).
+    pub fn from_bytes(mut data: Vec<u8>) -> Result<Self, CartridgeError> {
+        let had_copier_header = data.len() % 0x8000 == COPIER_HEADER_SIZE;
+        if had_copier_header {
+            data.drain(..COPIER_HEADER_SIZE);
+        }
+        if data.len() < MIN_ROM_SIZE {
+            return Err(CartridgeError::TooSmall(data.len()));
+        }
+
+        let (mapping, header_offset) = detect_mapping(&data);
+        let h = &data[header_offset..header_offset + 0x40];
+
+        let title = decode_title(&h[0..21]);
+        let map_mode = h[0x15];
+        let rom_type = h[0x16];
+        let rom_size_code = h[0x17];
+        let sram_size_code = h[0x18];
+        let country = h[0x19];
+        let version = h[0x1B];
+        let checksum_complement = u16::from_le_bytes([h[0x1C], h[0x1D]]);
+        let checksum = u16::from_le_bytes([h[0x1E], h[0x1F]]);
+        let checksum_valid = checksum ^ checksum_complement == 0xFFFF;
+        let region = region_from_country(country);
+
+        Ok(Self {
+            rom: data,
+            had_copier_header,
+            mapping,
+            header_offset,
+            title,
+            map_mode,
+            rom_type,
+            rom_size_code,
+            sram_size_code,
+            country,
+            version,
+            checksum,
+            checksum_complement,
+            checksum_valid,
+            region,
+        })
+    }
+
+    /// Taille de la SRAM en octets (0 si aucune).
+    pub fn sram_size(&self) -> usize {
+        if self.sram_size_code == 0 {
+            0
+        } else {
+            // Code 1 = 2 Ko, 2 = 4 Ko, 3 = 8 Ko, …
+            let shift = self.sram_size_code.min(10) as usize;
+            (1usize << shift) * 1024
+        }
+    }
+
+    /// Vrai si la cartouche est déclarée à batterie (SRAM persistante).
+    pub fn has_battery(&self) -> bool {
+        self.rom_type & 0x02 != 0
+    }
+
+    /// Vecteur reset (mode émulation) lu dans le header interne.
+    pub fn reset_vector(&self) -> u16 {
+        let h = &self.rom[self.header_offset..];
+        u16::from_le_bytes([h[0x3C], h[0x3D]])
+    }
+
+    /// Offset ROM correspondant à une adresse CPU dans la cartouche, ou `None`
+    /// si l'adresse n'est pas mappée sur la ROM.
+    pub fn rom_offset(&self, bank: u8, addr: u16) -> Option<usize> {
+        if bank == 0x7E || bank == 0x7F {
+            return None;
+        }
+        let len = self.rom.len() as u32;
+        match self.mapping {
+            Mapping::LoRom => {
+                // $00-$3F/$80-$BF : $8000-$FFFF ; $40-$7D/$C0-$FF : banque complète.
+                let direct = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+                if direct && addr < 0x8000 {
+                    return None;
+                }
+                let offset = (((bank & 0x7F) as u32) << 15) | (addr as u32 & 0x7FFF);
+                Some(mirror_offset(offset, len))
+            }
+            Mapping::HiRom => {
+                let direct = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+                if direct && addr < 0x8000 {
+                    return None;
+                }
+                let offset = (((bank & 0x3F) as u32) << 16) | addr as u32;
+                Some(mirror_offset(offset, len))
+            }
+        }
+    }
+
+    /// Offset SRAM correspondant à une adresse CPU, ou `None`.
+    pub fn sram_offset(&self, bank: u8, addr: u16) -> Option<usize> {
+        let size = self.sram_size();
+        if size == 0 {
+            return None;
+        }
+        let len = size as u32;
+        match self.mapping {
+            Mapping::LoRom => {
+                if ((0x70..=0x7D).contains(&bank) || bank >= 0xF0) && addr < 0x8000 {
+                    let off = (((bank & 0x0F) as u32) << 15) | (addr as u32 & 0x7FFF);
+                    return Some(mirror_offset(off, len));
+                }
+                None
+            }
+            Mapping::HiRom => {
+                if ((0x30..=0x3F).contains(&bank) || (0xB0..=0xBF).contains(&bank))
+                    && (0x6000..0x8000).contains(&addr)
+                {
+                    let off = (((bank & 0x0F) as u32) << 13) | (addr as u32 & 0x1FFF);
+                    return Some(mirror_offset(off, len));
+                }
+                None
+            }
+        }
+    }
+}
+
+fn mirror_offset(offset: u32, len: u32) -> usize {
+    if len.is_power_of_two() {
+        (offset & (len - 1)) as usize
+    } else {
+        (offset % len) as usize
+    }
+}
+
+fn decode_title(bytes: &[u8]) -> String {
+    let mut s = String::new();
+    for &b in bytes {
+        if b == 0 {
+            break;
+        }
+        let ch = if (0x20..=0x7E).contains(&b) {
+            b as char
+        } else {
+            ' '
+        };
+        s.push(ch);
+    }
+    s.trim().to_string()
+}
+
+/// Conversion code pays (header +0x19) vers NTSC/PAL.
+pub fn region_from_country(country: u8) -> Region {
+    match country {
+        2..=7 | 0x0B | 0x0E | 0x0F => Region::Pal,
+        _ => Region::Ntsc,
+    }
+}
+
+fn header_score(rom: &[u8], base: usize, expected: Mapping) -> i32 {
+    if base + 0x40 > rom.len() {
+        return i32::MIN / 2;
+    }
+    let h = &rom[base..base + 0x40];
+    let mut score = 0;
+
+    let complement = u16::from_le_bytes([h[0x1C], h[0x1D]]);
+    let checksum = u16::from_le_bytes([h[0x1E], h[0x1F]]);
+    if checksum ^ complement == 0xFFFF {
+        score += 8;
+        if checksum != 0 && checksum != 0xFFFF {
+            score += 2;
+        }
+    }
+
+    let map_mode = h[0x15];
+    let map_low = map_mode & 0x0F;
+    if (map_low == 0 || map_low == 1) && (map_mode & 0xF0 == 0x20 || map_mode & 0xF0 == 0x30) {
+        let is_hi = map_low == 1;
+        if (is_hi && expected == Mapping::HiRom) || (!is_hi && expected == Mapping::LoRom) {
+            score += 4;
+        } else {
+            score -= 2;
+        }
+    }
+
+    let reset = u16::from_le_bytes([h[0x3C], h[0x3D]]);
+    if reset >= 0x8000 {
+        score += 2;
+    }
+
+    let printable = h[0..21]
+        .iter()
+        .take_while(|&&b| b != 0)
+        .filter(|&&b| (0x20..=0x7E).contains(&b))
+        .count();
+    score += (printable as i32) / 4;
+
+    if h[0x18] <= 0x0A {
+        score += 1;
+    }
+    if h[0x19] <= 0x10 {
+        score += 1;
+    }
+    score
+}
+
+/// Détecte le mapping LoROM/HiROM par score de header (heuristique M1).
+fn detect_mapping(rom: &[u8]) -> (Mapping, usize) {
+    const LOROM: usize = 0x7FC0;
+    const HIROM: usize = 0xFFC0;
+
+    let lo = header_score(rom, LOROM, Mapping::LoRom);
+    let hi = if rom.len() >= 0x10000 {
+        header_score(rom, HIROM, Mapping::HiRom)
+    } else {
+        i32::MIN / 2
+    };
+
+    if hi > lo {
+        (Mapping::HiRom, HIROM)
+    } else {
+        (Mapping::LoRom, LOROM)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Construit une ROM LoROM synthétique de 64 Ko avec header valide.
+    fn make_lorom(extra: &[u8]) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x10000];
+        let h = &mut rom[0x7FC0..0x8000];
+        let title = b"TEST LOROM";
+        h[..title.len()].copy_from_slice(title);
+        h[0x15] = 0x20; // LoROM / SlowROM
+        h[0x16] = 0x02; // ROM + RAM + battery
+        h[0x17] = 0x05; // 32 Ko en unités de 1 Ko
+        h[0x18] = 0x01; // 2 Ko SRAM
+        h[0x19] = 0x01; // USA (NTSC)
+        h[0x1B] = 0x00;
+        let checksum: u16 = 0x1234;
+        h[0x1C..0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
+        // Vecteurs : reset = $A000, NMI natif = $9000.
+        h[0x2A..0x2C].copy_from_slice(&0x9000u16.to_le_bytes());
+        h[0x3C..0x3E].copy_from_slice(&0xA000u16.to_le_bytes());
+        rom.extend_from_slice(extra);
+        rom
+    }
+
+    /// Construit une ROM HiROM synthétique de 64 Ko.
+    fn make_hirom() -> Vec<u8> {
+        let mut rom = vec![0u8; 0x10000];
+        let h = &mut rom[0xFFC0..0x10000];
+        let title = b"TEST HIROM";
+        h[..title.len()].copy_from_slice(title);
+        h[0x15] = 0x31; // HiROM / FastROM
+        h[0x16] = 0x00;
+        h[0x17] = 0x05;
+        h[0x18] = 0x00;
+        h[0x19] = 0x02; // Europe (PAL)
+        let checksum: u16 = 0xBEEF;
+        h[0x1C..0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
+        h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom
+    }
+
+    #[test]
+    fn loads_lorom_header() {
+        let cart = Cartridge::from_bytes(make_lorom(&[])).unwrap();
+        assert_eq!(cart.mapping, Mapping::LoRom);
+        assert_eq!(cart.header_offset, 0x7FC0);
+        assert!(!cart.had_copier_header);
+        assert_eq!(cart.title, "TEST LOROM");
+        assert_eq!(cart.map_mode, 0x20);
+        assert_eq!(cart.rom_type, 0x02);
+        assert_eq!(cart.sram_size(), 2048);
+        assert!(cart.has_battery());
+        assert!(cart.checksum_valid);
+        assert_eq!(cart.checksum, 0x1234);
+        assert_eq!(cart.region, Region::Ntsc);
+        assert_eq!(cart.reset_vector(), 0xA000);
+    }
+
+    #[test]
+    fn strips_copier_header() {
+        let mut data = vec![0xAAu8; 512];
+        data.extend_from_slice(&make_lorom(&[]));
+        let cart = Cartridge::from_bytes(data).unwrap();
+        assert!(cart.had_copier_header);
+        assert_eq!(cart.rom.len(), 0x10000);
+        assert_eq!(cart.title, "TEST LOROM");
+        assert_eq!(cart.mapping, Mapping::LoRom);
+    }
+
+    #[test]
+    fn loads_hirom_header_and_pal_region() {
+        let cart = Cartridge::from_bytes(make_hirom()).unwrap();
+        assert_eq!(cart.mapping, Mapping::HiRom);
+        assert_eq!(cart.header_offset, 0xFFC0);
+        assert_eq!(cart.title, "TEST HIROM");
+        assert_eq!(cart.sram_size(), 0);
+        assert!(!cart.has_battery());
+        assert!(cart.checksum_valid);
+        assert_eq!(cart.region, Region::Pal);
+        assert_eq!(cart.reset_vector(), 0x8000);
+    }
+
+    #[test]
+    fn lorom_rom_mapping_and_mirrors() {
+        let cart = Cartridge::from_bytes(make_lorom(&[])).unwrap();
+        // Bank $00, $8000 -> offset 0 ; $FFFF -> 0x7FFF.
+        assert_eq!(cart.rom_offset(0x00, 0x8000), Some(0));
+        assert_eq!(cart.rom_offset(0x00, 0xFFFF), Some(0x7FFF));
+        // Bank $01, $8000 -> offset 0x8000.
+        assert_eq!(cart.rom_offset(0x01, 0x8000), Some(0x8000));
+        // Miroir bank $80.
+        assert_eq!(cart.rom_offset(0x80, 0x8000), Some(0));
+        // Banque complète $40 : les deux moitiés miroitent le même chunk.
+        assert_eq!(cart.rom_offset(0x40, 0x0000), cart.rom_offset(0x40, 0x8000));
+        // Bas de banque $00/$40 non mappé pour LoROM hors zone directe.
+        assert_eq!(cart.rom_offset(0x00, 0x1234), None);
+        assert_eq!(cart.rom_offset(0x7E, 0x8000), None);
+        // Miroir de taille : ROM 64 Ko -> offset répété tous les 64 Ko.
+        assert_eq!(cart.rom_offset(0x02, 0x8000), Some(0));
+    }
+
+    #[test]
+    fn hirom_rom_mapping_and_mirrors() {
+        let cart = Cartridge::from_bytes(make_hirom()).unwrap();
+        assert_eq!(cart.rom_offset(0x00, 0x8000), Some(0x8000));
+        assert_eq!(cart.rom_offset(0x00, 0xFFFF), Some(0xFFFF));
+        assert_eq!(cart.rom_offset(0x01, 0x8000), Some(0x18000 & 0xFFFF));
+        // Banque complète $40 : offset = (0x40 & 0x3F) << 16 = 0.
+        assert_eq!(cart.rom_offset(0x40, 0x0000), Some(0));
+        assert_eq!(cart.rom_offset(0x40, 0xFFFF), Some(0xFFFF));
+        assert_eq!(cart.rom_offset(0x00, 0x7FFF), None);
+    }
+
+    #[test]
+    fn sram_mapping() {
+        let cart = Cartridge::from_bytes(make_lorom(&[])).unwrap();
+        assert_eq!(cart.sram_offset(0x70, 0x0000), Some(0));
+        assert_eq!(cart.sram_offset(0x70, 0x07FF), Some(0x7FF));
+        assert_eq!(cart.sram_offset(0x70, 0x0800), Some(0x0)); // miroir 2 Ko
+        assert_eq!(cart.sram_offset(0x00, 0x6000), None);
+        assert_eq!(cart.sram_offset(0x70, 0x8000), None);
+    }
+
+    #[test]
+    fn rejects_tiny_rom() {
+        assert!(matches!(
+            Cartridge::from_bytes(vec![0; 1024]),
+            Err(CartridgeError::TooSmall(1024))
+        ));
+    }
+}

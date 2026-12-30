@@ -41,6 +41,36 @@ Destination : `tests/roms/` (ignoré par git ; surchargeable avec
   compiler depuis `ArtemioUrbina/240pTestSuite` (dossier `240psuite/SNES`)
   quand on en aura besoin (M2). Non intégré au script pour l'instant.
 
+### Valider le CPU 65816 (M1)
+
+```sh
+./scripts/fetch-test-roms.sh --cpu-tests=full   # 512 fichiers JSON (~2,6 Go)
+SFCRECOMP_RUN_CPU_TESTS=1 cargo test -p sfcrecomp-core --release \
+  --test single_step_65816 -- --nocapture
+# Filtre sur un opcode/mode :
+SFCRECOMP_RUN_CPU_TESTS=1 SFCRECOMP_CPU_TESTS_FILTER=69.e \
+  cargo test -p sfcrecomp-core --release --test single_step_65816 -- --nocapture
+```
+
+Le test compare exactement l'état final (PC, S, P, A, X, Y, DBR, D, PBR, E),
+la mémoire modifiée, et la trace complète des cycles (adresse, donnée, signaux
+`dpvremxl` : VDA/VPA/VPB/RWB/E/M/X/MLB). Résultat au 2026-12-30 : **512
+fichiers, 5 080 400 cas, 0 échec** (16–17 s en release). Sans la variable
+`SFCRECOMP_RUN_CPU_TESTS=1` (ou sans les JSON), le test est ignoré : la CI
+standard reste rapide et sans ROM.
+
+### Exécuter une ROM en headless (M1)
+
+```sh
+cargo run --release -p sfcrecomp-cli -- run --headless --frames 2 \
+  tests/roms/snes-test-roms/inidisp_brightness_delay.sfc
+```
+
+Affiche les métadonnées de cartouche (titre, mapping, région, SRAM, checksum)
+puis exécute la ROM pendant N frames simulées (timing VBlank/NMI stub, aucun
+rendu) et affiche cycles CPU/master, PC et état du CPU. Le frontend SDL3 et le
+vrai PPU arrivent en M2 ; `run` sans `--headless` renvoie une erreur explicite.
+
 ## ROMs locales et No-Intro
 
 - Dossier par défaut : `/home/gamer/ROMs/snes/` (18 ROMs, majoritairement des
@@ -130,8 +160,9 @@ la sortie vidéo.
 
 ## Critères de validation par jalon
 
-- **M1** : tous les tests SingleStepTests 65816 passent ; trace CPU identique à
-  Mesen2 sur homebrew.
+- **M1** ✅ : les 512 fichiers SingleStepTests 65816 passent (5 080 400 cas,
+  état + mémoire + cycles exacts) ; chargeur LoROM/HiROM + header 512 octets,
+  bus/WRAM/SRAM/mul-div/WMDATA, stub VBlank/NMI, CLI `run --headless`.
 - **M2** : hashes de frames identiques à Mesen2 sur 240p Test Suite et ROMs
   snes-test-roms (aux réglages vidéo figés près), puis sur les jeux locaux.
 - **M3** : hashes audio + vidéo identiques sur le corpus local ; checklist

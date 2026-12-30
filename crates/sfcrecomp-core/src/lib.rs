@@ -5,14 +5,18 @@
 //! recompilateur (jalon M4) ne contient que le code 65816 traduit et appelle ce
 //! cœur via une ABI C stable (voir `docs/adr/0001-frontiere-rust-c-et-abi.md`).
 //!
-//! État d'avancement : squelette du jalon M0. Les modules sont implémentés aux
-//! jalons M1 (cartouche, bus, CPU), M2 (PPU, synchro) et M3 (APU, audio).
+//! État d'avancement : jalon M1 — cartouche, bus (stubs I/O, timing VBlank),
+//! interpréteur 65816 validé sur SingleStepTests, machine `Snes` headless.
+//! Le vrai PPU arrive en M2, l'APU en M3.
 
 pub mod apu;
 pub mod bus;
 pub mod cartridge;
 pub mod cpu;
 pub mod ppu;
+pub mod system;
+
+pub use system::Snes;
 
 /// Région / norme vidéo d'une cartouche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

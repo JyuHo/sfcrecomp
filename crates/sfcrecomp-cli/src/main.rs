@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
+use sfcrecomp_core::Snes;
+use sfcrecomp_core::cartridge::Cartridge;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -18,16 +20,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Exécute une ROM avec l'interpréteur (M1 : headless basique, M2 : SDL3).
+    /// Exécute une ROM avec l'interpréteur (M1 : headless ; M2 : SDL3).
     Run {
         /// Chemin de la ROM (.sfc / .smc).
         rom: PathBuf,
-        /// Désactive la vidéo, l'audio et les entrées (harnais de test).
+        /// Désactive la vidéo, l'audio et les entrées (sortie texte).
         #[arg(long)]
         headless: bool,
         /// Nombre de frames à exécuter avant de s'arrêter (headless).
-        #[arg(long)]
-        frames: Option<u32>,
+        #[arg(long, default_value_t = 60)]
+        frames: u32,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -52,16 +54,22 @@ fn main() -> ExitCode {
             rom,
             headless,
             frames,
-        } => not_yet_implemented(
-            "run",
-            "M1",
-            &format!(
-                "rom={}, headless={}, frames={:?}",
-                rom.display(),
-                headless,
-                frames
-            ),
-        ),
+        } => {
+            if !headless {
+                eprintln!(
+                    "sfcrecomp: le frontend SDL3 sera disponible au jalon M2 ; \
+                     utilisez `--headless` pour exécuter la ROM sans affichage."
+                );
+                return ExitCode::from(2);
+            }
+            match run_headless(&rom, frames) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    eprintln!("sfcrecomp: {msg}");
+                    ExitCode::from(1)
+                }
+            }
+        }
         Command::Recompile { rom, output } => not_yet_implemented(
             "recompile",
             "M4",
@@ -73,6 +81,50 @@ fn main() -> ExitCode {
             &format!("filter={}", filter.as_deref().unwrap_or("<aucun>")),
         ),
     }
+}
+
+fn run_headless(rom: &std::path::Path, frames: u32) -> Result<(), String> {
+    let cart = Cartridge::from_file(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
+    println!("ROM : {}", rom.display());
+    println!(
+        "Titre : {}",
+        if cart.title.is_empty() {
+            "<sans titre>"
+        } else {
+            &cart.title
+        }
+    );
+    println!(
+        "Mapping : {} | région : {:?} | {} | SRAM : {} octets | checksum {}",
+        cart.mapping,
+        cart.region,
+        if cart.had_copier_header {
+            "header copier 512 octets retiré"
+        } else {
+            "sans header copier"
+        },
+        cart.sram_size(),
+        if cart.checksum_valid {
+            "valide"
+        } else {
+            "invalide"
+        }
+    );
+
+    let mut snes = Snes::new(cart, None);
+    snes.reset();
+    snes.run_until_frames(frames as u64);
+
+    println!(
+        "Exécuté : {} frame(s), {} cycles CPU, {} cycles master, PC={:04x}, PBR={:02x}, état={:?}",
+        snes.frames(),
+        snes.cpu.cycles,
+        snes.bus.master_cycles,
+        snes.cpu.state.pc,
+        snes.cpu.state.pbr,
+        snes.cpu.halt
+    );
+    Ok(())
 }
 
 fn not_yet_implemented(command: &str, milestone: &str, details: &str) -> ExitCode {
@@ -113,8 +165,18 @@ mod tests {
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(headless);
-                assert_eq!(frames, Some(60));
+                assert_eq!(frames, 60);
             }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn run_default_frames_is_60() {
+        let cli = Cli::try_parse_from(["sfcrecomp", "run", "--headless", "rom.sfc"])
+            .expect("arguments valides");
+        match cli.command {
+            Command::Run { frames, .. } => assert_eq!(frames, 60),
             other => panic!("sous-commande inattendue : {other:?}"),
         }
     }

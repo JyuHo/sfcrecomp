@@ -38,7 +38,7 @@
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
 support au cas par cas.
 
-**Statut :** M0 terminé (2026-12-30) ; jalon actif : **M1**.
+**Statut :** M0 et M1 terminés (2026-12-30) ; jalon actif : **M2**.
 
 ---
 
@@ -225,9 +225,20 @@ et sa validation contre la référence.
 - [x] CI GitHub Actions : fmt + clippy (Linux), tests Linux + Windows (MSVC).
 - [x] Stratégie de tests documentée dans `docs/TESTING.md`.
 
-## M1 — prochaine étape
+## M1 — fait (2026-12-30)
 
-1. Chargeur de cartouche : header 512 octets, LoROM/HiROM, tailles/miroirs, SRAM, vecteurs.
-2. Bus mémoire + WRAM + registres I/O de base + mul/div + timers.
-3. Interpréteur 65816 complet et validé sur SingleStepTests 65816 (échantillon puis extension du script `fetch-test-roms.sh`).
-4. CLI `run --headless --frames N` fonctionnelle sur homebrew.
+- [x] Chargeur de cartouche : header copier 512 octets, LoROM/HiROM (heuristique de score sur header), titres, tailles/miroirs, SRAM, région NTSC/PAL, checksum, vecteurs reset.
+- [x] Bus mémoire : WRAM 128 Ko + miroir, ROM, SRAM, open bus, registres I/O de base, mul/div, WMDATA/WMADD, stubs PPU/APU/DMA, VBlank/NMI périodique.
+- [x] Interpréteur 65816 complet (modes natif/émulation, BCD, M/X, cycles exacts, signaux de bus, WAI/STP, MVN/MVP, sauts/indirects, IRQ/NMI).
+- [x] Validation SingleStepTests/65816 : **512 fichiers, 5 080 400 cas, 0 échec** (état, RAM, trace de cycles et signaux `dpvremxl` comparés exactement) via `SFCRECOMP_RUN_CPU_TESTS=1`.
+- [x] Machine `Snes` (CPU + bus + reset + livraison NMI aux frontières d'instructions, gestion WAI) et CLI `run --headless --frames N`.
+- [x] Testé sur les ROMs libres `snes-test-roms` et les 18 ROMs locales (chargement, métadonnées, exécution headless sans crash).
+
+**Limites connues M1 (prévues M2/M3) :** PPU/APU/DMA/timers sont des stubs (pas de rendu, pas d'audio, pas d'IRQ H/V) ; les ROMs commerciales ne sont pas encore jouables. ExHiROM et base de cartouches : M5–M6.
+
+## M2 — prochaine étape
+
+1. PPU Rust dot-level (BG 0–7, sprites, CGRAM/VRAM/OAM, fenêtres, color math, hi-res, interlace, overscan, latches) et framebuffer RGB24.
+2. Synchro CPU/PPU précise : DMA/HDMA 8 canaux, timers, IRQ H/V, NMI/VBlank réels, effet mid-scanline.
+3. Frontend SDL3 (fenêtre, texture, clavier, frame pacing NTSC/PAL, mode headless partageant le rendu).
+4. Harnais de comparaison frames contre Mesen2 sur ROMs libres puis ROMs locales.
