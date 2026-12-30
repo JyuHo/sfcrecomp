@@ -30,7 +30,7 @@
 | **M0** | Fondations, décisions, CI | 1–2 sem. | Squelette Cargo + CI Linux/Windows verte + ADR rédigés |
 | **M1** | 65816 + bus + cartouche + CLI headless | 3–5 sem. | CPU validé instruction par instruction contre la référence |
 | **M2** | PPU Rust + synchro + frontend SDL3 | 6–10 sem. | Premiers jeux du corpus jouables (image exacte, sans son) |
-| **M3** | APU (SPC700 + S-DSP), audio, entrées, sauvegardes | 4–8 sem. | Les 18 ROMs du corpus jouables de bout en bout ; oracle maison fiable |
+| **M3** | APU (SPC700 + S-DSP), audio, entrées, sauvegardes | 4–8 sem. | Les 16 ROMs du corpus jouables de bout en bout ; oracle maison fiable |
 | **M4** | Recompilateur 65816 → C11 v1 (hybride) | 6–10 sem. | Corpus identique interpréteur vs recompilé ; gain mesuré ; build MSVC |
 | **M5** | Outils, robustesse, confort | 4–6 sem. (continu) | Save states, debug, base de cartouches, patches, packaging |
 | **M6** | Extension ludothèque (mappings, coprocesseurs) | long terme | Matrice de compatibilité mesurée sur DAT |
@@ -123,7 +123,7 @@ c'est l'oracle maison qui servira de vérité en M4.
 - Audio SDL3 : 32 kHz → 48 kHz, ring buffer, synchro A/V sans dérive (rate control).
 - Entrées : auto-joypad read, manettes/clavier via SDL3, souris, multitap, SuperScope.
 - SRAM persistante, FastROM/SlowROM, PAL/NTSC, réinitialisation propre.
-- Validation : les 18 ROMs du corpus jouables de bout en bout (vidéo + audio +
+- Validation : les 16 ROMs du corpus jouables de bout en bout (vidéo + audio +
   sauvegarde) ; comparaison audio et vidéo avec Mesen2.
 
 **Sortie :** émulateur/interpréteur SNES maison fiable ; checklist corpus remplie
@@ -156,7 +156,7 @@ repli interpréteur transparent.
 - Validation : pour chaque ROM du corpus, le chemin recompilé produit **les mêmes
   hashes frame/audio** que l'interpréteur ; comparaison de vitesse ; tests MSVC.
 
-**Sortie :** les 18 ROMs tournent via le chemin recompilé avec des résultats
+**Sortie :** les 16 ROMs tournent via le chemin recompilé avec des résultats
 identiques à l'interpréteur ; gain de perf mesuré et documenté ; build Windows OK.
 
 ## M5 — Outils, robustesse, confort (4–6 semaines, puis continu)
@@ -232,7 +232,7 @@ et sa validation contre la référence.
 - [x] Interpréteur 65816 complet (modes natif/émulation, BCD, M/X, cycles exacts, signaux de bus, WAI/STP, MVN/MVP, sauts/indirects, IRQ/NMI).
 - [x] Validation SingleStepTests/65816 : **512 fichiers, 5 080 400 cas, 0 échec** (état, RAM, trace de cycles et signaux `dpvremxl` comparés exactement) via `SFCRECOMP_RUN_CPU_TESTS=1`.
 - [x] Machine `Snes` (CPU + bus + reset + livraison NMI aux frontières d'instructions, gestion WAI) et CLI `run --headless --frames N`.
-- [x] Testé sur les ROMs libres `snes-test-roms` et les 18 ROMs locales (chargement, métadonnées, exécution headless sans crash).
+- [x] Testé sur les ROMs libres `snes-test-roms` et les 16 ROMs locales (chargement, métadonnées, exécution headless sans crash).
 
 **Limites connues M1 (prévues M2/M3) :** PPU/APU/DMA/timers sont des stubs (pas de rendu, pas d'audio, pas d'IRQ H/V) ; les ROMs commerciales ne sont pas encore jouables. ExHiROM et base de cartouches : M5–M6.
 

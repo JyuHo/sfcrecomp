@@ -73,7 +73,7 @@ vrai PPU arrivent en M2 ; `run` sans `--headless` renvoie une erreur explicite.
 
 ## ROMs locales et No-Intro
 
-- Dossier par défaut : `/home/gamer/ROMs/snes/` (18 ROMs, majoritairement des
+- Dossier par défaut : `/home/gamer/ROMs/snes/` (16 ROMs, majoritairement des
   traductions FR) ; surchargeable via `SFCRECOMP_ROM_DIR`.
 - **Aucune ROM No-Intro n'est nécessaire pour M0–M4.** Les traductions sont
   des romhacks (ROMs patchées/étendues, checksums parfois invalides) : c'est un
