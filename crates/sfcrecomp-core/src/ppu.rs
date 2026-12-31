@@ -18,6 +18,33 @@ struct LayerPixel {
     obj_palette: u8,
 }
 
+/// Données de prélecture d'une colonne de tuile BG (modèle Mesen
+/// `TileData`). Le pipeline de fetch est décalé de ~22 pixels par rapport au
+/// rendu : les changements de registre en cours de ligne peuvent donc laisser
+/// des données périmées (glitchs INIDISP/early-read).
+#[derive(Debug, Clone, Copy, Default)]
+struct TileData {
+    tilemap_data: u16,
+    vscroll: u16,
+    chr_data: [u16; 4],
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SpriteInfo {
+    x: i16,
+    y: u8,
+    index: u8,
+    width: u8,
+    height: u8,
+    horizontal_mirror: bool,
+    priority: u8,
+    palette: u8,
+    column_offset: i8,
+    draw_x: i16,
+    fetch_address: u16,
+    chr_data: [u16; 2],
+}
+
 #[derive(Debug, Clone)]
 pub struct Ppu {
     region: Region,
@@ -85,6 +112,35 @@ pub struct Ppu {
     pub opvct_toggle: bool,
     pub time_over: bool,
     pub range_over: bool,
+
+    // Pipeline de prélecture BG (modèle Mesen).
+    layer_data: [[TileData; 33]; 4],
+    h_offset: u16,
+    v_offset: u16,
+    fetch_bg_start: u16,
+    fetch_bg_end: u16,
+    pub cur_scanline: u16,
+    pub cur_h_clock: u16,
+    internal_cgram_address: u16,
+
+    // Pipeline d'évaluation/fetch des sprites (modèle Mesen).
+    current_sprite: SpriteInfo,
+    oam_evaluation_index: u8,
+    oam_time_index: u8,
+    fetch_sprite_start: u16,
+    fetch_sprite_end: u16,
+    sprite_eval_start: u16,
+    sprite_eval_end: u16,
+    sprite_fetching_done: bool,
+    sprite_indexes: [u8; 32],
+    sprite_count: u8,
+    sprite_tile_count: u8,
+    sprite_priority_copy: [u8; 256],
+    sprite_colors_copy: [u8; 256],
+    sprite_palette_copy: [u8; 256],
+    sprite_priority: [u8; 256],
+    sprite_colors: [u8; 256],
+    sprite_palette: [u8; 256],
 
     // Framebuffer RGB24.
     fb: Vec<u8>,
@@ -165,6 +221,31 @@ impl Ppu {
             opvct_toggle: false,
             time_over: false,
             range_over: false,
+            layer_data: [[TileData::default(); 33]; 4],
+            h_offset: 0,
+            v_offset: 0,
+            fetch_bg_start: 0,
+            fetch_bg_end: 0,
+            cur_scanline: 0,
+            cur_h_clock: 0,
+            internal_cgram_address: 0,
+            current_sprite: SpriteInfo::default(),
+            oam_evaluation_index: 0,
+            oam_time_index: 0,
+            fetch_sprite_start: 0,
+            fetch_sprite_end: 0,
+            sprite_eval_start: 0,
+            sprite_eval_end: 0,
+            sprite_fetching_done: false,
+            sprite_indexes: [0xFF; 32],
+            sprite_count: 0,
+            sprite_tile_count: 0,
+            sprite_priority_copy: [0xFF; 256],
+            sprite_colors_copy: [0; 256],
+            sprite_palette_copy: [0; 256],
+            sprite_priority: [0xFF; 256],
+            sprite_colors: [0; 256],
+            sprite_palette: [0; 256],
             fb: vec![0u8; 256 * 239 * 3],
             width: 256,
             height: 239,
@@ -237,6 +318,31 @@ impl Ppu {
         self.opvct_toggle = false;
         self.time_over = false;
         self.range_over = false;
+        self.layer_data = [[TileData::default(); 33]; 4];
+        self.h_offset = 0;
+        self.v_offset = 0;
+        self.fetch_bg_start = 0;
+        self.fetch_bg_end = 0;
+        self.cur_scanline = 0;
+        self.cur_h_clock = 0;
+        self.internal_cgram_address = 0;
+        self.current_sprite = SpriteInfo::default();
+        self.oam_evaluation_index = 0;
+        self.oam_time_index = 0;
+        self.fetch_sprite_start = 0;
+        self.fetch_sprite_end = 0;
+        self.sprite_eval_start = 0;
+        self.sprite_eval_end = 0;
+        self.sprite_fetching_done = false;
+        self.sprite_indexes = [0xFF; 32];
+        self.sprite_count = 0;
+        self.sprite_tile_count = 0;
+        self.sprite_priority_copy = [0xFF; 256];
+        self.sprite_colors_copy = [0; 256];
+        self.sprite_palette_copy = [0; 256];
+        self.sprite_priority = [0xFF; 256];
+        self.sprite_colors = [0; 256];
+        self.sprite_palette = [0; 256];
         self.fb.fill(0);
         self.line_prepared = false;
     }
@@ -332,15 +438,540 @@ impl Ppu {
         self.inidisp & 0x80 != 0 || self.vblank
     }
 
+    fn can_access_cgram(&self) -> bool {
+        self.vblank
+            || self.cur_scanline == 0
+            || self.inidisp & 0x80 != 0
+            || self.cur_h_clock < 88
+            || self.cur_h_clock >= 1096
+    }
+
     fn vram_read_word(&self, addr: u16) -> u16 {
         self.vram[(addr & 0x7FFF) as usize]
+    }
+
+    // -------------------------------------------- pipeline de fetch BG
+
+    fn is_double_height(&self) -> bool {
+        (self.setini & 1) != 0 && matches!(self.bgmode & 7, 5 | 6)
+    }
+
+    fn real_y_for_fetch(&self, layer: usize, _for_chr: bool) -> u16 {
+        let mut real_y = if self.is_double_height() {
+            if self.field {
+                (self.cur_scanline << 1) + 1
+            } else {
+                self.cur_scanline << 1
+            }
+        } else {
+            self.cur_scanline
+        };
+        let mask = self.mosaic & 0x0F;
+        if mask != 0 && (mask & (1 << layer)) != 0 {
+            let delta = self.mosaic_size() as u16 - self.mosaic_counter as u16;
+            real_y = real_y.wrapping_sub(delta);
+            if self.is_double_height() {
+                real_y = real_y.wrapping_sub(delta + if self.field { 1 } else { 0 });
+            }
+        }
+        real_y
+    }
+
+    fn get_tilemap_data(&mut self, layer: u8, column_index: u16, hi_res: bool) {
+        let li = layer as usize;
+        let mode = self.bgmode & 7;
+        let tilemap_addr = ((self.bgsc[li] & 0x7C) as u16) << 8;
+        let double_width = self.bgsc[li] & 1 != 0;
+        let double_height = self.bgsc[li] & 2 != 0;
+        let large_tiles = self.bgmode & (0x10 << li) != 0;
+        let mut hscroll = self.bg_hofs[li];
+        let mut vscroll = self.bg_vofs[li];
+        if hi_res {
+            hscroll <<= 1;
+        }
+        if self.h_offset != 0 || self.v_offset != 0 {
+            let enable_bit = if layer == 0 { 0x2000 } else { 0x4000 };
+            if mode == 4 {
+                if self.h_offset & 0x8000 == 0 && self.h_offset & enable_bit != 0 {
+                    hscroll = (hscroll & 0x07) | (self.h_offset & 0x3F8);
+                }
+                if self.h_offset & 0x8000 != 0 && self.h_offset & enable_bit != 0 {
+                    vscroll = self.h_offset & 0x3FF;
+                }
+            } else {
+                if self.h_offset & enable_bit != 0 {
+                    hscroll = (hscroll & 0x07) | (self.h_offset & 0x3F8);
+                }
+                if self.v_offset & enable_bit != 0 {
+                    vscroll = self.v_offset & 0x3FF;
+                }
+            }
+        }
+        if hi_res {
+            hscroll >>= 1;
+        }
+        let real_y = self.real_y_for_fetch(li, false);
+        let row = (real_y.wrapping_add(vscroll)) >> if large_tiles { 4 } else { 3 };
+        let addr_vertical = if double_height {
+            (row & 0x20) << if double_width { 6 } else { 5 }
+        } else {
+            0
+        };
+        let base_offset = tilemap_addr
+            .wrapping_add(addr_vertical)
+            .wrapping_add((row & 0x1F) << 5);
+        let mut column = column_index.wrapping_add(hscroll >> 3);
+        if !hi_res && large_tiles {
+            column >>= 1;
+        }
+        let addr = base_offset
+            .wrapping_add(column & 0x1F)
+            .wrapping_add(if double_width {
+                (column & 0x20) << 5
+            } else {
+                0
+            });
+        let tilemap_data = self.vram[(addr & 0x7FFF) as usize];
+        let idx = column_index as usize;
+        if idx < 33 {
+            self.layer_data[li][idx].tilemap_data = tilemap_data;
+            self.layer_data[li][idx].vscroll = vscroll;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn get_chr_data(
+        &mut self,
+        layer: u8,
+        column: u16,
+        plane: u8,
+        bpp: u8,
+        hi_res: bool,
+        second_tile: bool,
+    ) {
+        let li = layer as usize;
+        let idx = column as usize;
+        if idx >= 33 {
+            return;
+        }
+        let tilemap_data = self.layer_data[li][idx].tilemap_data;
+        let vscroll = self.layer_data[li][idx].vscroll;
+        let large_tiles = self.bgmode & (0x10 << li) != 0;
+        let chr_addr = (self.bg_nba[li] as u16) << 12;
+        let large_tile_width = hi_res || large_tiles;
+        let v_mirror = tilemap_data & 0x8000 != 0;
+        let h_mirror = tilemap_data & 0x4000 != 0;
+        let real_y = self.real_y_for_fetch(li, true);
+        let mut use_second = second_tile;
+        if !hi_res && large_tiles {
+            use_second = (((column << 3) + self.bg_hofs[li]) & 0x08) == 0x08;
+        }
+        let mut tile_index = tilemap_data & 0x3FF;
+        if large_tiles {
+            let ybit = (real_y.wrapping_add(vscroll) & 0x08) != 0;
+            if ybit {
+                tile_index = tile_index.wrapping_add(if v_mirror { 0 } else { 16 });
+            } else {
+                tile_index = tile_index.wrapping_add(if v_mirror { 16 } else { 0 });
+            }
+        }
+        if large_tile_width {
+            tile_index = tile_index.wrapping_add(if use_second {
+                if h_mirror { 0 } else { 1 }
+            } else if h_mirror {
+                1
+            } else {
+                0
+            });
+        }
+        tile_index &= 0x3FF;
+        let tile_start = chr_addr.wrapping_add(tile_index.wrapping_mul(4 * bpp as u16));
+        let base_y_offset = (real_y.wrapping_add(vscroll) & 0x07) as u8;
+        let y_offset = if v_mirror {
+            7 - base_y_offset
+        } else {
+            base_y_offset
+        } as u16;
+        let pixel_start = tile_start
+            .wrapping_add(y_offset)
+            .wrapping_add((plane as u16) << 3);
+        let word = self.vram[(pixel_start & 0x7FFF) as usize];
+        let off = plane as usize + if second_tile { (bpp / 2) as usize } else { 0 };
+        if off < 4 {
+            self.layer_data[li][idx].chr_data[off] = word;
+        }
+    }
+
+    fn get_horizontal_offset_byte(&mut self, column_index: u16) {
+        let tilemap_addr = ((self.bgsc[2] & 0x7C) as u16) << 8;
+        let double_width = self.bgsc[2] & 1 != 0;
+        let double_height = self.bgsc[2] & 2 != 0;
+        let column_offset = ((((column_index as u32) << 3) + (self.bg_hofs[2] as u32 & !7)) >> 3)
+            & if double_width { 0x3F } else { 0x1F };
+        let row_offset = (self.bg_vofs[2] as u32 >> 3) & if double_height { 0x3F } else { 0x1F };
+        let addr = tilemap_addr
+            .wrapping_add(column_offset as u16)
+            .wrapping_add(((row_offset << 5) as u16) & 0x7FFF);
+        self.h_offset = self.vram[(addr & 0x7FFF) as usize];
+    }
+
+    fn get_vertical_offset_byte(&mut self, column_index: u16) {
+        let tilemap_addr = ((self.bgsc[2] & 0x7C) as u16) << 8;
+        let double_width = self.bgsc[2] & 1 != 0;
+        let double_height = self.bgsc[2] & 2 != 0;
+        let column_offset = ((((column_index as u32) << 3) + (self.bg_hofs[2] as u32 & !7)) >> 3)
+            & if double_width { 0x3F } else { 0x1F };
+        let row_offset = (self.bg_vofs[2] as u32 >> 3) & if double_height { 0x3F } else { 0x1F };
+        let tile_offset = column_offset + (row_offset << 5);
+        let v_offset_addr = tilemap_addr.wrapping_add(
+            ((tile_offset as u16).wrapping_add(0x20)) & if double_height { 0x7FF } else { 0x3FF },
+        );
+        self.v_offset = self.vram[(v_offset_addr & 0x7FFF) as usize];
+    }
+
+    fn fetch_bg_step(&mut self, x: u16) {
+        let mode = self.bgmode & 7;
+        let phase = x & 7;
+        let col = x >> 3;
+        match mode {
+            0 => match phase {
+                0 => self.get_tilemap_data(3, col, false),
+                1 => self.get_tilemap_data(2, col, false),
+                2 => self.get_tilemap_data(1, col, false),
+                3 => self.get_tilemap_data(0, col, false),
+                4 => self.get_chr_data(3, col, 0, 2, false, false),
+                5 => self.get_chr_data(2, col, 0, 2, false, false),
+                6 => self.get_chr_data(1, col, 0, 2, false, false),
+                _ => self.get_chr_data(0, col, 0, 2, false, false),
+            },
+            1 => match phase {
+                0 => self.get_tilemap_data(2, col, false),
+                1 => self.get_tilemap_data(1, col, false),
+                2 => self.get_tilemap_data(0, col, false),
+                3 => self.get_chr_data(2, col, 0, 2, false, false),
+                4 => self.get_chr_data(1, col, 0, 4, false, false),
+                5 => self.get_chr_data(1, col, 1, 4, false, false),
+                6 => self.get_chr_data(0, col, 0, 4, false, false),
+                _ => self.get_chr_data(0, col, 1, 4, false, false),
+            },
+            2 => match phase {
+                0 => self.get_tilemap_data(1, col, false),
+                1 => self.get_tilemap_data(0, col, false),
+                2 => self.get_horizontal_offset_byte(col),
+                3 => self.get_vertical_offset_byte(col),
+                4 => self.get_chr_data(1, col, 0, 4, false, false),
+                5 => self.get_chr_data(1, col, 1, 4, false, false),
+                6 => self.get_chr_data(0, col, 0, 4, false, false),
+                _ => self.get_chr_data(0, col, 1, 4, false, false),
+            },
+            3 => match phase {
+                0 => self.get_tilemap_data(1, col, false),
+                1 => self.get_tilemap_data(0, col, false),
+                2 => self.get_chr_data(1, col, 0, 4, false, false),
+                3 => self.get_chr_data(1, col, 1, 4, false, false),
+                4 => self.get_chr_data(0, col, 0, 8, false, false),
+                5 => self.get_chr_data(0, col, 1, 8, false, false),
+                6 => self.get_chr_data(0, col, 2, 8, false, false),
+                _ => self.get_chr_data(0, col, 3, 8, false, false),
+            },
+            4 => match phase {
+                0 => self.get_tilemap_data(1, col, false),
+                1 => self.get_tilemap_data(0, col, false),
+                2 => self.get_horizontal_offset_byte(col),
+                3 => self.get_chr_data(1, col, 0, 2, false, false),
+                4 => self.get_chr_data(0, col, 0, 8, false, false),
+                5 => self.get_chr_data(0, col, 1, 8, false, false),
+                6 => self.get_chr_data(0, col, 2, 8, false, false),
+                _ => self.get_chr_data(0, col, 3, 8, false, false),
+            },
+            5 => match phase {
+                0 => self.get_tilemap_data(1, col, true),
+                1 => self.get_tilemap_data(0, col, true),
+                2 => self.get_chr_data(1, col, 0, 2, true, false),
+                3 => self.get_chr_data(1, col, 0, 2, true, true),
+                4 => self.get_chr_data(0, col, 0, 4, true, false),
+                5 => self.get_chr_data(0, col, 1, 4, true, false),
+                6 => self.get_chr_data(0, col, 0, 4, true, true),
+                _ => self.get_chr_data(0, col, 1, 4, true, true),
+            },
+            6 => match phase {
+                0 => self.get_tilemap_data(1, col, true),
+                1 => self.get_tilemap_data(0, col, true),
+                2 => self.get_horizontal_offset_byte(col),
+                3 => self.get_vertical_offset_byte(col),
+                4 => self.get_chr_data(0, col, 0, 4, true, false),
+                5 => self.get_chr_data(0, col, 1, 4, true, false),
+                6 => self.get_chr_data(0, col, 0, 4, true, true),
+                _ => self.get_chr_data(0, col, 1, 4, true, true),
+            },
+            _ => {}
+        }
+    }
+
+    fn fetch_bg_to(&mut self, hpos: u16) {
+        let end = hpos.min(263);
+        self.fetch_bg_end = end;
+        if self.fetch_bg_start <= end {
+            let start = self.fetch_bg_start;
+            if start == 0 {
+                self.h_offset = 0;
+                self.v_offset = 0;
+            }
+            if self.inidisp & 0x80 == 0 {
+                for x in start..=end {
+                    self.fetch_bg_step(x);
+                }
+            }
+            self.fetch_bg_start = end + 1;
+        }
+    }
+
+    // ------------------------------------------ pipeline sprites (Mesen)
+
+    fn fetch_sprite_position(&mut self, sprite_index: u8) {
+        const OAM_WIDTH: [u8; 16] = [8, 8, 8, 16, 16, 32, 16, 16, 16, 32, 64, 32, 64, 64, 32, 32];
+        const OAM_HEIGHT: [u8; 16] = [8, 8, 8, 16, 16, 32, 32, 32, 16, 32, 64, 32, 64, 64, 64, 32];
+        let idx = sprite_index as usize;
+        let high = self.oam[0x200 | (idx >> 2)] >> ((idx << 1) & 0x06);
+        let x_raw = self.oam[idx << 2] as i16;
+        self.current_sprite.x = if high & 1 != 0 {
+            x_raw | 0xFF00u16 as i16
+        } else {
+            x_raw
+        };
+        self.current_sprite.y = self.oam[(idx << 2) + 1];
+        let mode = ((self.obsel >> 5) & 7) | ((high & 0x02) << 2);
+        self.current_sprite.width = OAM_WIDTH[mode as usize];
+        self.current_sprite.height = OAM_HEIGHT[mode as usize];
+        if sprite_index != self.current_sprite.index {
+            self.current_sprite.index = sprite_index;
+            let mut col = (self.current_sprite.width / 8) as i8;
+            if self.current_sprite.x <= -8 && self.current_sprite.x != -256 {
+                col = col.wrapping_add((self.current_sprite.x / 8) as i8);
+            }
+            self.current_sprite.column_offset = col;
+        }
+    }
+
+    fn fetch_sprite_attributes(&mut self, oam_address: u16) {
+        self.sprite_tile_count = self.sprite_tile_count.wrapping_add(1);
+        if self.sprite_tile_count > 34 {
+            self.time_over = true;
+        }
+        let addr = oam_address as usize;
+        let flags = self.oam[addr + 1];
+        let use_second_table = flags & 0x01 != 0;
+        self.current_sprite.palette = (flags >> 1) & 0x07;
+        self.current_sprite.priority = (flags >> 4) & 0x03;
+        self.current_sprite.horizontal_mirror = flags & 0x40 != 0;
+        self.current_sprite.column_offset = self.current_sprite.column_offset.wrapping_sub(1);
+
+        let mut y_gap = self.cur_scanline as i32 - self.current_sprite.y as i32;
+        if self.setini & 0x02 != 0 {
+            y_gap <<= 1;
+            y_gap |= if self.field { 1 } else { 0 };
+        }
+        let vertical_mirror = flags & 0x80 != 0;
+        let width = self.current_sprite.width as i32;
+        let (y_offset, row_offset) = if vertical_mirror {
+            let pos = if y_gap < width {
+                width - 1 - y_gap
+            } else {
+                width * 3 - 1 - y_gap
+            };
+            ((pos & 7) as u16, pos >> 3)
+        } else {
+            ((y_gap & 7) as u16, y_gap >> 3)
+        };
+        let column_count = (self.current_sprite.width / 8) as i32;
+        let oam_tile = self.oam[addr];
+        let tile_row = (oam_tile & 0xF0) >> 4;
+        let tile_column = oam_tile & 0x0F;
+        let row = ((tile_row as i32 + row_offset) & 0x0F) as u16;
+        let col_off_signed = self.current_sprite.column_offset as i32;
+        let column_offset = if self.current_sprite.horizontal_mirror {
+            col_off_signed
+        } else {
+            column_count - col_off_signed - 1
+        };
+        let tile_index =
+            ((row << 4) | (((tile_column as i32 + column_offset) & 0x0F) as u16)) & 0xFF;
+        let oam_base = ((self.obsel & 0x07) as u16) << 13;
+        let oam_offset = ((((self.obsel >> 3) & 0x03) as u16) + 1) << 12;
+        let tile_start = oam_base
+            .wrapping_add(tile_index << 4)
+            .wrapping_add(if use_second_table { oam_offset } else { 0 });
+        self.current_sprite.fetch_address = tile_start.wrapping_add(y_offset) & 0x7FFF;
+
+        let x = if self.current_sprite.x == -256 {
+            0
+        } else {
+            self.current_sprite.x
+        };
+        let end_tile_x = x as i32 + ((column_count - col_off_signed - 1) << 3) + 8;
+        self.current_sprite.draw_x =
+            self.current_sprite.x + (((column_count - col_off_signed - 1) << 3) as i16);
+        if self.current_sprite.column_offset == 0 || end_tile_x >= 256 {
+            if self.sprite_count > 0 {
+                self.sprite_count -= 1;
+            }
+            self.current_sprite.column_offset = 0;
+        }
+    }
+
+    fn fetch_sprite_tile(&mut self, second_cycle: bool) {
+        let word = self.vram[(self.current_sprite.fetch_address & 0x7FFF) as usize];
+        self.current_sprite.chr_data[second_cycle as usize] = word;
+        if !second_cycle {
+            self.current_sprite.fetch_address = (self.current_sprite.fetch_address + 8) & 0x7FFF;
+        } else {
+            let x_pos = self.current_sprite.draw_x as i32;
+            let chr_data = [
+                self.current_sprite.chr_data[0],
+                self.current_sprite.chr_data[1],
+                0,
+                0,
+            ];
+            for x in 0..8i32 {
+                let px = x_pos + x;
+                if !(0..256).contains(&px) {
+                    continue;
+                }
+                let x_offset = if self.current_sprite.horizontal_mirror {
+                    (7 - x) & 7
+                } else {
+                    x
+                };
+                let color = tile_pixel_color(4, &chr_data, (7 - x_offset) as u32);
+                if color != 0 {
+                    self.sprite_colors_copy[px as usize] = color;
+                    self.sprite_priority_copy[px as usize] = self.current_sprite.priority;
+                    self.sprite_palette_copy[px as usize] = self.current_sprite.palette;
+                }
+            }
+        }
+    }
+
+    fn evaluate_next_line_sprites(&mut self, start: u16, end: u16) {
+        if start == 0 {
+            self.sprite_count = 0;
+            self.oam_evaluation_index = if self.oamadd_h & 0x80 != 0 {
+                ((self.oam_internal & 0x1FC) >> 2) as u8
+            } else {
+                0
+            };
+        }
+        if self.inidisp & 0x80 != 0 {
+            return;
+        }
+        let scanline = self.cur_scanline;
+        let interlace = self.setini & 0x02 != 0;
+        for i in start..=end {
+            if i & 1 != 0 {
+                let sp = &self.current_sprite;
+                let visible_x = sp.x == -256 || (sp.x + sp.width as i16 > 0 && sp.x <= 255);
+                let end_y = sp.y as u16
+                    + if interlace {
+                        (sp.height >> 1) as u16
+                    } else {
+                        sp.height as u16
+                    };
+                let visible_y = (scanline >= sp.y as u16 && scanline < end_y)
+                    || ((end_y as u8) < sp.y && scanline < (end_y as u8) as u16);
+                if visible_x && visible_y {
+                    if self.sprite_count < 32 {
+                        self.sprite_indexes[self.sprite_count as usize] = self.oam_evaluation_index;
+                        self.sprite_count += 1;
+                    } else {
+                        self.range_over = true;
+                    }
+                }
+                self.oam_evaluation_index = (self.oam_evaluation_index + 1) & 0x7F;
+            } else {
+                let idx = self.oam_evaluation_index;
+                self.fetch_sprite_position(idx);
+            }
+        }
+    }
+
+    fn fetch_sprite_data(&mut self, start: u16, end: u16) {
+        if start == 0 {
+            self.sprite_priority_copy.fill(0xFF);
+            self.sprite_tile_count = 0;
+            self.current_sprite.index = 0xFF;
+            if self.sprite_count == 0 {
+                self.sprite_fetching_done = true;
+                return;
+            }
+            self.oam_time_index = self.sprite_indexes[(self.sprite_count - 1) as usize];
+        }
+        let mut x = start;
+        while x <= end {
+            if x >= 2 {
+                if self.inidisp & 0x80 == 0 {
+                    self.fetch_sprite_tile(x & 1 != 0);
+                }
+                if x & 1 != 0 && self.sprite_count == 0 && self.current_sprite.column_offset == 0 {
+                    self.sprite_fetching_done = true;
+                    break;
+                }
+            }
+            if self.sprite_count > 0 {
+                if x & 1 != 0 {
+                    let addr = ((self.oam_time_index as u16) << 2) | 0x02;
+                    self.fetch_sprite_attributes(addr);
+                    if self.sprite_count > 0 {
+                        self.oam_time_index = self.sprite_indexes[(self.sprite_count - 1) as usize];
+                    }
+                } else {
+                    let idx = self.oam_time_index;
+                    self.fetch_sprite_position(idx);
+                }
+            }
+            x += 1;
+        }
+    }
+
+    /// Avance le pipeline de prélecture PPU jusqu'à la position horizontale
+    /// Mesen `hpos` (GetCycle) pour la scanline `v_line`.
+    pub fn line_tick(&mut self, v_line: u16, hpos: u16) {
+        self.cur_scanline = v_line;
+        self.fetch_bg_to(hpos);
+
+        // Évaluation des sprites pour la ligne suivante (hPos 0..255).
+        let eval_end = hpos.min(255);
+        if self.sprite_eval_start <= eval_end {
+            let start = self.sprite_eval_start;
+            self.sprite_eval_end = eval_end;
+            self.evaluate_next_line_sprites(start, eval_end);
+            self.sprite_eval_start = eval_end + 1;
+        }
+
+        // Fetch des données de sprites (hPos 270..339, 70 cycles max).
+        if hpos >= 270 && !self.sprite_fetching_done {
+            let end = (hpos - 270).min(69);
+            if self.fetch_sprite_start <= end {
+                let start = self.fetch_sprite_start;
+                self.fetch_sprite_end = end;
+                self.fetch_sprite_data(start, end);
+                self.fetch_sprite_start = end + 1;
+            }
+        }
     }
 
     // ------------------------------------------------------- registres
 
     pub fn write_reg(&mut self, reg: u16, val: u8) {
         match reg {
-            0x00 => self.inidisp = val,
+            0x00 => {
+                if self.inidisp & 0x80 != 0
+                    && self.vblank
+                    && (self.cur_scanline == 225 || self.cur_scanline == 240)
+                {
+                    self.oam_internal = (self.oam_word_addr() & 0x1FF) << 1;
+                }
+                self.inidisp = val;
+            }
             0x01 => self.obsel = val,
             0x02 => {
                 self.oamadd_l = val;
@@ -411,8 +1042,14 @@ impl Ppu {
                     self.cgram_latch = val;
                     self.cgram_byte = true;
                 } else {
-                    self.cgram[(self.cgadd & 0xFF) as usize] =
-                        ((val as u16) << 8) | self.cgram_latch as u16;
+                    let v = val & 0x7F;
+                    let cg_addr = if self.can_access_cgram() {
+                        self.cgadd
+                    } else {
+                        self.internal_cgram_address
+                    };
+                    self.cgram[(cg_addr & 0xFF) as usize] =
+                        ((v as u16) << 8) | self.cgram_latch as u16;
                     self.cgadd = (self.cgadd + 1) & 0xFF;
                     self.cgram_byte = false;
                 }
@@ -456,26 +1093,38 @@ impl Ppu {
         ((self.oamadd_h as u16 & 1) << 8) | self.oamadd_l as u16
     }
 
-    fn write_oamdata(&mut self, val: u8) {
-        if !(self.vram_accessible()) {
-            return;
-        }
-        let addr = self.oam_internal;
-        if addr < 0x200 {
-            if addr & 1 == 0 {
-                self.oam_latch = val;
-            } else {
-                let lo = (addr - 1) as usize;
-                if lo + 1 < 544 {
-                    self.oam[lo] = self.oam_latch;
-                    self.oam[lo + 1] = val;
-                }
-            }
+    fn get_oam_address(&self) -> u16 {
+        if self.inidisp & 0x80 != 0 || self.vblank {
+            self.oam_internal
+        } else if self.cur_h_clock <= 255 * 4 {
+            (self.oam_evaluation_index as u16) << 2
         } else {
-            // Table haute (512..543) : écriture octet par octet immédiate.
-            let i = addr as usize;
-            if i < 544 {
-                self.oam[i] = val;
+            (self.oam_time_index as u16) << 2
+        }
+    }
+
+    fn write_oamdata(&mut self, val: u8) {
+        let mut oam_addr = self.get_oam_address();
+        if oam_addr < 512 {
+            if oam_addr & 1 != 0 {
+                let lo = (oam_addr - 1) as usize;
+                let latch = self.oam_latch;
+                self.oam[lo] = latch;
+                self.oam[lo + 1] = val;
+            } else {
+                self.oam_latch = val;
+            }
+        }
+        if self.inidisp & 0x80 == 0 && self.cur_scanline < 225 {
+            oam_addr = 0x200 | ((oam_addr & 0x1F0) >> 4);
+        }
+        if oam_addr >= 512 {
+            let address = (0x200 | (oam_addr & 0x1F)) as usize;
+            if oam_addr & 1 == 0 {
+                self.oam_latch = val;
+            }
+            if address < 544 {
+                self.oam[address] = val;
             }
         }
         self.oam_internal = (self.oam_internal + 1) & 0x3FF;
@@ -546,14 +1195,14 @@ impl Ppu {
                 open_bus
             }
             0x38 => {
-                if (self.oam_internal as usize) < 544 {
-                    let v = self.oam[self.oam_internal as usize];
-                    self.oam_internal = (self.oam_internal + 1) & 0x3FF;
-                    v
+                let oam_addr = self.get_oam_address();
+                let v = if oam_addr < 512 {
+                    self.oam[oam_addr as usize]
                 } else {
-                    self.oam_internal = (self.oam_internal + 1) & 0x3FF;
-                    0
-                }
+                    self.oam[(0x200 | (oam_addr & 0x1F)) as usize]
+                };
+                self.oam_internal = (self.oam_internal + 1) & 0x3FF;
+                v
             }
             0x39 => {
                 let v = self.vram_latch as u8;
@@ -574,7 +1223,12 @@ impl Ppu {
                 v
             }
             0x3B => {
-                let w = self.cgram[(self.cgadd & 0xFF) as usize];
+                let cg_addr = if self.can_access_cgram() {
+                    self.cgadd
+                } else {
+                    self.internal_cgram_address
+                };
+                let w = self.cgram[(cg_addr & 0xFF) as usize];
                 if !self.cgram_byte {
                     self.cgram_byte = true;
                     (w & 0xFF) as u8 | (open_bus & 0x80)
@@ -658,7 +1312,8 @@ impl Ppu {
         (self.mosaic >> 4) + 1
     }
 
-    /// Fin de scanline (0..lignes visibles) : compteur vertical de mosaic.
+    /// Fin de scanline visible : compteur de mosaic et réinitialisation du
+    /// pipeline de prélecture (ProcessEndOfScanline de Mesen).
     pub fn finish_scanline(&mut self, v_line: u16) {
         if v_line == 0 {
             self.mosaic_counter = if self.mosaic & 0x0F != 0 {
@@ -673,6 +1328,17 @@ impl Ppu {
                 self.mosaic_counter = self.mosaic_size();
             }
         }
+        self.fetch_bg_start = 0;
+        self.fetch_bg_end = 0;
+        self.fetch_sprite_start = 0;
+        self.fetch_sprite_end = 0;
+        self.sprite_eval_start = 0;
+        self.sprite_eval_end = 0;
+        self.sprite_fetching_done = false;
+        self.sprite_priority = self.sprite_priority_copy;
+        self.sprite_palette = self.sprite_palette_copy;
+        self.sprite_colors = self.sprite_colors_copy;
+        self.sprite_indexes = [0xFF; 32];
     }
 
     pub fn prepare_line(&mut self, v_line: u16, _row: usize) {
@@ -681,152 +1347,14 @@ impl Ppu {
         self.m7_h_latch = self.m7hofs;
         self.m7_v_latch = self.m7vofs;
         self.sprite_row[..self.width].fill(0);
-        let row = v_line as i32 - 1;
-        let obsel = self.obsel;
-        let (base_small, base_large) = sprite_sizes(obsel >> 5);
-        let name_base: u16 = ((obsel & 0x07) as u16) << 13;
-        let name_sel: u16 = ((((obsel >> 3) & 0x03) as u16) + 1) << 12;
-
-        // Limite de 32 sprites par ligne, dans l'ordre d'évaluation OAM.
-        // Si la rotation de priorité OAM ($2103.7) est active, l'évaluation
-        // commence à l'index dérivé de l'adresse OAM interne (comme Mesen).
-        let rot_start = if self.oamadd_h & 0x80 != 0 {
-            ((self.oam_internal & 0x1FC) >> 2) as usize
-        } else {
-            0
-        };
-        let mut selected: [usize; 32] = [0; 32];
-        let mut count = 0usize;
-        for k in 0..128 {
-            let i = (rot_start + k) & 0x7F;
-            let x_raw = self.oam[i * 4] as u16;
-            let x_hi = (self.oam[512 + i / 4] >> ((i % 4) * 2)) & 1;
-            let x = if x_hi != 0 {
-                x_raw as i32 - 256
-            } else {
-                x_raw as i32
-            };
-            let y = self.oam[i * 4 + 1] as i32;
-            let size_sel = (self.oam[512 + i / 4] >> ((i % 4) * 2 + 1)) & 1;
-            let (w, h) = if size_sel == 0 {
-                base_small
-            } else {
-                base_large
-            };
-            let top = y;
-            if row < top || row >= top + h {
-                continue;
-            }
-            // Bug matériel : x = -256 compte dans la limite.
-            let _ = (x, w);
-            if count < 32 {
-                selected[count] = i;
-                count += 1;
-            } else {
-                self.time_over = true;
-                break;
-            }
-        }
-
-        // Limite de 34 slivers (8 pixels de large) par ligne, évaluée en
-        // ordre OAM inverse : les slivers des index OAM les plus petits sont
-        // éliminés en premier.
-        let mut kept_masks = [0u16; 32];
-        let mut sliver_count = 0u32;
-        for pos in (0..count).rev() {
-            let i = selected[pos];
-            let x_raw = self.oam[i * 4] as u16;
-            let x_hi = (self.oam[512 + i / 4] >> ((i % 4) * 2)) & 1;
-            let x = if x_hi != 0 {
-                x_raw as i32 - 256
-            } else {
-                x_raw as i32
-            };
-            let size_sel = (self.oam[512 + i / 4] >> ((i % 4) * 2 + 1)) & 1;
-            let (w, _h) = if size_sel == 0 {
-                base_small
-            } else {
-                base_large
-            };
-            let mut mask = 0u16;
-            let n_slivers = (w / 8).max(1);
-            let x_is_minus_256 = x == -256;
-            for k in 0..n_slivers {
-                let x0 = x + k * 8;
-                let onscreen = x0 + 7 >= 0 && x0 <= 255;
-                if (onscreen || x_is_minus_256) && sliver_count < 34 {
-                    sliver_count += 1;
-                    mask |= 1 << (k as u16);
-                }
-            }
-            kept_masks[pos] = mask;
-        }
-
-        // Rendu des sprites du plus grand index au plus petit : le plus petit
-        // index OAM reste au-dessus.
-        for pos in (0..count).rev() {
-            let i = selected[pos];
-            let keep = kept_masks[pos];
-            let x_raw = self.oam[i * 4] as u16;
-            let x_hi = (self.oam[512 + i / 4] >> ((i % 4) * 2)) & 1;
-            let x = if x_hi != 0 {
-                x_raw as i32 - 256
-            } else {
-                x_raw as i32
-            };
-            let y = self.oam[i * 4 + 1] as i32;
-            let size_sel = (self.oam[512 + i / 4] >> ((i % 4) * 2 + 1)) & 1;
-            let (w, h) = if size_sel == 0 {
-                base_small
-            } else {
-                base_large
-            };
-            let tile_lo = self.oam[i * 4 + 2] as u16;
-            let attr = self.oam[i * 4 + 3];
-            let tile_hi = (attr & 1) as u16;
-            let palette = (attr >> 1) & 7;
-            let prio = (attr >> 4) & 3;
-            let hflip = attr & 0x40 != 0;
-            let vflip = attr & 0x80 != 0;
-            let mut ry = row - y;
-            if vflip {
-                ry = h - 1 - ry;
-            }
-            let tile_page_base = if tile_hi != 0 {
-                name_base.wrapping_add(name_sel)
-            } else {
-                name_base
-            };
-            let tile9 = tile_lo; // 8 bits de tuile bas + page sélectionnée
-            for sx in 0..w {
-                let px = x + sx;
-                if !(0..256).contains(&px) {
-                    continue;
-                }
-                if keep & (1 << ((sx / 8) as u16)) == 0 {
-                    continue;
-                }
-                let mut cx = sx;
-                if hflip {
-                    cx = w - 1 - cx;
-                }
-                let tile_x = (cx / 8) as u16;
-                let tile_y = (ry / 8) as u16;
-                let tile_idx = (tile9 + tile_x + tile_y * 16) & 0xFF;
-                let word_base = tile_page_base.wrapping_add(tile_idx * 16);
-                let ly = (ry & 7) as u16;
-                let lx = (cx & 7) as u32;
-                let bit = 7 - lx;
-                let w0 = self.vram_read_word(word_base + ly);
-                let w1 = self.vram_read_word(word_base + 8 + ly);
-                let p0 = ((w0 >> bit) & 1) as u8;
-                let p1 = (((w0 >> 8) >> bit) & 1) as u8;
-                let p2 = ((w1 >> bit) & 1) as u8;
-                let p3 = (((w1 >> 8) >> bit) & 1) as u8;
-                let color = p0 | (p1 << 1) | (p2 << 2) | (p3 << 3);
+        for px in 0..self.width {
+            let prio = self.sprite_priority[px];
+            if prio < 4 {
+                let color = self.sprite_colors[px] & 0x0F;
                 if color != 0 {
-                    let packed = color as u16 | ((palette as u16) << 4) | ((prio as u16) << 7);
-                    self.sprite_row[px as usize] = packed;
+                    let palette = self.sprite_palette[px] & 7;
+                    self.sprite_row[px] =
+                        color as u16 | ((palette as u16) << 4) | ((prio as u16) << 7);
                 }
             }
         }
@@ -954,6 +1482,51 @@ impl Ppu {
     }
 
     fn sample_bg(&self, layer: usize, x: u16, row: usize) -> Option<LayerPixel> {
+        let mode = self.bgmode & 7;
+        if mode == 7 {
+            return self.sample_mode7(layer, x, row);
+        }
+        if mode == 5 || mode == 6 {
+            return self.sample_bg_legacy(layer, x, row);
+        }
+        let bpp = match (mode, layer) {
+            (0, 0..=3) => 2,
+            (1, 0 | 1) => 4,
+            (1, 2) => 2,
+            (2, 0 | 1) => 4,
+            (3, 0) => 8,
+            (3, 1) => 4,
+            (4, 0) => 8,
+            (4, 1) => 2,
+            _ => return None,
+        };
+        let mosaic_en = (self.mosaic & (1 << layer)) != 0;
+        let mosaic_size = self.mosaic_size() as u32;
+        let sx = if mosaic_en {
+            (x as u32 / mosaic_size) * mosaic_size
+        } else {
+            x as u32
+        };
+        let hscroll = self.bg_hofs[layer] as u32;
+        let lookup_index = ((sx + (hscroll & 0x07)) >> 3) as usize;
+        if lookup_index >= 33 {
+            return None;
+        }
+        let td = self.layer_data[layer][lookup_index];
+        let tilemap_data = td.tilemap_data;
+        let hmirror = tilemap_data & 0x4000 != 0;
+        let xoffset = (sx + hscroll) & 0x07;
+        let shift = if hmirror { xoffset } else { 7 - xoffset };
+        let color = tile_pixel_color(bpp, &td.chr_data, shift);
+        if color == 0 {
+            return None;
+        }
+        let palette = ((tilemap_data >> 10) & 7) as u8;
+        let prio = ((tilemap_data >> 13) & 1) as u8;
+        self.bg_pixel_to_layer(mode, layer, color, palette, prio)
+    }
+
+    fn sample_bg_legacy(&self, layer: usize, x: u16, row: usize) -> Option<LayerPixel> {
         let mode = self.bgmode & 7;
         if mode == 7 {
             return self.sample_mode7(layer, x, row);
@@ -1558,6 +2131,9 @@ impl Ppu {
             mb = blend(mb, ab);
         }
 
+        if self.ts == 0 && self.inidisp & 0x80 == 0 {
+            self.internal_cgram_address = 0;
+        }
         let brightness = self.inidisp & 0x0F;
         let (or, og, ob) = if self.inidisp & 0x80 != 0 || brightness == 0 {
             (0u8, 0u8, 0u8)
@@ -1577,17 +2153,18 @@ impl Ppu {
     }
 }
 
-fn sprite_sizes(code: u8) -> ((i32, i32), (i32, i32)) {
-    match code & 7 {
-        0 => ((8, 8), (16, 16)),
-        1 => ((8, 8), (32, 32)),
-        2 => ((8, 8), (64, 64)),
-        3 => ((16, 16), (32, 32)),
-        4 => ((16, 16), (64, 64)),
-        5 => ((32, 32), (64, 64)),
-        6 => ((16, 32), (32, 64)),
-        _ => ((16, 32), (32, 32)),
+fn tile_pixel_color(bpp: u8, chr_data: &[u16; 4], shift: u32) -> u8 {
+    let mut color = 0u8;
+    let groups = match bpp {
+        2 => 1,
+        4 => 2,
+        _ => 4,
+    };
+    for (g, &w) in chr_data.iter().take(groups).enumerate() {
+        color |= (((w >> shift) & 1) as u8) << (g * 2);
+        color |= (((w >> (shift + 8)) & 1) as u8) << (g * 2 + 1);
     }
+    color
 }
 
 #[cfg(test)]
@@ -1658,6 +2235,9 @@ mod tests {
         ppu.oamadd_h = 0;
         ppu.oam_internal = 0;
         let off = ppu.row_offset * 256 * 3;
+        ppu.cur_scanline = 0;
+        ppu.line_tick(0, 340);
+        ppu.finish_scanline(0);
         ppu.prepare_line(1, 0);
         ppu.render_pixel(0, 0);
         assert_eq!(&ppu.fb[off..off + 3], &[0xFF, 0x00, 0x00]);
@@ -1665,6 +2245,8 @@ mod tests {
         // Rotation activée avec adresse OAM interne au sprite 1 : il gagne.
         ppu.oamadd_h = 0x80;
         ppu.oam_internal = 4;
+        ppu.line_tick(0, 340);
+        ppu.finish_scanline(0);
         ppu.prepare_line(1, 0);
         ppu.render_pixel(0, 0);
         assert_eq!(&ppu.fb[off..off + 3], &[0x00, 0xFF, 0x00]);

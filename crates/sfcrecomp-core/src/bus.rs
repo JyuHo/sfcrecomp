@@ -541,9 +541,29 @@ impl Bus {
         self.apu.run_until(target);
     }
 
+    /// Position horizontale PPU (GetCycle de Mesen) pour le dot `h` :
+    /// process_dot(h) s'exécute à hClock = 4*(h+1).
+    fn ppu_cycle_for_dot(h: u16) -> u16 {
+        let hc = h.wrapping_mul(4).wrapping_add(4);
+        if hc <= 1292 {
+            hc >> 2
+        } else if hc <= 1310 {
+            (hc - 2) >> 2
+        } else {
+            (hc - 4) >> 2
+        }
+    }
+
     fn process_dot(&mut self) {
         let v = self.v_line;
         let h = self.h_dot;
+
+        // Pipeline de prélecture PPU (BG/sprites) sur les scanlines visibles
+        // (0..vblank_start), y compris la ligne 0 cachée.
+        if v < self.frame_vblank_start {
+            let hpos = Self::ppu_cycle_for_dot(h);
+            self.ppu.line_tick(v, hpos);
+        }
 
         // Rendu des pixels visibles : dots 21..=276 pour les lignes 1..=N
         // (un pixel x est prêt à l'instant hClock = 4*(x+22) comme Mesen ;
@@ -1002,6 +1022,8 @@ impl Bus {
     fn io_read(&mut self, addr: u16) -> u8 {
         match addr {
             0x2100..=0x213F => {
+                self.ppu.cur_scanline = self.v_line;
+                self.ppu.cur_h_clock = self.current_h_clock();
                 let reg = addr - 0x2100;
                 if reg >= 0x34 {
                     if reg == 0x37 {
@@ -1082,6 +1104,8 @@ impl Bus {
     fn io_write(&mut self, addr: u16, val: u8) {
         match addr {
             0x2100..=0x213F => {
+                self.ppu.cur_scanline = self.v_line;
+                self.ppu.cur_h_clock = self.current_h_clock();
                 self.ppu.write_reg(addr - 0x2100, val);
             }
             0x2140..=0x217F => {
