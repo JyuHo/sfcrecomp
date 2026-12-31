@@ -105,15 +105,23 @@ fusionné dans le sous-port 0 du port 1) ; `none` = port vide.
 Réglages vidéo (overlay intégré, sans dépendance externe) :
 
 - `F1` : ouvrir/fermer le menu **RÉGLAGES** (flèches haut/bas pour choisir,
-  gauche/droite pour régler) : résolution interne 1×–4×, filtre
-  `NEAREST`/`LINEAIRE`/`SCANLINES`, taille de fenêtre (256×239 ×1 à ×6),
-  plein écran, affichage des IPS ;
+  gauche/droite pour régler) :
+  - **résolution interne 16:9** : `720P` (1280×720), `1080P` (1920×1080),
+    `1440P` (2560×1440) ou `4K UHD` (3840×2160) — **4K UHD par défaut** ;
+  - **filtre** : `NEAREST`, `LINEAIRE`, `SCANLINES` ;
+  - **aspect** : `16:9` (plein cadre par défaut), `4:3` ou `NATIF` ;
+  - **taille de fenêtre 16:9** : 1280×720, 1920×1080, 2560×1440 ou
+    3840×2160 ;
+  - **plein écran** et **affichage des IPS** ;
+- le bord d'écran est un canvas **16:9 progressif** ; si la fenêtre ou le
+  moniteur n'est pas 16:9 (16:10, 4:3, plein écran), le canvas est centré avec
+  des bandes noires en haut et en bas (ou sur les côtés en ultra-large) ;
 - `F11` : basculer fenêtré / plein écran ;
 - `F2` : afficher/masquer le compteur IPS ; `F3` : filtre suivant ;
 - les réglages sont conservés dans `~/.config/sfcrecomp/settings.conf`
   (ou `$XDG_CONFIG_HOME/sfcrecomp/settings.conf`, surchargeable via
   `SFCRECOMP_CONFIG`). La fenêtre est redimensionnable avec conservation du
-  ratio et letterboxing automatique.
+  ratio 16:9 et letterboxing automatique.
 
 Contrôles clavier (AZERTY et QWERTY, les deux positions physiques de Z et A
 sont prises en charge) : flèches (D-pad), Z/X (B/A), A/S (Y/X), C/Espace

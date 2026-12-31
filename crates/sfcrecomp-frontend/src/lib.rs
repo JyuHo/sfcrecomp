@@ -351,11 +351,92 @@ impl FilterMode {
     }
 }
 
+/// Résolutions 16:9 disponibles (fenêtre et cible de rendu interne).
+const RES_PRESETS: [(i32, i32, &str); 4] = [
+    (1280, 720, "720P"),
+    (1920, 1080, "1080P"),
+    (2560, 1440, "1440P"),
+    (3840, 2160, "4K UHD"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AspectMode {
+    Widescreen16x9,
+    Classic4x3,
+    Native,
+}
+
+impl AspectMode {
+    const ALL: [AspectMode; 3] = [
+        AspectMode::Widescreen16x9,
+        AspectMode::Classic4x3,
+        AspectMode::Native,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            AspectMode::Widescreen16x9 => "16:9",
+            AspectMode::Classic4x3 => "4:3",
+            AspectMode::Native => "NATIF",
+        }
+    }
+
+    fn config_value(self) -> &'static str {
+        match self {
+            AspectMode::Widescreen16x9 => "16:9",
+            AspectMode::Classic4x3 => "4:3",
+            AspectMode::Native => "native",
+        }
+    }
+
+    fn from_config(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "16:9" | "16x9" | "widescreen" | "wide" | "fill" => Some(AspectMode::Widescreen16x9),
+            "4:3" | "4x3" | "classic" => Some(AspectMode::Classic4x3),
+            "native" | "natif" => Some(AspectMode::Native),
+            _ => None,
+        }
+    }
+
+    fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&x| x == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    fn prev(self) -> Self {
+        let i = Self::ALL.iter().position(|&x| x == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+fn parse_res_preset(v: &str, default: usize) -> usize {
+    let t = v.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "720p" | "hd" => 0,
+        "1080p" | "fhd" => 1,
+        "1440p" | "qhd" => 2,
+        "4k" | "4k uhd" | "uhd" | "2160p" => 3,
+        _ => t
+            .parse::<usize>()
+            .ok()
+            .filter(|&i| i < RES_PRESETS.len())
+            .unwrap_or(default),
+    }
+}
+
+fn preset_dims(index: usize) -> (i32, i32) {
+    let (w, h, _) = RES_PRESETS[index.min(RES_PRESETS.len() - 1)];
+    (w, h)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Settings {
-    internal_scale: i32,
+    /// Index dans RES_PRESETS pour la cible de rendu interne (défaut 4K UHD).
+    internal_res: usize,
     filter: FilterMode,
-    window_scale: i32,
+    /// Index dans RES_PRESETS pour la taille de fenêtre 16:9 (défaut 720p).
+    window_preset: usize,
+    aspect: AspectMode,
     fullscreen: bool,
     show_ips: bool,
 }
@@ -363,9 +444,10 @@ struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            internal_scale: 1,
+            internal_res: 3, // 3840×2160 (4K UHD)
             filter: FilterMode::Nearest,
-            window_scale: 3,
+            window_preset: 0, // 1280×720
+            aspect: AspectMode::Widescreen16x9,
             fullscreen: false,
             show_ips: false,
         }
@@ -382,16 +464,17 @@ impl Settings {
             };
             let v = v.trim();
             match k.trim() {
-                "internal_scale" => {
-                    s.internal_scale = v.parse::<i32>().unwrap_or(1).clamp(1, 4);
-                }
+                "internal_res" => s.internal_res = parse_res_preset(v, s.internal_res),
                 "filter" => {
                     if let Some(f) = FilterMode::from_config(v) {
                         s.filter = f;
                     }
                 }
-                "window_scale" => {
-                    s.window_scale = v.parse::<i32>().unwrap_or(3).clamp(1, 6);
+                "window_preset" => s.window_preset = parse_res_preset(v, s.window_preset),
+                "aspect" => {
+                    if let Some(a) = AspectMode::from_config(v) {
+                        s.aspect = a;
+                    }
                 }
                 "fullscreen" => {
                     s.fullscreen = matches!(v, "1" | "true" | "oui" | "yes");
@@ -407,10 +490,11 @@ impl Settings {
 
     fn serialize(&self) -> String {
         format!(
-            "internal_scale={}\nfilter={}\nwindow_scale={}\nfullscreen={}\nshow_ips={}\n",
-            self.internal_scale,
+            "internal_res={}\nfilter={}\nwindow_preset={}\naspect={}\nfullscreen={}\nshow_ips={}\n",
+            self.internal_res,
             self.filter.config_value(),
-            self.window_scale,
+            self.window_preset,
+            self.aspect.config_value(),
             if self.fullscreen { 1 } else { 0 },
             if self.show_ips { 1 } else { 0 }
         )
@@ -567,7 +651,7 @@ pub struct Frontend {
     pixels: Vec<u32>,
     width: i32,
     height: i32,
-    dst_rect: FRect,
+    content_rect: FRect,
     settings: Settings,
     menu_open: bool,
     menu_selected: usize,
@@ -603,10 +687,8 @@ impl Frontend {
             let _ = (sdl.init_subsystem)(SDL_INIT_AUDIO);
         }
         let c_title = CString::new(title).unwrap_or_else(|_| CString::new("sfcrecomp").unwrap());
-        // 256×239 ×3 = 768×717 par défaut.
-        let scale = settings.window_scale.clamp(1, 6);
-        let w = 256 * scale;
-        let h = 239 * scale;
+        // Fenêtre 16:9 (1280×720 par défaut).
+        let (w, h) = preset_dims(settings.window_preset);
         let window = unsafe { (sdl.create_window)(c_title.as_ptr(), w, h, SDL_WINDOW_RESIZABLE) };
         if window.is_null() {
             let e = sdl.err();
@@ -659,7 +741,7 @@ impl Frontend {
             pixels: vec![0u32; 256 * 239],
             width: 256,
             height: 239,
-            dst_rect: FRect {
+            content_rect: FRect {
                 x: 0.0,
                 y: 0.0,
                 w: w as f32,
@@ -702,8 +784,7 @@ impl Frontend {
     }
 
     fn apply_window_size(&self) {
-        let w = 256 * self.settings.window_scale.clamp(1, 6);
-        let h = 239 * self.settings.window_scale.clamp(1, 6);
+        let (w, h) = preset_dims(self.settings.window_preset);
         unsafe {
             let _ = (self.sdl.set_window_size)(self.window, w, h);
         }
@@ -728,8 +809,9 @@ impl Frontend {
     fn adjust_setting(&mut self, dir: i32) {
         match self.menu_selected {
             0 => {
-                let v = self.settings.internal_scale;
-                self.settings.internal_scale = ((v - 1 + dir).rem_euclid(4)) + 1;
+                let n = RES_PRESETS.len() as i32;
+                self.settings.internal_res =
+                    ((self.settings.internal_res as i32 + dir).rem_euclid(n)) as usize;
             }
             1 => {
                 self.settings.filter = if dir >= 0 {
@@ -739,13 +821,21 @@ impl Frontend {
                 };
             }
             2 => {
-                let v = self.settings.window_scale;
-                self.settings.window_scale = ((v - 1 + dir).rem_euclid(6)) + 1;
+                let n = RES_PRESETS.len() as i32;
+                self.settings.window_preset =
+                    ((self.settings.window_preset as i32 + dir).rem_euclid(n)) as usize;
                 if !self.settings.fullscreen {
                     self.apply_window_size();
                 }
             }
             3 => {
+                self.settings.aspect = if dir >= 0 {
+                    self.settings.aspect.next()
+                } else {
+                    self.settings.aspect.prev()
+                };
+            }
+            4 => {
                 self.settings.fullscreen = !self.settings.fullscreen;
                 self.settings.save();
                 unsafe {
@@ -761,7 +851,7 @@ impl Frontend {
                 }
                 return;
             }
-            4 => {
+            5 => {
                 self.settings.show_ips = !self.settings.show_ips;
             }
             _ => {}
@@ -808,10 +898,10 @@ impl Frontend {
             }
             if self.menu_open {
                 if edges & H_UP != 0 {
-                    self.menu_selected = (self.menu_selected + 4) % 5;
+                    self.menu_selected = (self.menu_selected + 5) % 6;
                 }
                 if edges & H_DOWN != 0 {
-                    self.menu_selected = (self.menu_selected + 1) % 5;
+                    self.menu_selected = (self.menu_selected + 1) % 6;
                 }
                 if edges & H_LEFT != 0 {
                     self.adjust_setting(-1);
@@ -1159,7 +1249,8 @@ impl Frontend {
             1
         };
         if self.settings.show_ips {
-            let text = format!("{:.1} IPS  {}X{}", self.ips, self.width, self.height);
+            let (iw, ih) = preset_dims(self.settings.internal_res);
+            let text = format!("{:.1} IPS  {}X{}", self.ips, iw, ih);
             let pad = 4 * fs;
             let tw = text_width(&text, fs);
             let th = 7 * fs;
@@ -1175,20 +1266,15 @@ impl Frontend {
             self.draw_text(&text, bx + pad, by + pad, fs, (255, 255, 255));
         }
         if self.menu_open {
+            let (iw, ih) = preset_dims(self.settings.internal_res);
+            let (int_label, _, _) =
+                RES_PRESETS[self.settings.internal_res.min(RES_PRESETS.len() - 1)];
+            let (ww, wh) = preset_dims(self.settings.window_preset);
             let items = [
-                (
-                    "RESOLUTION INTERNE",
-                    format!("{}X", self.settings.internal_scale),
-                ),
+                ("RESOLUTION INTERNE", format!("{} {}X{}", int_label, iw, ih)),
                 ("FILTRE", self.settings.filter.label().to_string()),
-                (
-                    "TAILLE FENETRE",
-                    format!(
-                        "{}X{}",
-                        256 * self.settings.window_scale,
-                        239 * self.settings.window_scale
-                    ),
-                ),
+                ("ASPECT", self.settings.aspect.label().to_string()),
+                ("TAILLE FENETRE", format!("{}X{}", ww, wh)),
                 (
                     "PLEIN ECRAN",
                     if self.settings.fullscreen {
@@ -1336,10 +1422,9 @@ impl Frontend {
             let b = rgb[i * 3 + 2] as u32;
             self.pixels[i] = (r << 16) | (g << 8) | b;
         }
-        // Cible de rendu interne (facteur 1×–4×) pour les filtres et, à
-        // terme, un backend de post-traitement GPU.
-        let target_w = self.width * self.settings.internal_scale;
-        let target_h = self.height * self.settings.internal_scale;
+        // Cible de rendu interne 16:9 (720p → 4K UHD). Le PPU fournit une
+        // image native 256×239 ou 512×478, étirée/adaptée dans ce canvas 16:9.
+        let (target_w, target_h) = preset_dims(self.settings.internal_res);
         if self.scene_texture.is_null() || self.scene_w != target_w || self.scene_h != target_h {
             unsafe {
                 if !self.scene_texture.is_null() {
@@ -1377,20 +1462,27 @@ impl Frontend {
             } else {
                 SDL_SCALEMODE_NEAREST
             };
+            let scene_fw = self.scene_w.max(1) as f32;
+            let scene_fh = self.scene_h.max(1) as f32;
+            let content = content_rect_in_canvas(
+                scene_fw,
+                scene_fh,
+                self.width as f32,
+                self.height as f32,
+                self.settings.aspect,
+            );
             if use_scene {
                 let _ = (self.sdl.set_render_target)(self.renderer, scene);
                 let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, SDL_BLENDMODE_NONE);
                 let _ = (self.sdl.set_draw_color)(self.renderer, 0, 0, 0, 255);
                 let _ = (self.sdl.render_clear)(self.renderer);
                 let _ = (self.sdl.set_texture_scale_mode)(self.texture, scene_scale_mode);
-                let full = FRect {
-                    x: 0.0,
-                    y: 0.0,
-                    w: self.scene_w as f32,
-                    h: self.scene_h as f32,
-                };
-                let _ =
-                    (self.sdl.render_texture)(self.renderer, self.texture, std::ptr::null(), &full);
+                let _ = (self.sdl.render_texture)(
+                    self.renderer,
+                    self.texture,
+                    std::ptr::null(),
+                    &content,
+                );
                 let _ = (self.sdl.set_render_target)(self.renderer, std::ptr::null_mut());
             }
             let mut ww: c_int = 0;
@@ -1399,23 +1491,35 @@ impl Frontend {
                 && ww > 0
                 && wh > 0;
             if !got_size {
-                ww = (self.width * self.settings.window_scale.max(1)).max(1);
-                wh = (self.height * self.settings.window_scale.max(1)).max(1);
+                let (pw, ph) = preset_dims(self.settings.window_preset);
+                ww = pw.max(1);
+                wh = ph.max(1);
             }
             let win_w = ww as f32;
             let win_h = wh as f32;
-            let frame_w = self.width as f32;
-            let frame_h = self.height as f32;
-            let fit = (win_w / frame_w).min(win_h / frame_h);
-            let dw = (frame_w * fit).round().max(1.0);
-            let dh = (frame_h * fit).round().max(1.0);
-            let dst = FRect {
+            // Le bord d'écran est le canvas 16:9 : si la fenêtre/le moniteur
+            // est plus haut que 16:9, bandes noires en haut et en bas.
+            let fit = (win_w / scene_fw).min(win_h / scene_fh);
+            let dw = (scene_fw * fit).round().max(1.0);
+            let dh = (scene_fh * fit).round().max(1.0);
+            let canvas_dst = FRect {
                 x: ((win_w - dw) * 0.5).floor(),
                 y: ((win_h - dh) * 0.5).floor(),
                 w: dw,
                 h: dh,
             };
-            self.dst_rect = dst;
+            let sx = canvas_dst.w / scene_fw;
+            let sy = canvas_dst.h / scene_fh;
+            self.content_rect = if use_scene {
+                FRect {
+                    x: canvas_dst.x + content.x * sx,
+                    y: canvas_dst.y + content.y * sy,
+                    w: content.w * sx,
+                    h: content.h * sy,
+                }
+            } else {
+                canvas_dst
+            };
             let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, SDL_BLENDMODE_NONE);
             let _ = (self.sdl.set_draw_color)(self.renderer, 0, 0, 0, 255);
             let _ = (self.sdl.render_clear)(self.renderer);
@@ -1429,17 +1533,18 @@ impl Frontend {
                 SDL_SCALEMODE_NEAREST
             };
             let _ = (self.sdl.set_texture_scale_mode)(final_tex, final_scale_mode);
-            let _ = (self.sdl.render_texture)(self.renderer, final_tex, std::ptr::null(), &dst);
+            let _ =
+                (self.sdl.render_texture)(self.renderer, final_tex, std::ptr::null(), &canvas_dst);
             if self.settings.filter == FilterMode::Scanlines {
                 let mut lines = Vec::new();
-                let y0 = dst.y.floor() as i32;
-                let y1 = (dst.y + dst.h).ceil() as i32;
+                let y0 = canvas_dst.y.floor() as i32;
+                let y1 = (canvas_dst.y + canvas_dst.h).ceil() as i32;
                 let mut y = y0;
                 while y < y1 {
                     lines.push(FRect {
-                        x: dst.x,
+                        x: canvas_dst.x,
                         y: y as f32,
-                        w: dst.w,
+                        w: canvas_dst.w,
                         h: 1.0,
                     });
                     y += 2;
@@ -1525,7 +1630,7 @@ impl Frontend {
                             my,
                             self.width,
                             self.height,
-                            &self.dst_rect,
+                            &self.content_rect,
                         );
                         snes.set_superscope_state(
                             port,
@@ -1637,6 +1742,47 @@ fn read_gamepad_mask(sdl: &Sdl, gp: *mut c_void) -> u16 {
     j
 }
 
+/// Calcule la zone d'affichage de l'image SNES dans le canvas 16:9 selon le
+/// mode d'aspect.
+fn content_rect_in_canvas(
+    canvas_w: f32,
+    canvas_h: f32,
+    src_w: f32,
+    src_h: f32,
+    aspect: AspectMode,
+) -> FRect {
+    match aspect {
+        AspectMode::Widescreen16x9 => FRect {
+            x: 0.0,
+            y: 0.0,
+            w: canvas_w,
+            h: canvas_h,
+        },
+        AspectMode::Classic4x3 => {
+            let target_aspect = 4.0 / 3.0;
+            let w = (canvas_h * target_aspect).min(canvas_w);
+            let h = (w / target_aspect).min(canvas_h);
+            FRect {
+                x: ((canvas_w - w) * 0.5).floor(),
+                y: ((canvas_h - h) * 0.5).floor(),
+                w,
+                h,
+            }
+        }
+        AspectMode::Native => {
+            let target_aspect = if src_h > 0.0 { src_w / src_h } else { 1.0 };
+            let w = (canvas_h * target_aspect).min(canvas_w);
+            let h = (w / target_aspect).min(canvas_h);
+            FRect {
+                x: ((canvas_w - w) * 0.5).floor(),
+                y: ((canvas_h - h) * 0.5).floor(),
+                w,
+                h,
+            }
+        }
+    }
+}
+
 /// Convertit la position souris (coordonnées fenêtre) vers le framebuffer SNES
 /// (256×239 ou 512×478) en tenant compte du letterboxing ; renvoie (-1, -1)
 /// hors de la zone affichée.
@@ -1660,18 +1806,6 @@ fn pointer_to_framebuffer_rect(
     } else {
         (-1, -1)
     }
-}
-
-/// Convertit la position souris relative à un canvas `width×height × scale`.
-#[cfg(test)]
-fn pointer_to_framebuffer(mx: f32, my: f32, width: i32, height: i32, scale: i32) -> (i16, i16) {
-    let dst = FRect {
-        x: 0.0,
-        y: 0.0,
-        w: (width * scale).max(1) as f32,
-        h: (height * scale).max(1) as f32,
-    };
-    pointer_to_framebuffer_rect(mx, my, width, height, &dst)
 }
 
 /// Efface les combinatoires invalides haut+bas et gauche+droite (comme
@@ -1713,18 +1847,18 @@ impl Drop for Frontend {
 #[cfg(test)]
 mod tests {
     use super::{
-        FRect, FilterMode, Settings, normalize_joypad, pointer_to_framebuffer,
-        pointer_to_framebuffer_rect,
+        AspectMode, FRect, FilterMode, RES_PRESETS, Settings, content_rect_in_canvas,
+        normalize_joypad, pointer_to_framebuffer_rect, preset_dims,
     };
 
     #[test]
     fn settings_parse_serialize_round_trip() {
-        let raw =
-            "internal_scale=4\nfilter=scanlines\nwindow_scale=9\nfullscreen=oui\nshow_ips=true\n";
+        let raw = "internal_res=4k\nfilter=scanlines\nwindow_preset=1440p\naspect=4:3\nfullscreen=oui\nshow_ips=true\n";
         let s = Settings::parse(raw);
-        assert_eq!(s.internal_scale, 4);
+        assert_eq!(s.internal_res, 3);
         assert_eq!(s.filter, FilterMode::Scanlines);
-        assert_eq!(s.window_scale, 6); // borné à 6
+        assert_eq!(s.window_preset, 2);
+        assert_eq!(s.aspect, AspectMode::Classic4x3);
         assert!(s.fullscreen);
         assert!(s.show_ips);
         let out = s.serialize();
@@ -1738,11 +1872,31 @@ mod tests {
         assert_eq!(FilterMode::Linear.next(), FilterMode::Scanlines);
         assert_eq!(FilterMode::Scanlines.next(), FilterMode::Nearest);
         assert_eq!(FilterMode::Nearest.prev(), FilterMode::Scanlines);
+        assert_eq!(AspectMode::Widescreen16x9.next(), AspectMode::Classic4x3);
+        assert_eq!(AspectMode::Classic4x3.next(), AspectMode::Native);
+        assert_eq!(AspectMode::Native.next(), AspectMode::Widescreen16x9);
         let d = Settings::default();
-        assert_eq!(d.internal_scale, 1);
+        assert_eq!(d.internal_res, 3);
+        assert_eq!(preset_dims(d.internal_res), (3840, 2160));
         assert!(matches!(d.filter, FilterMode::Nearest));
-        assert_eq!(d.window_scale, 3);
+        assert_eq!(d.window_preset, 0);
+        assert_eq!(preset_dims(d.window_preset), (1280, 720));
+        assert_eq!(d.aspect, AspectMode::Widescreen16x9);
         assert!(!d.fullscreen && !d.show_ips);
+        assert_eq!(RES_PRESETS.len(), 4);
+    }
+
+    #[test]
+    fn aspect_rects_inside_16_9_canvas() {
+        let full = content_rect_in_canvas(3840.0, 2160.0, 256.0, 239.0, AspectMode::Widescreen16x9);
+        assert_eq!((full.x, full.y, full.w, full.h), (0.0, 0.0, 3840.0, 2160.0));
+        let classic = content_rect_in_canvas(3840.0, 2160.0, 256.0, 239.0, AspectMode::Classic4x3);
+        assert_eq!((classic.y, classic.h), (0.0, 2160.0));
+        assert_eq!((classic.w, classic.x), (2880.0, 480.0));
+        let native = content_rect_in_canvas(3840.0, 2160.0, 256.0, 239.0, AspectMode::Native);
+        assert_eq!((native.y, native.h), (0.0, 2160.0));
+        assert!(native.w > 2313.0 && native.w < 2315.0);
+        assert!(native.x > 762.0 && native.x < 764.0);
     }
 
     #[test]
@@ -1769,23 +1923,6 @@ mod tests {
             pointer_to_framebuffer_rect(612.0, 50.0, 256, 239, &dst),
             (-1, -1)
         );
-    }
-
-    #[test]
-    fn pointer_maps_to_standard_and_hires_framebuffers() {
-        // 256×239 affiché en ×3 dans 768×717.
-        assert_eq!(pointer_to_framebuffer(0.0, 0.0, 256, 239, 3), (0, 0));
-        assert_eq!(
-            pointer_to_framebuffer(767.0, 716.0, 256, 239, 3),
-            (255, 238)
-        );
-        assert_eq!(pointer_to_framebuffer(768.0, 0.0, 256, 239, 3), (-1, -1));
-        // 512×478 affiché en ×1.
-        assert_eq!(
-            pointer_to_framebuffer(511.0, 477.0, 512, 478, 1),
-            (511, 477)
-        );
-        assert_eq!(pointer_to_framebuffer(-1.0, 0.0, 512, 478, 1), (-1, -1));
     }
 
     #[test]

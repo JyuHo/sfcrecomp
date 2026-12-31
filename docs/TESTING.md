@@ -281,12 +281,15 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   SuperScope, préservation de configuration au reset), en-tête WAV 32 040 Hz,
   CLI `--port1/--port2`, mapping pointeur→framebuffer hi-res/standard et
   letterboxé, sérialisation des réglages vidéo.
-- **Overlay vidéo SDL3** : menu `F1` (résolution interne 1×–4× via cible de
-  rendu ARGB8888, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`, taille fenêtre
-  ×1–×6, plein écran, compteur IPS), raccourcis `F11`/`F2`/`F3`, fenêtre
-  redimensionnable avec letterboxing, police bitmap 5×7 intégrée et
-  persistance `~/.config/sfcrecomp/settings.conf` ; smoke test `dummy` avec
-  `show_ips=1`, `filter=scanlines`, `internal_scale=2` OK.
+- **Overlay vidéo SDL3** : canvas **16:9 progressif**, cible interne ARGB8888
+  `720P`/`1080P`/`1440P`/`4K UHD` (3840×2160, défaut), modes d'aspect
+  `16:9` (défaut)/`4:3`/`NATIF`, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`,
+  fenêtres 16:9 (1280×720 à 3840×2160), plein écran (`F11`), compteur IPS
+  (`F2`), filtre suivant (`F3`) et menu `F1` ; bandes noires automatiques
+  haut/bas si la fenêtre/le moniteur est plus haut que 16:9, fenêtre
+  redimensionnable, police bitmap 5×7 intégrée, persistance
+  `~/.config/sfcrecomp/settings.conf` ; smoke test `dummy` avec cible 4K UHD,
+  scanlines et IPS OK.
 - **Fidélité CPU/APU longue durée** : `IdleOrRead` de Mesen implémenté sur le
   bus (lecture factice au PC au coût de la page si NMI/IRQ en attente, pour
   `Imp`/`Acc`, `XBA`, `STP`, et Idle ordinaires pour les opérations de pile) ;
