@@ -38,14 +38,17 @@
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
 support au cas par cas.
 
-**Statut :** M0, M1, M2 et **M3 livrés (2026-12-31)**, finitions M2 et M3
-comprises ; prochain jalon : **M4** (recompilateur 65816 → C11). M3 apporte
-un S-DSP **audio PCM identique échantillon par échantillon à MesenCE sur les
-16 ROMs locales (1 200 frames) et 17 ROMs synthétiques**, SRAM `.srm`
-persistante, horloge master/SPC, timers, ports et auto-joypad alignés,
-ExHiROM/ExLoROM, souris/multitap/SuperScope cœur + frontend SDL, checklist
-des 16 ROMs locales et ludothèque GoodSNES vérifiée (1 859/1 861 archives OK,
-2 fichiers non-jeux <32 Ko rejetés proprement).
+**Statut :** M0, M1, M2, M3 et **M4 v1 livrés (2026-12-31)** ; prochain
+jalon : **M5**. M3 apporte un S-DSP **audio PCM identique échantillon par
+échantillon à MesenCE sur les 16 ROMs locales (1 200 frames) et 17 ROMs
+synthétiques**, SRAM `.srm` persistante, horloge master/SPC, timers, ports et
+auto-joypad alignés, ExHiROM/ExLoROM, souris/multitap/SuperScope cœur +
+frontend SDL, checklist des 16 ROMs locales et ludothèque GoodSNES vérifiée
+(1 859/1 861 archives OK, 2 fichiers non-jeux <32 Ko rejetés proprement).
+M4 v1 ajoute la recompilation hybride 65816 → C11 (ABI v3, dispatch par table
+de hachage, repli interpréteur), validée sur 6 ROMs locales représentatives
+et par test CI synthétique Linux/Windows ; la campagne 16/16 et UBSan généré
+restent à compléter (voir M4).
 
 ---
 
@@ -225,7 +228,7 @@ bit-exact, sauvegardes `.srm` identiques à MesenCE), aucun crash, oracle
 maison fiable pour M4. Seule limite connue non bloquante : frame 1 transitoire
 de *Final Fantasy IV* et harnais de capture PCM audio non versionné.
 
-## M4 — Recompilateur 65816 → C11 v1 (6–10 semaines)
+## M4 — Recompilateur 65816 → C11 v1 (6–10 semaines) — 🟡 v1 livrée le 2026-12-31
 
 **Objectif :** le cœur du projet — générer du C natif pour le code 65816, avec
 repli interpréteur transparent.
@@ -252,8 +255,35 @@ repli interpréteur transparent.
 - Validation : pour chaque ROM du corpus, le chemin recompilé produit **les mêmes
   hashes frame/audio** que l'interpréteur ; comparaison de vitesse ; tests MSVC.
 
-**Sortie :** les 16 ROMs tournent via le chemin recompilé avec des résultats
-identiques à l'interpréteur ; gain de perf mesuré et documenté ; build Windows OK.
+**Livré au 2026-12-31 (v1 hybride) :**
+- crate `sfcrecomp-recomp` : analyse CFG par racines reset/NMI/IRQ/BRK/COP,
+  propagation des modes M/X/E, suivi de pile PHP/PLP pour les modes restaurés,
+  scan borné des tables `JMP/JSR (abs,X)` avec plafond de nœuds ; génération
+  `bank_XX_N.c` (512 blocs/fichier), `dispatch.c` à table de hachage et
+  manifeste JSON (FNV-1a ROM, ABI v3) ;
+- helpers C11 65816 (opcodes/cycles/BCD/interruptions), ABI `SfcRuntimeApi`
+  v3 avec pointeurs NMI/IRQ et flag I, callbacks bus `read8`/`write8`/
+  `idle_cycle`/`boundary` sans synchronisation par accès ; compilation
+  `cc`/`clang`/MSVC (`SFCRECOMP_CC`, `SFCRECOMP_JOBS` max 4), chargement
+  `libloading` ;
+- CLI `sfcrecomp recompile rom -o DIR` et `run --recompiled DIR` (headless +
+  GUI), repli interpréteur transparent pour WRAM/sauts indirects/opcodes non
+  compilés, rejet clair des ROM/manifestes incompatibles ;
+- validation : test d'intégration CI sur ROM LoROM synthétique (recompile →
+  exécution → hashes identiques → mauvaise ROM rejetée), hashes interpréteur =
+  recompilé sur *Chrono Trigger* 1200/1200 frames, *F-Zero* 600/600,
+  *Aladdin*/*Zelda ALTTP*/*Ys III*/*FF IV* 300/300 ; perf mesurée *F-Zero*
+  600 frames : ~4,6 s vs ~4,9 s (~5,7 %, cœur bus/PPU/APU partagé), *Chrono*
+  ~1,4 % (repli WRAM) ; compilation C ~29 s (*F-Zero*) à ~1 min 46 (*Chrono*,
+  4 jobs) ;
+- limites v1 : validation 16/16 ROMs locales et passe UBSan du C généré à
+  compléter ; couverture statique partielle (le repli interpréteur reste
+  majoritaire sur Chrono ~8 % des instructions) ; perf limitée par les
+  callbacks bus partagés (~89 % du temps C) et le rendu PPU/APU.
+
+**Sortie M4 :** 🟡 v1 livrée — build Linux/GCC et CI Windows/MSVC en place via
+le test synthétique ; résultats identiques sur les 6 ROMs recompilées de
+validation ; gain mesuré documenté ; campagne 16/16 et UBSan à terminer.
 
 ## M5 — Outils, robustesse, confort (8–12 semaines, puis continu)
 

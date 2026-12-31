@@ -433,5 +433,13 @@ local lié à `MesenCore.so`.
   identique à MesenCE, entrées complètes (dont souris/multitap/SuperScope
   cœur + frontend SDL), horloge/timers/ports alignés, ExHiROM/ExLoROM,
   checklist des 16 ROMs (vidéo/audio/sauvegarde) et GoodSNES 1 859/1 861.
-- **M4** : pour chaque ROM testée, chemin interpréteur = chemin recompilé
-  (hashes frames/audio identiques) ; tests UBSan sur ROMs libres.
+- **M4 v1** ✅ (2026-12-31, validation partielle 6/16 ROMs) : `recompile`
+  génère `bank_XX_N.c` + `dispatch.c` (table de hachage) + manifeste FNV-1a,
+  compilation GCC/Clang/MSVC en bibliothèque dynamique (ABI v3), repli
+  interpréteur pour WRAM/sauts indirects/opcodes non compilés ; test
+  d'intégration CI Linux/Windows sur ROM LoROM synthétique (recompile → run,
+  hashes identiques, mauvaise ROM rejetée, manifeste absent rejeté) ;
+  comparaison interpréteur vs recompilé : *Chrono Trigger* 1200/1200,
+  *F-Zero* 600/600, *Aladdin*/*Zelda ALTTP*/*Ys III*/*FF IV* 300/300 frames
+  identiques ; perf *F-Zero* 600f ~4,6 s vs ~4,9 s (~5,7 %), *Chrono* ~1,4 % ;
+  campagne 16/16 ROMs et UBSan généré à compléter.

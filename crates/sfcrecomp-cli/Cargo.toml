@@ -16,3 +16,4 @@ path = "src/main.rs"
 clap.workspace = true
 sfcrecomp-core = { path = "../sfcrecomp-core" }
 sfcrecomp-frontend = { path = "../sfcrecomp-frontend" }
+sfcrecomp-recomp = { path = "../sfcrecomp-recomp" }

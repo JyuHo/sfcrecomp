@@ -1,0 +1,270 @@
+//! Chargement de la bibliothèque générée et runtime ABI C ↔ Rust.
+
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::path::Path;
+
+use libloading::Library;
+use sfcrecomp_core::bus::Bus;
+use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::cpu::{
+    Cpu, CpuBus, CpuState, FLAG_I, FLAG_M, FLAG_X, VECTOR_IRQ_EMULATION, VECTOR_IRQ_NATIVE,
+    VECTOR_NMI_EMULATION, VECTOR_NMI_NATIVE,
+};
+use sfcrecomp_core::{RecompiledBackend, Snes};
+
+use crate::codegen::{Manifest, fnv1a64};
+
+#[repr(C)]
+struct SfcRuntimeApi {
+    abi_version: u32,
+    ctx: *mut c_void,
+    nmi_pending: *mut u8,
+    irq_pending: *mut u8,
+    cpu_i_flag: *mut u8,
+    read8: Option<unsafe extern "C" fn(*mut c_void, u32) -> u8>,
+    write8: Option<unsafe extern "C" fn(*mut c_void, u32, u8)>,
+    idle_cycle: Option<unsafe extern "C" fn(*mut c_void, u32, u8)>,
+    boundary: Option<unsafe extern "C" fn(*mut c_void, *mut CpuState) -> u8>,
+}
+
+struct RuntimeBridge {
+    bus: *mut Bus,
+    cycles: u64,
+}
+
+unsafe extern "C" fn cb_read8(ctx: *mut c_void, addr: u32) -> u8 {
+    let br = unsafe { &mut *(ctx as *mut RuntimeBridge) };
+    let bus = unsafe { &mut *br.bus };
+    br.cycles += 1;
+    let v = CpuBus::cpu_read(bus, addr & 0x00FF_FFFF);
+    CpuBus::cpu_cycle(bus, 1);
+    v
+}
+
+unsafe extern "C" fn cb_write8(ctx: *mut c_void, addr: u32, value: u8) {
+    let br = unsafe { &mut *(ctx as *mut RuntimeBridge) };
+    let bus = unsafe { &mut *br.bus };
+    br.cycles += 1;
+    CpuBus::cpu_write(bus, addr & 0x00FF_FFFF, value);
+    CpuBus::cpu_cycle(bus, 1);
+}
+
+unsafe extern "C" fn cb_idle(ctx: *mut c_void, addr: u32, idle_or_read: u8) {
+    let br = unsafe { &mut *(ctx as *mut RuntimeBridge) };
+    let bus = unsafe { &mut *br.bus };
+    br.cycles += 1;
+    if idle_or_read != 0 {
+        let _ = CpuBus::cpu_idle_or_read(bus, addr & 0x00FF_FFFF);
+    }
+    CpuBus::cpu_cycle(bus, 1);
+}
+
+unsafe extern "C" fn cb_boundary(ctx: *mut c_void, state_ptr: *mut CpuState) -> u8 {
+    let br = unsafe { &mut *(ctx as *mut RuntimeBridge) };
+    let state = unsafe { &mut *state_ptr };
+    // Normalisation de fin d'instruction (Exec::finish).
+    if state.e & 1 != 0 {
+        state.s = 0x0100 | (state.s & 0x00FF);
+        state.p |= FLAG_M | FLAG_X;
+        state.x &= 0x00FF;
+        state.y &= 0x00FF;
+    }
+    let bus = unsafe { &mut *br.bus };
+    bus.cpu_i_flag = state.p & FLAG_I != 0;
+    bus.cpu_pbr = state.pbr;
+    let vectors = if bus.take_need_nmi() {
+        Some((VECTOR_NMI_NATIVE, VECTOR_NMI_EMULATION))
+    } else if bus.prev_irq() {
+        Some((VECTOR_IRQ_NATIVE, VECTOR_IRQ_EMULATION))
+    } else {
+        None
+    };
+    let Some((vn, ve)) = vectors else {
+        return 0;
+    };
+    let mut tmp = Cpu::new();
+    tmp.state = *state;
+    let cyc = tmp.interrupt(bus, vn, ve);
+    *state = tmp.state;
+    br.cycles = br.cycles.wrapping_add(cyc as u64);
+    1
+}
+
+type TryRunFn =
+    unsafe extern "C" fn(u32, u32, *mut sfcrecomp_core::cpu::CpuState, *mut SfcRuntimeApi) -> u32;
+type AbiVersionFn = unsafe extern "C" fn() -> u32;
+
+pub struct RecompiledProgram {
+    _lib: Library,
+    try_run: TryRunFn,
+    manifest: Manifest,
+    compiled_blocks: u64,
+    compiled_insns: u64,
+    misses: u64,
+    stats: bool,
+    miss_pcs: HashMap<u32, u64>,
+    hit_modes: [u64; 8],
+    miss_modes: [u64; 8],
+    bank_modes: [u8; 256],
+}
+
+impl RecompiledProgram {
+    pub fn load_dir(dir: &Path, cart: &Cartridge) -> Result<Self, String> {
+        let manifest_path = dir.join("manifest.json");
+        let json = std::fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("lecture {}: {e}", manifest_path.display()))?;
+        let manifest: Manifest = serde_json::from_str(&json)
+            .map_err(|e| format!("manifeste invalide {}: {e}", manifest_path.display()))?;
+        if manifest.format_version != 1 || manifest.abi_version != 3 {
+            return Err(format!(
+                "version de manifeste/ABI non supportée ({}/{})",
+                manifest.format_version, manifest.abi_version
+            ));
+        }
+        let expected_hash = format!("{:016x}", fnv1a64(&cart.rom));
+        if manifest.rom_fnv1a64 != expected_hash || manifest.rom_len != cart.rom.len() as u64 {
+            return Err(format!(
+                "ROM incompatible avec le projet recompilé (attendu {} / {}, obtenu {} / {})",
+                manifest.rom_fnv1a64,
+                manifest.rom_len,
+                expected_hash,
+                cart.rom.len()
+            ));
+        }
+        let lib_path = dir.join(&manifest.library);
+        let lib = unsafe { Library::new(&lib_path) }
+            .map_err(|e| format!("chargement {}: {e}", lib_path.display()))?;
+        let abi: AbiVersionFn = unsafe {
+            *lib.get(b"sfc_abi_version\0")
+                .map_err(|e| format!("symbole sfc_abi_version: {e}"))?
+        };
+        let version = unsafe { abi() };
+        if version != 3 {
+            return Err(format!(
+                "ABI de la bibliothèque générée non supportée : {version}"
+            ));
+        }
+        let try_run: TryRunFn = unsafe {
+            *lib.get(b"sfc_try_run\0")
+                .map_err(|e| format!("symbole sfc_try_run: {e}"))?
+        };
+        let mut bank_modes = [0u8; 256];
+        for block in &manifest.blocks {
+            bank_modes[block.bank as usize] |= 1u8 << (block.mode & 7);
+        }
+        Ok(Self {
+            _lib: lib,
+            try_run,
+            manifest,
+            compiled_blocks: 0,
+            compiled_insns: 0,
+            misses: 0,
+            stats: std::env::var_os("SFCRECOMP_RECOMP_STATS").is_some(),
+            miss_pcs: HashMap::new(),
+            hit_modes: [0; 8],
+            miss_modes: [0; 8],
+            bank_modes,
+        })
+    }
+
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+}
+
+impl RecompiledBackend for RecompiledProgram {
+    fn try_step(&mut self, cpu: &mut Cpu, bus: &mut Bus) -> Option<u32> {
+        let pc24 = ((cpu.state.pbr as u32) << 16) | cpu.state.pc as u32;
+        let m16 = cpu.state.p & FLAG_M == 0;
+        let x16 = cpu.state.p & FLAG_X == 0;
+        let mode = (cpu.state.e & 1) as u32 | ((m16 as u32) << 1) | ((x16 as u32) << 2);
+        if self.bank_modes[cpu.state.pbr as usize] & (1u8 << (mode & 7)) == 0 {
+            self.misses += 1;
+            if self.stats {
+                *self.miss_pcs.entry(pc24).or_insert(0) += 1;
+                self.miss_modes[(mode & 7) as usize] += 1;
+            }
+            return None;
+        }
+        bus.cpu_pbr = cpu.state.pbr;
+        bus.cpu_i_flag = cpu.state.p & FLAG_I != 0;
+        let state_ptr = &mut cpu.state as *mut CpuState;
+        let bus_ptr = bus as *mut Bus;
+        let (nmi_pending, irq_pending) = bus.recomp_interrupt_pointers();
+        let cpu_i_flag = unsafe { std::ptr::addr_of_mut!((*bus_ptr).cpu_i_flag) as *mut u8 };
+        let mut bridge = RuntimeBridge {
+            bus: bus_ptr,
+            cycles: 0,
+        };
+        let mut api = SfcRuntimeApi {
+            abi_version: 3,
+            ctx: &mut bridge as *mut RuntimeBridge as *mut c_void,
+            nmi_pending,
+            irq_pending,
+            cpu_i_flag,
+            read8: Some(cb_read8),
+            write8: Some(cb_write8),
+            idle_cycle: Some(cb_idle),
+            boundary: Some(cb_boundary),
+        };
+        let ran = unsafe { (self.try_run)(pc24, mode, state_ptr, &mut api as *mut SfcRuntimeApi) };
+        if ran == 0 {
+            self.misses += 1;
+            if self.stats {
+                *self.miss_pcs.entry(pc24).or_insert(0) += 1;
+                self.miss_modes[(mode & 7) as usize] += 1;
+            }
+            None
+        } else {
+            self.compiled_blocks += 1;
+            self.compiled_insns += ran as u64;
+            if self.stats {
+                self.hit_modes[(mode & 7) as usize] += 1;
+            }
+            cpu.cycles = cpu.cycles.wrapping_add(bridge.cycles);
+            Some(bridge.cycles as u32)
+        }
+    }
+}
+
+impl Drop for RecompiledProgram {
+    fn drop(&mut self) {
+        if self.stats {
+            eprintln!(
+                "sfcrecomp: stats recompilé: blocs={} instructions_compilées={} replis={}",
+                self.compiled_blocks, self.compiled_insns, self.misses
+            );
+            eprintln!(
+                "  hits modes={:?} misses modes={:?}",
+                self.hit_modes, self.miss_modes
+            );
+            let mut bank_totals: HashMap<u32, u64> = HashMap::new();
+            for (pc, c) in &self.miss_pcs {
+                *bank_totals.entry(pc >> 16).or_insert(0) += *c;
+            }
+            let mut bt: Vec<_> = bank_totals.into_iter().collect();
+            bt.sort_by_key(|(_, c)| std::cmp::Reverse(*c));
+            eprintln!("  misses par banque (top10)={:?}", &bt[..bt.len().min(10)]);
+            let mut v: Vec<_> = self.miss_pcs.iter().collect();
+            v.sort_by_key(|(_, c)| std::cmp::Reverse(**c));
+            let has_pc = |pc: u32| self.manifest.blocks.iter().any(|b| b.pc24 == pc);
+            for (pc, count) in v.into_iter().take(50) {
+                eprintln!(
+                    "  miss {:06x} count={} bloc_autre_mode={}",
+                    pc,
+                    count,
+                    has_pc(*pc)
+                );
+            }
+        }
+    }
+}
+
+/// Attache un projet recompilé à une machine `Snes`.
+pub fn attach_recompiled(snes: &mut Snes, dir: &Path) -> Result<(), String> {
+    let cart = snes.bus.cart.clone();
+    let program = RecompiledProgram::load_dir(dir, &cart)?;
+    snes.recompiled = Some(Box::new(program));
+    Ok(())
+}

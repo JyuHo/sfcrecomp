@@ -442,6 +442,16 @@ impl Bus {
         p
     }
 
+    /// Pointeurs bruts (octets 0/1) vers les drapeaux NMI/IRQ lus par le code
+    /// recompilé à chaque frontière d'instruction. Aucun coût quand le backend
+    /// recompilé n'est pas utilisé.
+    pub fn recomp_interrupt_pointers(&mut self) -> (*mut u8, *mut u8) {
+        (
+            (&mut self.need_nmi as *mut bool) as *mut u8,
+            (&mut self.prev_irq as *mut bool) as *mut u8,
+        )
+    }
+
     /// Avance le temps de `cpu_cycles` cycles 65816 inactifs (WAI), au coût
     /// interne de 6 clocks master par cycle.
     pub fn idle_cpu_cycles(&mut self, cpu_cycles: u32) {

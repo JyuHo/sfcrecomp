@@ -1,0 +1,1107 @@
+//! Analyse statique et génération de C11 hybride pour 65816.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt::Write as _;
+use std::path::Path;
+
+use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::cpu::{AddrMode, Op, decode};
+
+const FLAG_M: u8 = 0x20;
+const FLAG_X: u8 = 0x10;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Mode {
+    pub e: bool,
+    pub m16: bool,
+    pub x16: bool,
+}
+
+impl Mode {
+    fn normalized(mut self) -> Self {
+        if self.e {
+            self.m16 = false;
+            self.x16 = false;
+        }
+        self
+    }
+
+    pub fn bits(self) -> u32 {
+        let m = self.normalized();
+        (m.e as u32) | ((m.m16 as u32) << 1) | ((m.x16 as u32) << 2)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct Instr {
+    pc24: u32,
+    opcode: u8,
+    op: Op,
+    mode: AddrMode,
+    control: bool,
+    successors: Vec<(u32, Mode)>,
+    /// Successeur linéaire unique (hors saut/retour), pour le découpage en blocs.
+    linear: Option<(u32, Mode)>,
+}
+
+#[derive(Debug, Clone)]
+struct Block {
+    key: (u32, Mode),
+    instrs: Vec<Instr>,
+    function: String,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct BlockEntry {
+    pub bank: u8,
+    pub pc: u16,
+    pub pc24: u32,
+    pub mode: u32,
+    pub function: String,
+    pub source: String,
+    pub instructions: u32,
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Manifest {
+    pub format_version: u32,
+    pub abi_version: u32,
+    pub rom_fnv1a64: String,
+    pub rom_len: u64,
+    pub title: String,
+    pub library: String,
+    pub blocks: Vec<BlockEntry>,
+}
+
+pub fn fnv1a64(data: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in data {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+fn rom_byte(cart: &Cartridge, addr24: u32) -> Option<u8> {
+    let bank = (addr24 >> 16) as u8;
+    let off = (addr24 & 0xFFFF) as u16;
+    let o = cart.rom_offset(bank, off)?;
+    cart.rom.get(o).copied()
+}
+
+fn fetch_bytes(cart: &Cartridge, pbr: u8, pc: u16, n: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(n);
+    let mut p = pc;
+    for _ in 0..n {
+        let addr = ((pbr as u32) << 16) | p as u32;
+        out.push(rom_byte(cart, addr)?);
+        p = p.wrapping_add(1);
+    }
+    Some(out)
+}
+
+fn is_read_op(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Ora
+            | Op::And
+            | Op::Eor
+            | Op::Adc
+            | Op::Sbc
+            | Op::Cmp
+            | Op::Lda
+            | Op::Ldx
+            | Op::Ldy
+            | Op::Cpx
+            | Op::Cpy
+            | Op::Bit
+    )
+}
+
+fn is_store_op(op: Op) -> bool {
+    matches!(op, Op::Sta | Op::Stx | Op::Sty | Op::Stz)
+}
+
+fn is_rmw_op(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Asl | Op::Rol | Op::Lsr | Op::Ror | Op::Inc | Op::Dec | Op::Tsb | Op::Trb
+    )
+}
+
+fn is_branch8(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Bpl | Op::Bmi | Op::Bvc | Op::Bvs | Op::Bcc | Op::Bcs | Op::Bne | Op::Beq
+    )
+}
+
+fn is_implied_supported(op: Op) -> bool {
+    matches!(
+        op,
+        Op::Nop
+            | Op::Tcs
+            | Op::Tcd
+            | Op::Txs
+            | Op::Clc
+            | Op::Sec
+            | Op::Cli
+            | Op::Sei
+            | Op::Clv
+            | Op::Cld
+            | Op::Sed
+            | Op::Tsc
+            | Op::Tdc
+            | Op::Tax
+            | Op::Tay
+            | Op::Txa
+            | Op::Tya
+            | Op::Tsx
+            | Op::Txy
+            | Op::Tyx
+            | Op::Inx
+            | Op::Dex
+            | Op::Iny
+            | Op::Dey
+            | Op::Php
+            | Op::Plp
+            | Op::Pha
+            | Op::Pla
+            | Op::Phx
+            | Op::Plx
+            | Op::Phy
+            | Op::Ply
+            | Op::Phb
+            | Op::Plb
+            | Op::Phk
+            | Op::Phd
+            | Op::Pld
+            | Op::Xce
+    )
+}
+
+fn width_for_static(mode: Mode, op: Op) -> u8 {
+    let width_x = matches!(
+        op,
+        Op::Ldx | Op::Ldy | Op::Stx | Op::Sty | Op::Cpx | Op::Cpy
+    );
+    if width_x {
+        if mode.x16 { 2 } else { 1 }
+    } else if mode.m16 {
+        2
+    } else {
+        1
+    }
+}
+
+fn all_modes() -> Vec<Mode> {
+    let mut v = vec![Mode {
+        e: true,
+        m16: false,
+        x16: false,
+    }];
+    for m16 in [false, true] {
+        for x16 in [false, true] {
+            v.push(Mode { e: false, m16, x16 });
+        }
+    }
+    v
+}
+
+/// Scan prudent d'une table de sauts `JMP/JSR (abs,X)` : entrées 16 bits
+/// dans la banque courante. On s'arrête dès qu'une entrée pointe hors de la
+/// zone de code proche (les tables sont souvent suivies d'autres données) et
+/// le nombre de nœuds découverts est plafonné pour éviter toute explosion.
+fn scan_jump_table(
+    cart: &Cartridge,
+    pbr: u8,
+    caller: u16,
+    base: u16,
+    mode: Mode,
+    max_entries: usize,
+) -> Vec<(u32, Mode)> {
+    const MAX_DELTA: u16 = 0x1000;
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut prev = caller;
+    for i in 0..max_entries {
+        let addr = ((pbr as u32) << 16) | (base.wrapping_add((i * 2) as u16) as u32);
+        let Some(lo) = rom_byte(cart, addr) else {
+            break;
+        };
+        let Some(hi) = rom_byte(cart, addr + 1) else {
+            break;
+        };
+        let target_pc = (lo as u16) | ((hi as u16) << 8);
+        if target_pc.abs_diff(prev) > MAX_DELTA {
+            break;
+        }
+        let target = ((pbr as u32) << 16) | target_pc as u32;
+        if rom_byte(cart, target).is_none() {
+            break;
+        }
+        prev = target_pc;
+        if seen.insert(target) {
+            out.push((target, mode));
+        }
+    }
+    out
+}
+
+fn analyze_instr(
+    cart: &Cartridge,
+    pc24: u32,
+    mode_state: Mode,
+    p_stack: &[Option<Mode>],
+) -> Option<Instr> {
+    let pbr = (pc24 >> 16) as u8;
+    let pc = (pc24 & 0xFFFF) as u16;
+    let opcode = rom_byte(cart, pc24)?;
+    let (op, amode) = decode(opcode);
+    let mode_state = mode_state.normalized();
+    let next_pc = |len: u16| pc.wrapping_add(len);
+    let next_addr = |len: u16| ((pbr as u32) << 16) | next_pc(len) as u32;
+
+    // Opcodes non compilés (repli interpréteur).
+    if matches!(op, Op::Brk | Op::Cop | Op::Wai | Op::Stp) {
+        return None;
+    }
+
+    // Longueur et opérandes statiques.
+    let len: u16 = match amode {
+        AddrMode::Imp | AddrMode::Acc => 1,
+        AddrMode::Imm => 1 + width_for_static(mode_state, op) as u16,
+        AddrMode::Dp
+        | AddrMode::DpX
+        | AddrMode::DpY
+        | AddrMode::DpS
+        | AddrMode::DpInd
+        | AddrMode::DpIndX
+        | AddrMode::DpIndY
+        | AddrMode::DpLong
+        | AddrMode::DpLongY
+        | AddrMode::DpSY
+        | AddrMode::Rel8 => 2,
+        AddrMode::Abs | AddrMode::AbsX | AddrMode::AbsY | AddrMode::Rel16 => 3,
+        AddrMode::Long | AddrMode::LongX => 4,
+        AddrMode::Block => 3,
+        AddrMode::Special => match opcode {
+            0x4C | 0x6C | 0x7C => 3, // JMP
+            0x5C => 4,               // JML long
+            0xDC => 3,               // JML [abs]
+            0x20 => 3,               // JSR
+            0x22 => 4,               // JSL
+            0xFC => 3,               // JSR (abs,X)
+            0xF4 => 3,               // PEA
+            0xD4 => 2,               // PEI
+            0x42 => 2,               // WDM
+            _ => return None,
+        },
+    };
+
+    // Vérification de compatibilité op/mode (sinon repli).
+    if is_read_op(op)
+        && matches!(
+            amode,
+            AddrMode::Rel8
+                | AddrMode::Rel16
+                | AddrMode::Block
+                | AddrMode::Special
+                | AddrMode::Imp
+                | AddrMode::Acc
+        )
+    {
+        return None;
+    }
+    if is_rmw_op(op)
+        && amode == AddrMode::Acc
+        && !matches!(op, Op::Asl | Op::Rol | Op::Lsr | Op::Ror)
+    {
+        return None;
+    }
+
+    let bytes = fetch_bytes(cart, pbr, pc, len as usize)?;
+    let mut successors = Vec::new();
+    let mut linear = None;
+    let mut control = false;
+
+    match op {
+        Op::Bpl | Op::Bmi | Op::Bvc | Op::Bvs | Op::Bcc | Op::Bcs | Op::Bne | Op::Beq => {
+            if amode != AddrMode::Rel8 {
+                return None;
+            }
+            let rel = bytes[1] as i8 as i16 as u16;
+            let npc = next_pc(2);
+            let target_pc = npc.wrapping_add(rel);
+            let target = ((pbr as u32) << 16) | target_pc as u32;
+            successors.push((target, mode_state));
+            successors.push((next_addr(2), mode_state));
+            control = true;
+        }
+        Op::Bra => {
+            let rel = bytes[1] as i8 as i16 as u16;
+            let target_pc = next_pc(2).wrapping_add(rel);
+            let target = ((pbr as u32) << 16) | target_pc as u32;
+            successors.push((target, mode_state));
+            control = true;
+        }
+        Op::Brl => {
+            let rel = u16::from_le_bytes([bytes[1], bytes[2]]);
+            let target_pc = next_pc(3).wrapping_add(rel);
+            let target = ((pbr as u32) << 16) | target_pc as u32;
+            successors.push((target, mode_state));
+            control = true;
+        }
+        Op::Jmp => {
+            control = true;
+            if opcode == 0x4C {
+                let target_pc = u16::from_le_bytes([bytes[1], bytes[2]]);
+                successors.push((((pbr as u32) << 16) | target_pc as u32, mode_state));
+            } else if opcode == 0x7C {
+                let base = u16::from_le_bytes([bytes[1], bytes[2]]);
+                successors.extend(scan_jump_table(cart, pbr, pc, base, mode_state, 64));
+            } else if opcode == 0x6C {
+                let ptr = u16::from_le_bytes([bytes[1], bytes[2]]);
+                if let (Some(lo), Some(hi)) =
+                    (rom_byte(cart, ptr as u32), rom_byte(cart, (ptr as u32) + 1))
+                {
+                    let target_pc = (lo as u16) | ((hi as u16) << 8);
+                    successors.push((((pbr as u32) << 16) | target_pc as u32, mode_state));
+                }
+            }
+        }
+        Op::Jml => {
+            control = true;
+            if opcode == 0x5C {
+                let target_pc = u16::from_le_bytes([bytes[1], bytes[2]]);
+                let bank = bytes[3];
+                successors.push((((bank as u32) << 16) | target_pc as u32, mode_state));
+            } else if opcode == 0xDC {
+                let ptr = u16::from_le_bytes([bytes[1], bytes[2]]);
+                if let (Some(lo), Some(hi), Some(bank)) = (
+                    rom_byte(cart, ptr as u32),
+                    rom_byte(cart, (ptr as u32) + 1),
+                    rom_byte(cart, (ptr as u32) + 2),
+                ) {
+                    let target_pc = (lo as u16) | ((hi as u16) << 8);
+                    successors.push((((bank as u32) << 16) | target_pc as u32, mode_state));
+                }
+            }
+        }
+        Op::Jsr => {
+            control = true;
+            let target_pc = u16::from_le_bytes([bytes[1], bytes[2]]);
+            successors.push((((pbr as u32) << 16) | target_pc as u32, mode_state));
+            successors.push((next_addr(3), mode_state));
+        }
+        Op::Jsl => {
+            control = true;
+            let target_pc = u16::from_le_bytes([bytes[1], bytes[2]]);
+            let bank = bytes[3];
+            successors.push((((bank as u32) << 16) | target_pc as u32, mode_state));
+            successors.push((next_addr(4), mode_state));
+        }
+        Op::JsrIndX => {
+            control = true;
+            let base = u16::from_le_bytes([bytes[1], bytes[2]]);
+            successors.extend(scan_jump_table(cart, pbr, pc, base, mode_state, 64));
+            successors.push((next_addr(3), mode_state));
+        }
+        Op::Rts | Op::Rtl => {
+            control = true;
+        }
+        Op::Rti => {
+            control = true;
+        }
+        Op::Plp => {
+            control = true;
+            let nxt = next_addr(1);
+            match p_stack.last().copied().flatten() {
+                Some(restored) => {
+                    let m = Mode {
+                        e: mode_state.e,
+                        m16: restored.m16,
+                        x16: restored.x16,
+                    }
+                    .normalized();
+                    successors.push((nxt, m));
+                }
+                None => {
+                    for m in all_modes() {
+                        if m.e == mode_state.e {
+                            successors.push((nxt, m));
+                        }
+                    }
+                }
+            }
+        }
+        Op::Mvn | Op::Mvp => {
+            control = true;
+            successors.push((pc24, mode_state));
+            successors.push((next_addr(3), mode_state));
+        }
+        Op::Rep | Op::Sep => {
+            let imm = bytes[1];
+            let e = mode_state.e;
+            let mut m_flag_set = !mode_state.m16;
+            let mut x_flag_set = !mode_state.x16;
+            if op == Op::Rep {
+                m_flag_set &= imm & FLAG_M == 0;
+                x_flag_set &= imm & FLAG_X == 0;
+            } else {
+                m_flag_set |= imm & FLAG_M != 0;
+                x_flag_set |= imm & FLAG_X != 0;
+            }
+            if e {
+                m_flag_set = true;
+                x_flag_set = true;
+            }
+            let new_mode = Mode {
+                e,
+                m16: !m_flag_set,
+                x16: !x_flag_set,
+            }
+            .normalized();
+            linear = Some((next_addr(2), new_mode));
+            successors = vec![(next_addr(2), new_mode)];
+        }
+        Op::Xce => {
+            control = true;
+            let nxt = next_addr(1);
+            let mut m1 = Mode {
+                e: true,
+                m16: false,
+                x16: false,
+            };
+            let mut m2 = if mode_state.e {
+                Mode {
+                    e: false,
+                    m16: false,
+                    x16: false,
+                }
+            } else {
+                mode_state
+            };
+            m1 = m1.normalized();
+            m2 = m2.normalized();
+            successors.push((nxt, m1));
+            if m2 != m1 {
+                successors.push((nxt, m2));
+            }
+        }
+        _ => {
+            if matches!(amode, AddrMode::Rel8 | AddrMode::Rel16 | AddrMode::Block) {
+                return None;
+            }
+            if matches!(amode, AddrMode::Special) && !matches!(op, Op::Pea | Op::Pei | Op::Wdm) {
+                return None;
+            }
+            if !(is_read_op(op)
+                || is_store_op(op)
+                || is_rmw_op(op)
+                || matches!(
+                    op,
+                    Op::IncA
+                        | Op::DecA
+                        | Op::Rep
+                        | Op::Sep
+                        | Op::Xba
+                        | Op::Pea
+                        | Op::Pei
+                        | Op::Per
+                        | Op::Wdm
+                )
+                || (amode == AddrMode::Imp && (is_implied_supported(op))))
+            {
+                return None;
+            }
+            if matches!(op, Op::IncA | Op::DecA) && amode != AddrMode::Acc {
+                return None;
+            }
+            if amode == AddrMode::Acc
+                && !matches!(
+                    op,
+                    Op::Asl | Op::Rol | Op::Lsr | Op::Ror | Op::IncA | Op::DecA
+                )
+            {
+                return None;
+            }
+            linear = Some((next_addr(len), mode_state));
+            successors = vec![(next_addr(len), mode_state)];
+        }
+    }
+
+    Some(Instr {
+        pc24,
+        opcode,
+        op,
+        mode: amode,
+        control,
+        successors,
+        linear,
+    })
+}
+
+fn vector_u16(cart: &Cartridge, addr: u32) -> Option<u16> {
+    let lo = rom_byte(cart, addr)? as u16;
+    let hi = rom_byte(cart, addr + 1)? as u16;
+    Some(lo | (hi << 8))
+}
+
+fn roots(cart: &Cartridge) -> Vec<(u32, Mode)> {
+    let mut out = Vec::new();
+    let reset = 0xFFFCu32;
+    if let Some(pc) = vector_u16(cart, reset) {
+        out.push((
+            pc as u32,
+            Mode {
+                e: true,
+                m16: false,
+                x16: false,
+            },
+        ));
+    }
+    let native = [0xFFE4u32, 0xFFE6, 0xFFEA, 0xFFEE];
+    let emu = [0xFFF4u32, 0xFFF8, 0xFFFA, 0xFFFE, 0xFFFE];
+    for v in native {
+        if let Some(pc) = vector_u16(cart, v) {
+            for m in [
+                Mode {
+                    e: false,
+                    m16: false,
+                    x16: false,
+                },
+                Mode {
+                    e: false,
+                    m16: true,
+                    x16: false,
+                },
+                Mode {
+                    e: false,
+                    m16: false,
+                    x16: true,
+                },
+                Mode {
+                    e: false,
+                    m16: true,
+                    x16: true,
+                },
+            ] {
+                out.push((pc as u32, m));
+            }
+        }
+    }
+    for v in emu {
+        if let Some(pc) = vector_u16(cart, v) {
+            out.push((
+                pc as u32,
+                Mode {
+                    e: true,
+                    m16: false,
+                    x16: false,
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// Effet approximatif d'une instruction sur la pile de modes P poussés par PHP.
+fn stack_effect(op: Op, mode: Mode, stack: &mut Vec<Option<Mode>>) {
+    match op {
+        Op::Php => stack.push(Some(mode)),
+        Op::Pha
+        | Op::Phx
+        | Op::Phy
+        | Op::Phb
+        | Op::Phd
+        | Op::Pea
+        | Op::Pei
+        | Op::Per
+        | Op::Jsr
+        | Op::Jsl
+        | Op::JsrIndX => {
+            if stack.len() >= 64 {
+                stack.remove(0);
+            }
+            stack.push(None);
+        }
+        Op::Plp | Op::Pla | Op::Plx | Op::Ply | Op::Plb | Op::Pld | Op::Rts | Op::Rtl | Op::Rti => {
+            stack.pop();
+        }
+        _ => {}
+    }
+}
+
+type NodeKey = (u32, Mode);
+type Nodes = HashMap<NodeKey, Instr>;
+type Leaders = BTreeSet<NodeKey>;
+
+fn discover(cart: &Cartridge) -> (Nodes, Leaders) {
+    let mut nodes: Nodes = HashMap::new();
+    let mut leaders: Leaders = BTreeSet::new();
+    let mut queue: VecDeque<(u32, Mode, Vec<Option<Mode>>)> = VecDeque::new();
+    for (addr, m) in roots(cart) {
+        let m = m.normalized();
+        if leaders.insert((addr, m)) {
+            queue.push_back((addr, m, Vec::new()));
+        }
+    }
+    const MAX_NODES: usize = 60_000;
+    while let Some((addr, m, p_stack)) = queue.pop_front() {
+        let key = (addr, m);
+        if nodes.contains_key(&key) {
+            continue;
+        }
+        if nodes.len() >= MAX_NODES {
+            break;
+        }
+        let Some(info) = analyze_instr(cart, addr, m, &p_stack) else {
+            continue;
+        };
+        let succs = info.successors.clone();
+        let op = info.op;
+        nodes.insert(key, info);
+        let mut stack_after = p_stack;
+        stack_effect(op, m, &mut stack_after);
+        for (saddr, sm) in succs {
+            if !nodes.contains_key(&(saddr, sm)) {
+                queue.push_back((saddr, sm, stack_after.clone()));
+            }
+        }
+    }
+    // Les cibles de sauts/appels et les retours de JSR/JSL sont des leaders.
+    for info in nodes.values() {
+        if info.control {
+            for &succ in &info.successors {
+                if nodes.contains_key(&succ) {
+                    leaders.insert(succ);
+                }
+            }
+        }
+    }
+    // Tout nœud avec plusieurs prédécesseurs (entrées multiples) est un leader.
+    let mut pred_count: HashMap<(u32, Mode), u32> = HashMap::new();
+    for (key, info) in &nodes {
+        for &succ in &info.successors {
+            if succ != *key {
+                *pred_count.entry(succ).or_insert(0) += 1;
+            }
+        }
+    }
+    for (key, count) in pred_count {
+        if count > 1 && nodes.contains_key(&key) {
+            leaders.insert(key);
+        }
+    }
+    (nodes, leaders)
+}
+
+fn build_blocks(nodes: &Nodes, leaders: &Leaders) -> Vec<Block> {
+    let mut blocks = Vec::new();
+    for &start in leaders {
+        if !nodes.contains_key(&start) {
+            continue;
+        }
+        let mut instrs = Vec::new();
+        let mut cur_key = start;
+        let bank = (start.0 >> 16) as u8;
+        let pc = (start.0 & 0xFFFF) as u16;
+        let function = format!("sfc_blk_{:02x}_{:04x}_{:x}", bank, pc, start.1.bits());
+        let mut guard = 0;
+        while let Some(info) = nodes.get(&cur_key) {
+            instrs.push(info.clone());
+            if info.control {
+                break;
+            }
+            let Some(next) = info.linear else {
+                break;
+            };
+            if leaders.contains(&next) {
+                break;
+            }
+            if !nodes.contains_key(&next) {
+                break;
+            }
+            cur_key = next;
+            guard += 1;
+            if guard > 100_000 {
+                break;
+            }
+        }
+        if !instrs.is_empty() {
+            blocks.push(Block {
+                key: start,
+                instrs,
+                function,
+            });
+        }
+    }
+    blocks
+}
+
+fn c_op(op: Op) -> &'static str {
+    match op {
+        Op::Brk => "SFC_OP_BRK",
+        Op::Cop => "SFC_OP_COP",
+        Op::Wdm => "SFC_OP_WDM",
+        Op::Ora => "SFC_OP_ORA",
+        Op::And => "SFC_OP_AND",
+        Op::Eor => "SFC_OP_EOR",
+        Op::Adc => "SFC_OP_ADC",
+        Op::Sbc => "SFC_OP_SBC",
+        Op::Cmp => "SFC_OP_CMP",
+        Op::Lda => "SFC_OP_LDA",
+        Op::Sta => "SFC_OP_STA",
+        Op::Asl => "SFC_OP_ASL",
+        Op::Rol => "SFC_OP_ROL",
+        Op::Lsr => "SFC_OP_LSR",
+        Op::Ror => "SFC_OP_ROR",
+        Op::Inc => "SFC_OP_INC",
+        Op::Dec => "SFC_OP_DEC",
+        Op::IncA => "SFC_OP_INCA",
+        Op::DecA => "SFC_OP_DECA",
+        Op::Bit => "SFC_OP_BIT",
+        Op::Tsb => "SFC_OP_TSB",
+        Op::Trb => "SFC_OP_TRB",
+        Op::Stz => "SFC_OP_STZ",
+        Op::Ldx => "SFC_OP_LDX",
+        Op::Ldy => "SFC_OP_LDY",
+        Op::Stx => "SFC_OP_STX",
+        Op::Sty => "SFC_OP_STY",
+        Op::Cpx => "SFC_OP_CPX",
+        Op::Cpy => "SFC_OP_CPY",
+        Op::Bpl => "SFC_OP_BPL",
+        Op::Bmi => "SFC_OP_BMI",
+        Op::Bvc => "SFC_OP_BVC",
+        Op::Bvs => "SFC_OP_BVS",
+        Op::Bcc => "SFC_OP_BCC",
+        Op::Bcs => "SFC_OP_BCS",
+        Op::Bne => "SFC_OP_BNE",
+        Op::Beq => "SFC_OP_BEQ",
+        Op::Bra => "SFC_OP_BRA",
+        Op::Brl => "SFC_OP_BRL",
+        Op::Clc => "SFC_OP_CLC",
+        Op::Sec => "SFC_OP_SEC",
+        Op::Cli => "SFC_OP_CLI",
+        Op::Sei => "SFC_OP_SEI",
+        Op::Clv => "SFC_OP_CLV",
+        Op::Cld => "SFC_OP_CLD",
+        Op::Sed => "SFC_OP_SED",
+        Op::Rep => "SFC_OP_REP",
+        Op::Sep => "SFC_OP_SEP",
+        Op::Nop => "SFC_OP_NOP",
+        Op::Xba => "SFC_OP_XBA",
+        Op::Xce => "SFC_OP_XCE",
+        Op::Php => "SFC_OP_PHP",
+        Op::Plp => "SFC_OP_PLP",
+        Op::Pha => "SFC_OP_PHA",
+        Op::Pla => "SFC_OP_PLA",
+        Op::Phx => "SFC_OP_PHX",
+        Op::Plx => "SFC_OP_PLX",
+        Op::Phy => "SFC_OP_PHY",
+        Op::Ply => "SFC_OP_PLY",
+        Op::Phb => "SFC_OP_PHB",
+        Op::Plb => "SFC_OP_PLB",
+        Op::Phk => "SFC_OP_PHK",
+        Op::Phd => "SFC_OP_PHD",
+        Op::Pld => "SFC_OP_PLD",
+        Op::Pea => "SFC_OP_PEA",
+        Op::Pei => "SFC_OP_PEI",
+        Op::Per => "SFC_OP_PER",
+        Op::Jmp => "SFC_OP_JMP",
+        Op::Jml => "SFC_OP_JML",
+        Op::Jsr => "SFC_OP_JSR",
+        Op::Jsl => "SFC_OP_JSL",
+        Op::Rts => "SFC_OP_RTS",
+        Op::Rtl => "SFC_OP_RTL",
+        Op::Rti => "SFC_OP_RTI",
+        Op::JsrIndX => "SFC_OP_JSRINDX",
+        Op::Wai => "SFC_OP_WAI",
+        Op::Stp => "SFC_OP_STP",
+        Op::Inx => "SFC_OP_INX",
+        Op::Dex => "SFC_OP_DEX",
+        Op::Iny => "SFC_OP_INY",
+        Op::Dey => "SFC_OP_DEY",
+        Op::Tcs => "SFC_OP_TCS",
+        Op::Tsc => "SFC_OP_TSC",
+        Op::Tcd => "SFC_OP_TCD",
+        Op::Tdc => "SFC_OP_TDC",
+        Op::Tax => "SFC_OP_TAX",
+        Op::Txa => "SFC_OP_TXA",
+        Op::Tay => "SFC_OP_TAY",
+        Op::Tya => "SFC_OP_TYA",
+        Op::Tsx => "SFC_OP_TSX",
+        Op::Txs => "SFC_OP_TXS",
+        Op::Txy => "SFC_OP_TXY",
+        Op::Tyx => "SFC_OP_TYX",
+        Op::Mvn => "SFC_OP_MVN",
+        Op::Mvp => "SFC_OP_MVP",
+    }
+}
+
+fn c_mode(mode: AddrMode) -> &'static str {
+    match mode {
+        AddrMode::Imp => "SFC_MODE_IMP",
+        AddrMode::Acc => "SFC_MODE_ACC",
+        AddrMode::Imm => "SFC_MODE_IMM",
+        AddrMode::Dp => "SFC_MODE_DP",
+        AddrMode::DpX => "SFC_MODE_DPX",
+        AddrMode::DpY => "SFC_MODE_DPY",
+        AddrMode::DpS => "SFC_MODE_DPS",
+        AddrMode::DpInd => "SFC_MODE_DPIND",
+        AddrMode::DpIndX => "SFC_MODE_DPINDX",
+        AddrMode::DpIndY => "SFC_MODE_DPINDY",
+        AddrMode::DpLong => "SFC_MODE_DPLONG",
+        AddrMode::DpLongY => "SFC_MODE_DPLONGY",
+        AddrMode::DpSY => "SFC_MODE_DPSY",
+        AddrMode::Abs => "SFC_MODE_ABS",
+        AddrMode::AbsX => "SFC_MODE_ABSX",
+        AddrMode::AbsY => "SFC_MODE_ABSY",
+        AddrMode::Long => "SFC_MODE_LONG",
+        AddrMode::LongX => "SFC_MODE_LONGX",
+        AddrMode::Rel8 => "SFC_MODE_REL8",
+        AddrMode::Rel16 => "SFC_MODE_REL16",
+        AddrMode::Block => "SFC_MODE_BLOCK",
+        AddrMode::Special => "SFC_MODE_SPECIAL",
+    }
+}
+
+fn emit_call(instr: &Instr) -> Option<String> {
+    let op = instr.op;
+    if is_read_op(op) {
+        return Some(format!(
+            "sfc_exec_readop(cpu, rt, {}, {});",
+            c_op(op),
+            c_mode(instr.mode)
+        ));
+    }
+    if is_store_op(op) {
+        return Some(format!(
+            "sfc_exec_store(cpu, rt, {}, {});",
+            c_op(op),
+            c_mode(instr.mode)
+        ));
+    }
+    if is_rmw_op(op) {
+        if instr.mode == AddrMode::Acc {
+            return Some(format!("sfc_exec_acc(cpu, rt, {});", c_op(op)));
+        }
+        return Some(format!(
+            "sfc_exec_rmw(cpu, rt, {}, {});",
+            c_op(op),
+            c_mode(instr.mode)
+        ));
+    }
+    if is_branch8(op) {
+        return Some(format!("sfc_exec_branch(cpu, rt, {});", c_op(op)));
+    }
+    let line = match op {
+        Op::IncA | Op::DecA => format!("sfc_exec_incdec_a(cpu, rt, {});", c_op(op)),
+        Op::Bra => "sfc_exec_bra(cpu, rt);".to_string(),
+        Op::Brl => "sfc_exec_brl(cpu, rt);".to_string(),
+        Op::Rep | Op::Sep => format!("sfc_exec_rep_sep(cpu, rt, {});", c_op(op)),
+        Op::Xba => "sfc_exec_xba(cpu, rt);".to_string(),
+        Op::Pea => "sfc_exec_pea(cpu, rt);".to_string(),
+        Op::Pei => "sfc_exec_pei(cpu, rt);".to_string(),
+        Op::Per => "sfc_exec_per(cpu, rt);".to_string(),
+        Op::Jmp => format!("sfc_exec_jmp(cpu, rt, 0x{:02X});", instr.opcode),
+        Op::Jml => format!("sfc_exec_jml(cpu, rt, 0x{:02X});", instr.opcode),
+        Op::Jsr => "sfc_exec_jsr(cpu, rt);".to_string(),
+        Op::Jsl => "sfc_exec_jsl(cpu, rt);".to_string(),
+        Op::JsrIndX => "sfc_exec_jsr_indx(cpu, rt);".to_string(),
+        Op::Rts => "sfc_exec_rts(cpu, rt);".to_string(),
+        Op::Rtl => "sfc_exec_rtl(cpu, rt);".to_string(),
+        Op::Rti => "sfc_exec_rti(cpu, rt);".to_string(),
+        Op::Mvn | Op::Mvp => format!("sfc_exec_block_move(cpu, rt, {});", c_op(op)),
+        Op::Wdm => "sfc_exec_wdm(cpu, rt);".to_string(),
+        _ if is_implied_supported(op) => {
+            format!("sfc_exec_implied(cpu, rt, {});", c_op(op))
+        }
+        _ => return None,
+    };
+    Some(line)
+}
+
+pub fn generate_c(
+    cart: &Cartridge,
+    out_dir: &Path,
+    library_name: &str,
+) -> Result<Manifest, String> {
+    let (nodes, leaders) = discover(cart);
+    let blocks = build_blocks(&nodes, &leaders);
+    std::fs::create_dir_all(out_dir).map_err(|e| format!("création {}: {e}", out_dir.display()))?;
+    let abi_h = include_str!("../assets/sfc_abi.h");
+    let helpers_h = include_str!("../assets/sfc_cpu_helpers.h");
+    std::fs::write(out_dir.join("sfc_abi.h"), abi_h)
+        .map_err(|e| format!("écriture sfc_abi.h: {e}"))?;
+    std::fs::write(out_dir.join("sfc_cpu_helpers.h"), helpers_h)
+        .map_err(|e| format!("écriture sfc_cpu_helpers.h: {e}"))?;
+
+    let mut by_bank: BTreeMap<u8, Vec<&Block>> = BTreeMap::new();
+    for b in &blocks {
+        let bank = (b.key.0 >> 16) as u8;
+        by_bank.entry(bank).or_default().push(b);
+    }
+    let mut manifest_blocks = Vec::new();
+
+    let mut gen_h =
+        String::from("#ifndef SFC_GENERATED_H\n#define SFC_GENERATED_H\n#include \"sfc_abi.h\"\n");
+    for b in &blocks {
+        writeln!(
+            gen_h,
+            "void {}(SfcCpuState *cpu, SfcRuntimeApi *rt);",
+            b.function
+        )
+        .unwrap();
+    }
+    gen_h.push_str("#endif\n");
+    std::fs::write(out_dir.join("sfc_generated.h"), gen_h)
+        .map_err(|e| format!("écriture sfc_generated.h: {e}"))?;
+
+    let mut compiled_files = vec!["dispatch.c".to_string()];
+    const BLOCKS_PER_FILE: usize = 512;
+    for (bank, bank_blocks) in &by_bank {
+        for (chunk_idx, chunk) in bank_blocks.chunks(BLOCKS_PER_FILE).enumerate() {
+            let filename = format!("bank_{:02x}_{}.c", bank, chunk_idx);
+            let mut c = String::new();
+            c.push_str("#include \"sfc_generated.h\"\n#include \"sfc_cpu_helpers.h\"\n\n");
+            for b in chunk {
+                manifest_blocks.push(BlockEntry {
+                    bank: *bank,
+                    pc: (b.key.0 & 0xFFFF) as u16,
+                    pc24: b.key.0,
+                    mode: b.key.1.bits(),
+                    function: b.function.clone(),
+                    source: filename.clone(),
+                    instructions: b.instrs.len() as u32,
+                });
+                writeln!(
+                    c,
+                    "void {}(SfcCpuState *cpu, SfcRuntimeApi *rt) {{",
+                    b.function
+                )
+                .unwrap();
+                let is_emu = b.key.1.e;
+                for instr in &b.instrs {
+                    let Some(call) = emit_call(instr) else {
+                        return Err(format!(
+                            "instruction non supportée à {:06x} ({:?} {:?})",
+                            instr.pc24, instr.op, instr.mode
+                        ));
+                    };
+                    writeln!(
+                        c,
+                        "    /* {:06x}: {:02x} {:?} {:?} */",
+                        instr.pc24, instr.opcode, instr.op, instr.mode
+                    )
+                    .unwrap();
+                    writeln!(c, "    {}", call).unwrap();
+                    if is_emu || instr.op == Op::Xce {
+                        writeln!(c, "    sfc_finish_instr(cpu);").unwrap();
+                    }
+                    if matches!(instr.op, Op::Cli | Op::Sei | Op::Rep | Op::Sep) {
+                        writeln!(
+                            c,
+                            "    *rt->cpu_i_flag = (uint8_t)((cpu->p & 0x04u) != 0u);"
+                        )
+                        .unwrap();
+                    }
+                    writeln!(
+                        c,
+                        "    if (*rt->nmi_pending != 0u || *rt->irq_pending != 0u) {{ if (rt->boundary(rt->ctx, cpu)) return; }}"
+                    )
+                    .unwrap();
+                }
+                c.push_str("}\n\n");
+            }
+            std::fs::write(out_dir.join(&filename), c)
+                .map_err(|e| format!("écriture {filename}: {e}"))?;
+            compiled_files.push(filename);
+        }
+    }
+    manifest_blocks.sort_by_key(|b| (b.pc24, b.mode));
+
+    let mut dispatch = String::new();
+    dispatch.push_str("#include \"sfc_generated.h\"\n\n");
+    dispatch.push_str("typedef struct SfcBlockEntry {\n");
+    dispatch.push_str("    uint32_t key;\n");
+    dispatch.push_str("    uint32_t insns;\n");
+    dispatch.push_str("    void (*fn)(SfcCpuState *cpu, SfcRuntimeApi *rt);\n");
+    dispatch.push_str("} SfcBlockEntry;\n\n");
+    let table_size = (blocks.len().max(1) * 2).next_power_of_two().max(2);
+    let mut slots: Vec<Option<&Block>> = vec![None; table_size];
+    for b in &blocks {
+        let key = b.key.0 | (b.key.1.bits() << 24);
+        let mut idx = (key.wrapping_mul(2654435761) as usize) & (table_size - 1);
+        loop {
+            match slots[idx] {
+                None => {
+                    slots[idx] = Some(b);
+                    break;
+                }
+                Some(existing) => {
+                    let ekey = existing.key.0 | (existing.key.1.bits() << 24);
+                    if ekey == key {
+                        return Err(format!("clé de bloc dupliquée : {key:#x}"));
+                    }
+                    idx = (idx + 1) & (table_size - 1);
+                }
+            }
+        }
+    }
+    writeln!(
+        dispatch,
+        "static const SfcBlockEntry sfc_blocks[{}] = {{",
+        table_size
+    )
+    .unwrap();
+    for slot in slots {
+        match slot {
+            Some(b) => {
+                let key = b.key.0 | (b.key.1.bits() << 24);
+                writeln!(
+                    dispatch,
+                    "    {{ 0x{:08X}u, {}u, {} }},",
+                    key,
+                    b.instrs.len(),
+                    b.function
+                )
+                .unwrap();
+            }
+            None => dispatch.push_str("    { 0u, 0u, 0 },\n"),
+        }
+    }
+    dispatch.push_str("};\n\n");
+    writeln!(dispatch, "#define SFC_BLOCKS_SIZE {}u", table_size).unwrap();
+    dispatch.push_str("SFC_EXPORT uint32_t sfc_abi_version(void) { return SFC_ABI_VERSION; }\n\n");
+    dispatch.push_str(
+        "SFC_EXPORT uint32_t sfc_try_run(uint32_t pc24, uint32_t mode_bits, SfcCpuState *cpu, SfcRuntimeApi *rt) {\n",
+    );
+    dispatch.push_str("    uint32_t key = (pc24 & 0x00FFFFFFu) | ((mode_bits & 7u) << 24);\n");
+    dispatch.push_str("    uint32_t idx = (key * 2654435761u) & (SFC_BLOCKS_SIZE - 1u);\n");
+    dispatch.push_str("    for (uint32_t probe = 0u; probe < SFC_BLOCKS_SIZE; probe++) {\n");
+    dispatch.push_str("        const SfcBlockEntry *e = &sfc_blocks[idx];\n");
+    dispatch.push_str("        if (e->fn == 0) { return 0u; }\n");
+    dispatch.push_str("        if (e->key == key) { e->fn(cpu, rt); return e->insns; }\n");
+    dispatch.push_str("        idx = (idx + 1u) & (SFC_BLOCKS_SIZE - 1u);\n");
+    dispatch.push_str("    }\n    return 0u;\n}\n");
+    std::fs::write(out_dir.join("dispatch.c"), dispatch)
+        .map_err(|e| format!("écriture dispatch.c: {e}"))?;
+
+    let manifest = Manifest {
+        format_version: 1,
+        abi_version: 3,
+        rom_fnv1a64: format!("{:016x}", fnv1a64(&cart.rom)),
+        rom_len: cart.rom.len() as u64,
+        title: cart.title.clone(),
+        library: library_name.to_string(),
+        blocks: manifest_blocks,
+    };
+    let manifest_json = serde_json::to_string_pretty(&manifest)
+        .map_err(|e| format!("sérialisation manifeste: {e}"))?;
+    std::fs::write(out_dir.join("manifest.json"), manifest_json)
+        .map_err(|e| format!("écriture manifest.json: {e}"))?;
+    let _ = compiled_files;
+    Ok(manifest)
+}

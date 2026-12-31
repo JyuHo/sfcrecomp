@@ -18,8 +18,10 @@ Recompilateur expérimental SNES (65816 → C11 portable) avec cœur matériel e
 
 ## Statut
 
-**M0, M1, M2 et M3 livrés (2026-12-31)** — prochain jalon : **M4**
-(recompilateur 65816 → C11). M2 apporte le PPU Rust dot-level (modes 0–7,
+**M0, M1, M2, M3 livrés (2026-12-31) et M4 v1 livré** (recompilateur hybride
+65816 → C11 avec repli interpréteur) — prochain jalon : **M5** (outils,
+widescreen bsnes-hd/BSO, pipeline BPS/IPS, overrides par jeu). M2 apporte le
+PPU Rust dot-level (modes 0–7,
 sprites, fenêtres, color math, mosaic, brightness), DMA/HDMA, timers/IRQ H/V,
 NMI/VBlank, SPC700 + protocole IPL sans ROM propriétaire, et le frontend
 SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
@@ -48,6 +50,24 @@ SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
 - outil `tools/compare-audio.py` pour comparer deux WAV PCM16 échantillon par
   échantillon. Voir [docs/ROADMAP.md](docs/ROADMAP.md) et
   [docs/TESTING.md](docs/TESTING.md).
+
+M4 v1 (recompilation hybride) :
+- `sfcrecomp recompile rom.sfc -o build/` analyse le CFG 65816 (reset/NMI/IRQ,
+  appels directs, tables de saut encadrées, pile PHP/PLP), génère des blocs C11
+  par banque + manifeste (FNV-1a de la ROM, ABI v3) et compile une bibliothèque
+  dynamique (`libsfc_game.so`/`.dylib`/`sfc_game.dll`) via `cc`/`clang`/MSVC
+  (`SFCRECOMP_CC`, `SFCRECOMP_JOBS` max 4 par défaut) ;
+- `sfcrecomp run --recompiled build/ rom.sfc` exécute les blocs compilés et
+  délègue à l'interpréteur tout PC/mode non couvert (code WRAM, sauts indirects
+  inconnus, opcodes non compilés) ; manifeste/ROM incompatibles rejetés ;
+- dispatch C par table de hachage, callbacks runtime allégés (drapeaux NMI/IRQ
+  lus par pointeur, flag I écrit aux changements), blocs regroupés par 512 ;
+- validation interpréteur = recompilé sur 6 ROMs locales représentatives
+  (*Chrono Trigger* 1200/1200 frames, *F-Zero* 600/600, *Aladdin*, *Zelda
+  ALTTP*, *Ys III*, *FF IV* 300/300) + test CI synthétique (compilation,
+  hashes, mauvaise ROM rejetée) ; gain mesuré sur *F-Zero* : ~4,6 s vs ~4,9 s
+  sur 600 frames (~5,7 %, cœur bus/PPU/APU partagé), ~1,4 % sur *Chrono
+  Trigger* (repli WRAM) ; campagne de validation 16/16 ROMs à compléter.
 
 ## Structure
 
@@ -86,6 +106,10 @@ cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
 
 # Périphériques de port (standard | mouse | multitap | superscope | none)
 cargo run --release -p sfcrecomp-cli -- run --port1 mouse --port2 superscope rom.sfc
+
+# Recompilation hybride M4 puis exécution via le backend recompilé
+cargo run --release -p sfcrecomp-cli -- recompile rom.sfc -o build/game
+cargo run --release -p sfcrecomp-cli -- run --recompiled build/game rom.sfc
 ```
 
 L'audio est actif par défaut en mode fenêtré (flux SDL3 S16 stéréo, S-DSP

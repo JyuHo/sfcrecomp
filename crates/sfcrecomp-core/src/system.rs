@@ -8,11 +8,20 @@ use crate::cpu::{
     VECTOR_NMI_NATIVE,
 };
 
+/// Backend de code 65816 recompilé en C (M4). Le cœur Rust reste propriétaire
+/// de l'état (CPU/bus/PPU/APU) et appelle ce backend à chaque pas ; s'il n'a
+/// pas de bloc compilé pour le PC/mode courant, il retourne `None` et
+/// l'interpréteur Rust exécute l'instruction (repli hybride).
+pub trait RecompiledBackend {
+    fn try_step(&mut self, cpu: &mut Cpu, bus: &mut Bus) -> Option<u32>;
+}
+
 /// Console SNES : CPU 65816, bus, PPU et horloge vidéo.
 pub struct Snes {
     pub cpu: Cpu,
     pub bus: Bus,
     pub region: Region,
+    pub recompiled: Option<Box<dyn RecompiledBackend>>,
 }
 
 impl Snes {
@@ -23,6 +32,7 @@ impl Snes {
             cpu: Cpu::new(),
             bus,
             region,
+            recompiled: None,
         }
     }
 
@@ -139,6 +149,11 @@ impl Snes {
             return total;
         }
 
+        if let Some(backend) = self.recompiled.as_mut() {
+            if let Some(cycles) = backend.try_step(&mut self.cpu, &mut self.bus) {
+                return cycles;
+            }
+        }
         self.bus.cpu_pbr = self.cpu.state.pbr;
         self.bus.cpu_i_flag = self.cpu.state.p & FLAG_I != 0;
         let mut total = self.cpu.step(&mut self.bus);

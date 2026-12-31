@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/sfcrecomp-core",
+    "crates/sfcrecomp-recomp",
     "crates/sfcrecomp-cli",
     "crates/sfcrecomp-frontend",
 ]

@@ -17,7 +17,7 @@ pub mod ppu;
 pub mod system;
 
 pub use bus::{InputDevice, SuperScopeInput};
-pub use system::Snes;
+pub use system::{RecompiledBackend, Snes};
 
 /// Région / norme vidéo d'une cartouche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]

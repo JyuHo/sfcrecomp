@@ -47,6 +47,10 @@ enum Command {
         /// Périphérique du port manette 2 (défaut : standard).
         #[arg(long, value_enum, default_value = "standard")]
         port2: PortDeviceArg,
+        /// Répertoire d'un projet recompilé (`sfcrecomp recompile`) à utiliser
+        /// en priorité, avec repli interpréteur sur les blocs non compilés.
+        #[arg(long)]
+        recompiled: Option<PathBuf>,
         /// Active l'extension horizontale 16:9 du PPU (352×224, BG élargis
         /// sur les côtés, sans patch de gameplay ; headless).
         #[arg(long)]
@@ -101,6 +105,7 @@ fn main() -> ExitCode {
             dump_audio,
             port1,
             port2,
+            recompiled,
             widescreen,
         } => {
             let result = if headless {
@@ -112,6 +117,7 @@ fn main() -> ExitCode {
                     dump_audio.as_deref(),
                     port1,
                     port2,
+                    recompiled.as_deref(),
                     widescreen,
                 )
             } else if hash_frames || dump_frame.is_some() || dump_audio.is_some() {
@@ -120,7 +126,13 @@ fn main() -> ExitCode {
                         .to_string(),
                 )
             } else {
-                run_gui(&rom, frames.map(u64::from), port1, port2)
+                run_gui(
+                    &rom,
+                    frames.map(u64::from),
+                    port1,
+                    port2,
+                    recompiled.as_deref(),
+                )
             };
             match result {
                 Ok(()) => ExitCode::SUCCESS,
@@ -130,11 +142,31 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::Recompile { rom, output } => not_yet_implemented(
-            "recompile",
-            "M4",
-            &format!("rom={}, output={}", rom.display(), output.display()),
-        ),
+        Command::Recompile { rom, output } => match sfcrecomp_recomp::recompile_file(&rom, &output)
+        {
+            Ok(report) => {
+                let total_instr: u32 = report.manifest.blocks.iter().map(|b| b.instructions).sum();
+                println!("ROM : {}", rom.display());
+                println!(
+                    "Projet C généré : {} ({} blocs, {} instructions, ABI v{}, ROM fnv1a64={})",
+                    report.output_dir.display(),
+                    report.manifest.blocks.len(),
+                    total_instr,
+                    report.manifest.abi_version,
+                    report.manifest.rom_fnv1a64
+                );
+                println!(
+                    "Bibliothèque : {} (compilée avec {})",
+                    report.library_path.display(),
+                    report.compiler
+                );
+                ExitCode::SUCCESS
+            }
+            Err(msg) => {
+                eprintln!("sfcrecomp: {msg}");
+                ExitCode::from(1)
+            }
+        },
         Command::Test { filter } => not_yet_implemented(
             "test",
             "M1",
@@ -222,6 +254,7 @@ fn run_gui(
     frames: Option<u64>,
     port1: PortDeviceArg,
     port2: PortDeviceArg,
+    recompiled: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
     let title = if cart.title.is_empty() {
@@ -233,6 +266,10 @@ fn run_gui(
     let mut snes = Snes::new(cart, None);
     snes.set_port_device(0, devices[0]);
     snes.set_port_device(1, devices[1]);
+    if let Some(dir) = recompiled {
+        sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
+        eprintln!("sfcrecomp: backend recompilé actif ({})", dir.display());
+    }
     load_sram_file(&mut snes, rom);
     let mut frontend = sfcrecomp_frontend::Frontend::new(&title)?;
     frontend.set_port_devices(devices);
@@ -253,6 +290,7 @@ fn run_headless(
     dump_audio: Option<&std::path::Path>,
     port1: PortDeviceArg,
     port2: PortDeviceArg,
+    recompiled: Option<&std::path::Path>,
     widescreen: bool,
 ) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
@@ -285,6 +323,10 @@ fn run_headless(
     let mut snes = Snes::new(cart, None);
     snes.set_port_device(0, InputDevice::from(port1));
     snes.set_port_device(1, InputDevice::from(port2));
+    if let Some(dir) = recompiled {
+        sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
+        println!("Backend : recompilé ({})", dir.display());
+    }
     snes.reset();
     snes.bus.ppu.set_widescreen(widescreen);
     load_sram_file(&mut snes, rom);
@@ -417,6 +459,7 @@ mod tests {
                 dump_audio,
                 port1,
                 port2,
+                recompiled,
                 widescreen,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
@@ -427,6 +470,7 @@ mod tests {
                 assert!(dump_audio.is_none());
                 assert_eq!(port1, PortDeviceArg::Standard);
                 assert_eq!(port2, PortDeviceArg::Standard);
+                assert!(recompiled.is_none());
                 assert!(!widescreen);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
@@ -472,6 +516,27 @@ mod tests {
             Command::Run { port1, port2, .. } => {
                 assert_eq!(port1, PortDeviceArg::Mouse);
                 assert_eq!(port2, PortDeviceArg::Superscope);
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_recompiled_option() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "run",
+            "--headless",
+            "--frames",
+            "2",
+            "--recompiled",
+            "build/game",
+            "rom.sfc",
+        ])
+        .expect("arguments valides");
+        match cli.command {
+            Command::Run { recompiled, .. } => {
+                assert_eq!(recompiled, Some(PathBuf::from("build/game")));
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
