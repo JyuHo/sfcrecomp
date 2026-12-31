@@ -16,6 +16,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use libloading::Library;
@@ -28,8 +29,16 @@ const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
 const SDL_AUDIO_S16LE: u32 = 0x8010;
 const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xFFFF_FFFF;
 const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
+const SDL_TEXTUREACCESS_TARGET: c_int = 2;
 const SDL_PIXELFORMAT_XRGB8888: u32 = 0x1616_1804;
+const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
 const SDL_EVENT_QUIT: u32 = 0x100;
+const SDL_WINDOW_FULLSCREEN: u64 = 0x0001;
+const SDL_WINDOW_RESIZABLE: u64 = 0x0020;
+const SDL_BLENDMODE_NONE: c_int = 0;
+const SDL_BLENDMODE_BLEND: c_int = 1;
+const SDL_SCALEMODE_NEAREST: c_int = 0;
+const SDL_SCALEMODE_LINEAR: c_int = 1;
 
 // Scancodes physiques SDL3 (positions USB HID).
 const SC_A: c_int = 4;
@@ -48,6 +57,10 @@ const SC_LEFT: c_int = 80;
 const SC_DOWN: c_int = 81;
 const SC_UP: c_int = 82;
 const SC_P: c_int = 19;
+const SC_F1: c_int = 58;
+const SC_F2: c_int = 59;
+const SC_F3: c_int = 60;
+const SC_F11: c_int = 68;
 
 // Masques de boutons souris SDL3 (SDL_GetMouseState / GetRelativeMouseState).
 const SDL_BUTTON_LMASK: u32 = 0x01;
@@ -72,6 +85,7 @@ const GP_AXIS_LEFT_TRIGGER: c_int = 4;
 const GP_AXIS_RIGHT_TRIGGER: c_int = 5;
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
 struct FRect {
     x: f32,
     y: f32,
@@ -124,6 +138,13 @@ type FnDestroyAudioStream = unsafe extern "C" fn(*mut c_void);
 type FnSetAudioStreamFrequencyRatio = unsafe extern "C" fn(*mut c_void, f32) -> u8;
 type FnGetMouseState = unsafe extern "C" fn(*mut f32, *mut f32) -> u32;
 type FnGetRelativeMouseState = unsafe extern "C" fn(*mut f32, *mut f32) -> u32;
+type FnSetRenderTarget = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8;
+type FnSetTextureScaleMode = unsafe extern "C" fn(*mut c_void, c_int) -> u8;
+type FnSetRenderDrawBlendMode = unsafe extern "C" fn(*mut c_void, c_int) -> u8;
+type FnRenderFillRects = unsafe extern "C" fn(*mut c_void, *const FRect, c_int) -> u8;
+type FnSetWindowSize = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> u8;
+type FnSetWindowFullscreen = unsafe extern "C" fn(*mut c_void, u64) -> u8;
+type FnGetWindowSizeInPixels = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> u8;
 
 struct Sdl {
     _lib: Library,
@@ -162,6 +183,13 @@ struct Sdl {
     resume_audio_stream_device: Option<FnResumeAudioStreamDevice>,
     destroy_audio_stream: Option<FnDestroyAudioStream>,
     set_audio_stream_frequency_ratio: Option<FnSetAudioStreamFrequencyRatio>,
+    set_render_target: FnSetRenderTarget,
+    set_texture_scale_mode: FnSetTextureScaleMode,
+    set_render_draw_blend_mode: FnSetRenderDrawBlendMode,
+    render_fill_rects: FnRenderFillRects,
+    set_window_size: FnSetWindowSize,
+    set_window_fullscreen: FnSetWindowFullscreen,
+    get_window_size_in_pixels: FnGetWindowSizeInPixels,
 }
 
 impl Sdl {
@@ -249,6 +277,13 @@ impl Sdl {
             resume_audio_stream_device,
             destroy_audio_stream,
             set_audio_stream_frequency_ratio,
+            set_render_target: sym!(b"SDL_SetRenderTarget\0": FnSetRenderTarget),
+            set_texture_scale_mode: sym!(b"SDL_SetTextureScaleMode\0": FnSetTextureScaleMode),
+            set_render_draw_blend_mode: sym!(b"SDL_SetRenderDrawBlendMode\0": FnSetRenderDrawBlendMode),
+            render_fill_rects: sym!(b"SDL_RenderFillRects\0": FnRenderFillRects),
+            set_window_size: sym!(b"SDL_SetWindowSize\0": FnSetWindowSize),
+            set_window_fullscreen: sym!(b"SDL_SetWindowFullscreen\0": FnSetWindowFullscreen),
+            get_window_size_in_pixels: sym!(b"SDL_GetWindowSizeInPixels\0": FnGetWindowSizeInPixels),
             _lib: lib,
         };
         Ok(sdl)
@@ -266,16 +301,280 @@ impl Sdl {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FilterMode {
+    Nearest,
+    Linear,
+    Scanlines,
+}
+
+impl FilterMode {
+    const ALL: [FilterMode; 3] = [
+        FilterMode::Nearest,
+        FilterMode::Linear,
+        FilterMode::Scanlines,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            FilterMode::Nearest => "NEAREST",
+            FilterMode::Linear => "LINEAIRE",
+            FilterMode::Scanlines => "SCANLINES",
+        }
+    }
+
+    fn from_config(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "nearest" => Some(FilterMode::Nearest),
+            "linear" | "lineaire" => Some(FilterMode::Linear),
+            "scanlines" | "crt" => Some(FilterMode::Scanlines),
+            _ => None,
+        }
+    }
+
+    fn config_value(self) -> &'static str {
+        match self {
+            FilterMode::Nearest => "nearest",
+            FilterMode::Linear => "linear",
+            FilterMode::Scanlines => "scanlines",
+        }
+    }
+
+    fn next(self) -> Self {
+        let i = Self::ALL.iter().position(|&x| x == self).unwrap_or(0);
+        Self::ALL[(i + 1) % Self::ALL.len()]
+    }
+
+    fn prev(self) -> Self {
+        let i = Self::ALL.iter().position(|&x| x == self).unwrap_or(0);
+        Self::ALL[(i + Self::ALL.len() - 1) % Self::ALL.len()]
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Settings {
+    internal_scale: i32,
+    filter: FilterMode,
+    window_scale: i32,
+    fullscreen: bool,
+    show_ips: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            internal_scale: 1,
+            filter: FilterMode::Nearest,
+            window_scale: 3,
+            fullscreen: false,
+            show_ips: false,
+        }
+    }
+}
+
+impl Settings {
+    fn parse(text: &str) -> Self {
+        let mut s = Self::default();
+        for line in text.lines() {
+            let line = line.trim();
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "internal_scale" => {
+                    s.internal_scale = v.parse::<i32>().unwrap_or(1).clamp(1, 4);
+                }
+                "filter" => {
+                    if let Some(f) = FilterMode::from_config(v) {
+                        s.filter = f;
+                    }
+                }
+                "window_scale" => {
+                    s.window_scale = v.parse::<i32>().unwrap_or(3).clamp(1, 6);
+                }
+                "fullscreen" => {
+                    s.fullscreen = matches!(v, "1" | "true" | "oui" | "yes");
+                }
+                "show_ips" => {
+                    s.show_ips = matches!(v, "1" | "true" | "oui" | "yes");
+                }
+                _ => {}
+            }
+        }
+        s
+    }
+
+    fn serialize(&self) -> String {
+        format!(
+            "internal_scale={}\nfilter={}\nwindow_scale={}\nfullscreen={}\nshow_ips={}\n",
+            self.internal_scale,
+            self.filter.config_value(),
+            self.window_scale,
+            if self.fullscreen { 1 } else { 0 },
+            if self.show_ips { 1 } else { 0 }
+        )
+    }
+
+    fn load() -> Self {
+        let Some(path) = config_path() else {
+            return Self::default();
+        };
+        match std::fs::read_to_string(&path) {
+            Ok(text) => Self::parse(&text),
+            Err(_) => Self::default(),
+        }
+    }
+
+    fn save(&self) {
+        let Some(path) = config_path() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, self.serialize());
+    }
+}
+
+fn config_path() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("SFCRECOMP_CONFIG") {
+        if !p.is_empty() {
+            return Some(PathBuf::from(p));
+        }
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("sfcrecomp").join("settings.conf"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            return Some(
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("sfcrecomp")
+                    .join("settings.conf"),
+            );
+        }
+    }
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        if !appdata.is_empty() {
+            return Some(
+                PathBuf::from(appdata)
+                    .join("sfcrecomp")
+                    .join("settings.conf"),
+            );
+        }
+    }
+    None
+}
+
+/// Police bitmap 5×7 intégrée (aucune dépendance SDL_ttf ni fichier externe).
+fn glyph_rows(c: char) -> [u8; 7] {
+    match c.to_ascii_uppercase() {
+        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
+        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    }
+}
+
+fn push_text(rects: &mut Vec<FRect>, text: &str, x: i32, y: i32, scale: i32) -> i32 {
+    let mut cx = x;
+    for ch in text.chars() {
+        if ch == ' ' {
+            cx += 4 * scale;
+            continue;
+        }
+        let rows = glyph_rows(ch);
+        for (ry, row) in rows.iter().enumerate() {
+            for col in 0..5 {
+                if row & (1 << (4 - col)) != 0 {
+                    rects.push(FRect {
+                        x: (cx + col * scale) as f32,
+                        y: (y + ry as i32 * scale) as f32,
+                        w: scale as f32,
+                        h: scale as f32,
+                    });
+                }
+            }
+        }
+        cx += 6 * scale;
+    }
+    cx - x
+}
+
+fn text_width(text: &str, scale: i32) -> i32 {
+    text.chars().count() as i32 * 6 * scale - scale
+}
+
 /// Fenêtre SDL3 + texture de rendu + entrées clavier/manette.
 pub struct Frontend {
     sdl: Sdl,
     window: *mut c_void,
     renderer: *mut c_void,
     texture: *mut c_void,
+    scene_texture: *mut c_void,
+    scene_w: i32,
+    scene_h: i32,
     pixels: Vec<u32>,
     width: i32,
     height: i32,
-    scale: i32,
+    dst_rect: FRect,
+    settings: Settings,
+    menu_open: bool,
+    menu_selected: usize,
+    prev_hotkeys: u16,
+    ips: f32,
+    ips_frames: u32,
+    ips_t0: Instant,
     pub quit: bool,
     gamepads: [*mut c_void; 8],
     gamepad_ids: [u32; 8],
@@ -292,6 +591,7 @@ pub struct Frontend {
 
 impl Frontend {
     pub fn new(title: &str) -> Result<Self, String> {
+        let settings = Settings::load();
         let sdl = Sdl::load()?;
         unsafe {
             if (sdl.init)(SDL_INIT_VIDEO) == 0 {
@@ -303,11 +603,11 @@ impl Frontend {
             let _ = (sdl.init_subsystem)(SDL_INIT_AUDIO);
         }
         let c_title = CString::new(title).unwrap_or_else(|_| CString::new("sfcrecomp").unwrap());
-        // 256×239 ×3 = 768×717.
-        let scale = 3;
+        // 256×239 ×3 = 768×717 par défaut.
+        let scale = settings.window_scale.clamp(1, 6);
         let w = 256 * scale;
         let h = 239 * scale;
-        let window = unsafe { (sdl.create_window)(c_title.as_ptr(), w, h, 0) };
+        let window = unsafe { (sdl.create_window)(c_title.as_ptr(), w, h, SDL_WINDOW_RESIZABLE) };
         if window.is_null() {
             let e = sdl.err();
             unsafe { (sdl.quit)() };
@@ -324,6 +624,9 @@ impl Frontend {
         }
         unsafe {
             let _ = (sdl.set_render_vsync)(renderer, 1);
+            if settings.fullscreen {
+                let _ = (sdl.set_window_fullscreen)(window, SDL_WINDOW_FULLSCREEN);
+            }
         }
         let texture = unsafe {
             (sdl.create_texture)(
@@ -344,15 +647,31 @@ impl Frontend {
             return Err(format!("SDL_CreateTexture a échoué : {e}"));
         }
         let input_debug = std::env::var_os("SFCRECOMP_INPUT_DEBUG").is_some();
+        let now = Instant::now();
         let mut frontend = Self {
             sdl,
             window,
             renderer,
             texture,
+            scene_texture: std::ptr::null_mut(),
+            scene_w: 0,
+            scene_h: 0,
             pixels: vec![0u32; 256 * 239],
             width: 256,
             height: 239,
-            scale,
+            dst_rect: FRect {
+                x: 0.0,
+                y: 0.0,
+                w: w as f32,
+                h: h as f32,
+            },
+            settings,
+            menu_open: false,
+            menu_selected: 0,
+            prev_hotkeys: 0,
+            ips: 0.0,
+            ips_frames: 0,
+            ips_t0: now,
             quit: false,
             gamepads: [std::ptr::null_mut(); 8],
             gamepad_ids: [0; 8],
@@ -380,6 +699,141 @@ impl Frontend {
     /// Configure les périphériques des deux ports (0 et 1).
     pub fn set_port_devices(&mut self, devices: [InputDevice; 2]) {
         self.port_devices = devices;
+    }
+
+    fn apply_window_size(&self) {
+        let w = 256 * self.settings.window_scale.clamp(1, 6);
+        let h = 239 * self.settings.window_scale.clamp(1, 6);
+        unsafe {
+            let _ = (self.sdl.set_window_size)(self.window, w, h);
+        }
+    }
+
+    fn toggle_fullscreen(&mut self) {
+        self.settings.fullscreen = !self.settings.fullscreen;
+        unsafe {
+            let flag = if self.settings.fullscreen {
+                SDL_WINDOW_FULLSCREEN
+            } else {
+                0
+            };
+            let _ = (self.sdl.set_window_fullscreen)(self.window, flag);
+        }
+        if !self.settings.fullscreen {
+            self.apply_window_size();
+        }
+        self.settings.save();
+    }
+
+    fn adjust_setting(&mut self, dir: i32) {
+        match self.menu_selected {
+            0 => {
+                let v = self.settings.internal_scale;
+                self.settings.internal_scale = ((v - 1 + dir).rem_euclid(4)) + 1;
+            }
+            1 => {
+                self.settings.filter = if dir >= 0 {
+                    self.settings.filter.next()
+                } else {
+                    self.settings.filter.prev()
+                };
+            }
+            2 => {
+                let v = self.settings.window_scale;
+                self.settings.window_scale = ((v - 1 + dir).rem_euclid(6)) + 1;
+                if !self.settings.fullscreen {
+                    self.apply_window_size();
+                }
+            }
+            3 => {
+                self.settings.fullscreen = !self.settings.fullscreen;
+                self.settings.save();
+                unsafe {
+                    let flag = if self.settings.fullscreen {
+                        SDL_WINDOW_FULLSCREEN
+                    } else {
+                        0
+                    };
+                    let _ = (self.sdl.set_window_fullscreen)(self.window, flag);
+                }
+                if !self.settings.fullscreen {
+                    self.apply_window_size();
+                }
+                return;
+            }
+            4 => {
+                self.settings.show_ips = !self.settings.show_ips;
+            }
+            _ => {}
+        }
+        self.settings.save();
+    }
+
+    fn handle_hotkeys(&mut self) {
+        const H_F1: u16 = 1 << 0;
+        const H_F11: u16 = 1 << 1;
+        const H_F2: u16 = 1 << 2;
+        const H_F3: u16 = 1 << 3;
+        const H_ESC: u16 = 1 << 4;
+        const H_UP: u16 = 1 << 5;
+        const H_DOWN: u16 = 1 << 6;
+        const H_LEFT: u16 = 1 << 7;
+        const H_RIGHT: u16 = 1 << 8;
+        const H_ENTER: u16 = 1 << 9;
+        let mut cur = 0u16;
+        for (sc, bit) in [
+            (SC_F1, H_F1),
+            (SC_F11, H_F11),
+            (SC_F2, H_F2),
+            (SC_F3, H_F3),
+            (SC_ESCAPE, H_ESC),
+            (SC_UP, H_UP),
+            (SC_DOWN, H_DOWN),
+            (SC_LEFT, H_LEFT),
+            (SC_RIGHT, H_RIGHT),
+            (SC_RETURN, H_ENTER),
+        ] {
+            if self.key_down(sc) {
+                cur |= bit;
+            }
+        }
+        let edges = cur & !self.prev_hotkeys;
+        self.prev_hotkeys = cur;
+        if edges & H_F1 != 0 {
+            self.menu_open = !self.menu_open;
+        }
+        if self.menu_open {
+            if edges & (H_ESC | H_ENTER) != 0 && edges & H_F1 == 0 {
+                self.menu_open = false;
+            }
+            if self.menu_open {
+                if edges & H_UP != 0 {
+                    self.menu_selected = (self.menu_selected + 4) % 5;
+                }
+                if edges & H_DOWN != 0 {
+                    self.menu_selected = (self.menu_selected + 1) % 5;
+                }
+                if edges & H_LEFT != 0 {
+                    self.adjust_setting(-1);
+                }
+                if edges & H_RIGHT != 0 {
+                    self.adjust_setting(1);
+                }
+            }
+        } else if edges & H_ESC != 0 {
+            self.quit = true;
+        }
+        if edges & H_F11 != 0 {
+            self.toggle_fullscreen();
+        }
+        if edges & H_F2 != 0 {
+            self.settings.show_ips = !self.settings.show_ips;
+            self.settings.save();
+        }
+        if edges & H_F3 != 0 {
+            self.settings.filter = self.settings.filter.next();
+            self.settings.save();
+        }
     }
 
     fn try_open_gamepads(&mut self) {
@@ -589,9 +1043,6 @@ impl Frontend {
         }
         let keys = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
         let down = |sc: c_int| -> bool { (sc as usize) < keys.len() && keys[sc as usize] != 0 };
-        if down(SC_ESCAPE) {
-            self.quit = true;
-        }
         if self.input_debug {
             let mut mask = [0u64; 8];
             for (i, &v) in keys.iter().enumerate().take(512) {
@@ -673,8 +1124,189 @@ impl Frontend {
         out
     }
 
+    fn fill_rects_rgba(&self, rects: &[FRect], r: u8, g: u8, b: u8, a: u8, blend: bool) {
+        if rects.is_empty() {
+            return;
+        }
+        unsafe {
+            let mode = if blend {
+                SDL_BLENDMODE_BLEND
+            } else {
+                SDL_BLENDMODE_NONE
+            };
+            let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, mode);
+            let _ = (self.sdl.set_draw_color)(self.renderer, r, g, b, a);
+            let _ =
+                (self.sdl.render_fill_rects)(self.renderer, rects.as_ptr(), rects.len() as c_int);
+            if blend {
+                let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, SDL_BLENDMODE_NONE);
+            }
+        }
+    }
+
+    fn draw_text(&self, text: &str, x: i32, y: i32, scale: i32, color: (u8, u8, u8)) {
+        let mut rects = Vec::new();
+        push_text(&mut rects, text, x, y, scale);
+        self.fill_rects_rgba(&rects, color.0, color.1, color.2, 255, false);
+    }
+
+    fn draw_ui(&self, win_w: i32, win_h: i32) {
+        let fs = if win_w >= 1400 {
+            3
+        } else if win_w >= 600 {
+            2
+        } else {
+            1
+        };
+        if self.settings.show_ips {
+            let text = format!("{:.1} IPS  {}X{}", self.ips, self.width, self.height);
+            let pad = 4 * fs;
+            let tw = text_width(&text, fs);
+            let th = 7 * fs;
+            let bx = 6i32;
+            let by = 6i32;
+            let bg = [FRect {
+                x: bx as f32,
+                y: by as f32,
+                w: (tw + 2 * pad) as f32,
+                h: (th + 2 * pad) as f32,
+            }];
+            self.fill_rects_rgba(&bg, 0, 0, 0, 175, true);
+            self.draw_text(&text, bx + pad, by + pad, fs, (255, 255, 255));
+        }
+        if self.menu_open {
+            let items = [
+                (
+                    "RESOLUTION INTERNE",
+                    format!("{}X", self.settings.internal_scale),
+                ),
+                ("FILTRE", self.settings.filter.label().to_string()),
+                (
+                    "TAILLE FENETRE",
+                    format!(
+                        "{}X{}",
+                        256 * self.settings.window_scale,
+                        239 * self.settings.window_scale
+                    ),
+                ),
+                (
+                    "PLEIN ECRAN",
+                    if self.settings.fullscreen {
+                        "OUI"
+                    } else {
+                        "NON"
+                    }
+                    .to_string(),
+                ),
+                (
+                    "AFFICHER IPS",
+                    if self.settings.show_ips { "OUI" } else { "NON" }.to_string(),
+                ),
+            ];
+            let title = "REGLAGES";
+            let footer = "FLECHES: REGLER   F1/ECHAP: FERMER";
+            let pad = 8 * fs;
+            let row_h = 11 * fs;
+            let header_h = 7 * fs + 10 * fs;
+            let footer_h = 7 * fs + 10 * fs;
+            let max_label = items
+                .iter()
+                .map(|(l, _)| text_width(l, fs))
+                .max()
+                .unwrap_or(0);
+            let max_val = items
+                .iter()
+                .map(|(_, v)| text_width(v, fs))
+                .max()
+                .unwrap_or(0);
+            let col_gap = 12 * fs;
+            let footer_w = text_width(footer, fs);
+            let title_w = text_width(title, fs);
+            let inner_w = (max_label + col_gap + max_val).max(footer_w).max(title_w);
+            let panel_w = (inner_w + 2 * pad).min(win_w - 16).max(64);
+            let panel_h = (pad + header_h + items.len() as i32 * row_h + footer_h + pad)
+                .min(win_h - 16)
+                .max(64);
+            let px = ((win_w - panel_w) / 2).max(0);
+            let py = ((win_h - panel_h) / 2).max(0);
+            // Bordure puis fond translucide.
+            self.fill_rects_rgba(
+                &[FRect {
+                    x: px as f32 - 2.0,
+                    y: py as f32 - 2.0,
+                    w: panel_w as f32 + 4.0,
+                    h: panel_h as f32 + 4.0,
+                }],
+                80,
+                95,
+                130,
+                255,
+                true,
+            );
+            self.fill_rects_rgba(
+                &[FRect {
+                    x: px as f32,
+                    y: py as f32,
+                    w: panel_w as f32,
+                    h: panel_h as f32,
+                }],
+                12,
+                14,
+                24,
+                235,
+                true,
+            );
+            let tx = px + ((panel_w - title_w) / 2).max(pad / 2);
+            self.draw_text(title, tx, py + pad, fs, (255, 220, 90));
+            let mut y = py + pad + header_h;
+            for (i, (label, val)) in items.iter().enumerate() {
+                let selected = i == self.menu_selected;
+                if selected {
+                    self.fill_rects_rgba(
+                        &[FRect {
+                            x: (px + pad / 2) as f32,
+                            y: (y - 2 * fs) as f32,
+                            w: (panel_w - pad) as f32,
+                            h: (7 * fs + 4 * fs) as f32,
+                        }],
+                        50,
+                        70,
+                        120,
+                        210,
+                        true,
+                    );
+                }
+                let lc = if selected {
+                    (255, 240, 140)
+                } else {
+                    (235, 235, 235)
+                };
+                self.draw_text(label, px + pad, y, fs, lc);
+                let vx = (px + panel_w - pad - text_width(val, fs))
+                    .max(px + pad + max_label + col_gap / 2);
+                let vc = if selected {
+                    (140, 240, 255)
+                } else {
+                    (180, 220, 235)
+                };
+                self.draw_text(val, vx, y, fs, vc);
+                y += row_h;
+            }
+            let fy = py + panel_h - pad - 7 * fs;
+            let fx = px + ((panel_w - footer_w) / 2).max(pad / 2);
+            self.draw_text(footer, fx, fy, fs, (190, 200, 215));
+        }
+    }
+
     /// Affiche la dernière frame rendue par `snes`.
     pub fn present(&mut self, snes: &Snes) {
+        self.ips_frames += 1;
+        let elapsed = self.ips_t0.elapsed().as_secs_f32();
+        if elapsed >= 0.5 {
+            self.ips = self.ips_frames as f32 / elapsed;
+            self.ips_frames = 0;
+            self.ips_t0 = Instant::now();
+        }
         let (w, h) = snes.frame_dimensions();
         if w != self.width as usize || h != self.height as usize {
             let nw = w as i32;
@@ -694,7 +1326,6 @@ impl Frontend {
             }
             self.width = nw;
             self.height = nh;
-            self.scale = if w > 256 { 1 } else { 3 };
             self.pixels.resize(w * h, 0);
         }
         let rgb = snes.frame_rgb();
@@ -705,6 +1336,30 @@ impl Frontend {
             let b = rgb[i * 3 + 2] as u32;
             self.pixels[i] = (r << 16) | (g << 8) | b;
         }
+        // Cible de rendu interne (facteur 1×–4×) pour les filtres et, à
+        // terme, un backend de post-traitement GPU.
+        let target_w = self.width * self.settings.internal_scale;
+        let target_h = self.height * self.settings.internal_scale;
+        if self.scene_texture.is_null() || self.scene_w != target_w || self.scene_h != target_h {
+            unsafe {
+                if !self.scene_texture.is_null() {
+                    (self.sdl.destroy_texture)(self.scene_texture);
+                    self.scene_texture = std::ptr::null_mut();
+                }
+                let scene = (self.sdl.create_texture)(
+                    self.renderer,
+                    SDL_PIXELFORMAT_ARGB8888,
+                    SDL_TEXTUREACCESS_TARGET,
+                    target_w,
+                    target_h,
+                );
+                if !scene.is_null() {
+                    self.scene_texture = scene;
+                    self.scene_w = target_w;
+                    self.scene_h = target_h;
+                }
+            }
+        }
         unsafe {
             let _ = (self.sdl.update_texture)(
                 self.texture,
@@ -712,15 +1367,86 @@ impl Frontend {
                 self.pixels.as_ptr() as *const c_void,
                 self.width * 4,
             );
+            let use_scene = !self.scene_texture.is_null();
+            let scene = self.scene_texture;
+            let scene_scale_mode = if matches!(
+                self.settings.filter,
+                FilterMode::Linear | FilterMode::Scanlines
+            ) {
+                SDL_SCALEMODE_LINEAR
+            } else {
+                SDL_SCALEMODE_NEAREST
+            };
+            if use_scene {
+                let _ = (self.sdl.set_render_target)(self.renderer, scene);
+                let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, SDL_BLENDMODE_NONE);
+                let _ = (self.sdl.set_draw_color)(self.renderer, 0, 0, 0, 255);
+                let _ = (self.sdl.render_clear)(self.renderer);
+                let _ = (self.sdl.set_texture_scale_mode)(self.texture, scene_scale_mode);
+                let full = FRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: self.scene_w as f32,
+                    h: self.scene_h as f32,
+                };
+                let _ =
+                    (self.sdl.render_texture)(self.renderer, self.texture, std::ptr::null(), &full);
+                let _ = (self.sdl.set_render_target)(self.renderer, std::ptr::null_mut());
+            }
+            let mut ww: c_int = 0;
+            let mut wh: c_int = 0;
+            let got_size = (self.sdl.get_window_size_in_pixels)(self.window, &mut ww, &mut wh) != 0
+                && ww > 0
+                && wh > 0;
+            if !got_size {
+                ww = (self.width * self.settings.window_scale.max(1)).max(1);
+                wh = (self.height * self.settings.window_scale.max(1)).max(1);
+            }
+            let win_w = ww as f32;
+            let win_h = wh as f32;
+            let frame_w = self.width as f32;
+            let frame_h = self.height as f32;
+            let fit = (win_w / frame_w).min(win_h / frame_h);
+            let dw = (frame_w * fit).round().max(1.0);
+            let dh = (frame_h * fit).round().max(1.0);
+            let dst = FRect {
+                x: ((win_w - dw) * 0.5).floor(),
+                y: ((win_h - dh) * 0.5).floor(),
+                w: dw,
+                h: dh,
+            };
+            self.dst_rect = dst;
+            let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, SDL_BLENDMODE_NONE);
             let _ = (self.sdl.set_draw_color)(self.renderer, 0, 0, 0, 255);
             let _ = (self.sdl.render_clear)(self.renderer);
-            let dst = FRect {
-                x: 0.0,
-                y: 0.0,
-                w: (self.width * self.scale) as f32,
-                h: (self.height * self.scale) as f32,
+            let final_tex = if use_scene { scene } else { self.texture };
+            let final_scale_mode = if matches!(
+                self.settings.filter,
+                FilterMode::Linear | FilterMode::Scanlines
+            ) {
+                SDL_SCALEMODE_LINEAR
+            } else {
+                SDL_SCALEMODE_NEAREST
             };
-            let _ = (self.sdl.render_texture)(self.renderer, self.texture, std::ptr::null(), &dst);
+            let _ = (self.sdl.set_texture_scale_mode)(final_tex, final_scale_mode);
+            let _ = (self.sdl.render_texture)(self.renderer, final_tex, std::ptr::null(), &dst);
+            if self.settings.filter == FilterMode::Scanlines {
+                let mut lines = Vec::new();
+                let y0 = dst.y.floor() as i32;
+                let y1 = (dst.y + dst.h).ceil() as i32;
+                let mut y = y0;
+                while y < y1 {
+                    lines.push(FRect {
+                        x: dst.x,
+                        y: y as f32,
+                        w: dst.w,
+                        h: 1.0,
+                    });
+                    y += 2;
+                }
+                self.fill_rects_rgba(&lines, 0, 0, 0, 85, true);
+            }
+            self.draw_ui(ww, wh);
             let _ = (self.sdl.render_present)(self.renderer);
         }
     }
@@ -740,7 +1466,8 @@ impl Frontend {
         let mut next_frame = Instant::now() + frame_period;
         while !self.quit {
             self.poll_events();
-            let kb = self.read_keys();
+            self.handle_hotkeys();
+            let kb = if self.menu_open { 0 } else { self.read_keys() };
             let pads = self.poll_gamepads();
             let mut mouse_rel: Option<(i16, i16, u32)> = None;
             for port in 0..2 {
@@ -793,8 +1520,13 @@ impl Frontend {
                     }
                     InputDevice::SuperScope => {
                         let (mx, my, flags) = self.read_mouse_absolute();
-                        let (x, y) =
-                            pointer_to_framebuffer(mx, my, self.width, self.height, self.scale);
+                        let (x, y) = pointer_to_framebuffer_rect(
+                            mx,
+                            my,
+                            self.width,
+                            self.height,
+                            &self.dst_rect,
+                        );
                         snes.set_superscope_state(
                             port,
                             SuperScopeInput {
@@ -905,18 +1637,41 @@ fn read_gamepad_mask(sdl: &Sdl, gp: *mut c_void) -> u16 {
     j
 }
 
-/// Convertit la position souris relative à la fenêtre vers le framebuffer SNES
-/// (256×239 ou 512×478) ; renvoie (-1, -1) hors écran.
-fn pointer_to_framebuffer(mx: f32, my: f32, width: i32, height: i32, scale: i32) -> (i16, i16) {
-    let canvas_w = (width * scale).max(1) as f32;
-    let canvas_h = (height * scale).max(1) as f32;
-    let sx = mx * width as f32 / canvas_w;
-    let sy = my * height as f32 / canvas_h;
+/// Convertit la position souris (coordonnées fenêtre) vers le framebuffer SNES
+/// (256×239 ou 512×478) en tenant compte du letterboxing ; renvoie (-1, -1)
+/// hors de la zone affichée.
+fn pointer_to_framebuffer_rect(
+    mx: f32,
+    my: f32,
+    width: i32,
+    height: i32,
+    dst: &FRect,
+) -> (i16, i16) {
+    if dst.w <= 0.0 || dst.h <= 0.0 {
+        return (-1, -1);
+    }
+    if mx < dst.x || my < dst.y || mx >= dst.x + dst.w || my >= dst.y + dst.h {
+        return (-1, -1);
+    }
+    let sx = (mx - dst.x) * width as f32 / dst.w;
+    let sy = (my - dst.y) * height as f32 / dst.h;
     if sx >= 0.0 && sy >= 0.0 && sx < width as f32 && sy < height as f32 {
         (sx.floor() as i16, sy.floor() as i16)
     } else {
         (-1, -1)
     }
+}
+
+/// Convertit la position souris relative à un canvas `width×height × scale`.
+#[cfg(test)]
+fn pointer_to_framebuffer(mx: f32, my: f32, width: i32, height: i32, scale: i32) -> (i16, i16) {
+    let dst = FRect {
+        x: 0.0,
+        y: 0.0,
+        w: (width * scale).max(1) as f32,
+        h: (height * scale).max(1) as f32,
+    };
+    pointer_to_framebuffer_rect(mx, my, width, height, &dst)
 }
 
 /// Efface les combinatoires invalides haut+bas et gauche+droite (comme
@@ -944,6 +1699,9 @@ impl Drop for Frontend {
                     destroy(self.audio_stream);
                 }
             }
+            if !self.scene_texture.is_null() {
+                (self.sdl.destroy_texture)(self.scene_texture);
+            }
             (self.sdl.destroy_texture)(self.texture);
             (self.sdl.destroy_renderer)(self.renderer);
             (self.sdl.destroy_window)(self.window);
@@ -954,7 +1712,64 @@ impl Drop for Frontend {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_joypad, pointer_to_framebuffer};
+    use super::{
+        FRect, FilterMode, Settings, normalize_joypad, pointer_to_framebuffer,
+        pointer_to_framebuffer_rect,
+    };
+
+    #[test]
+    fn settings_parse_serialize_round_trip() {
+        let raw =
+            "internal_scale=4\nfilter=scanlines\nwindow_scale=9\nfullscreen=oui\nshow_ips=true\n";
+        let s = Settings::parse(raw);
+        assert_eq!(s.internal_scale, 4);
+        assert_eq!(s.filter, FilterMode::Scanlines);
+        assert_eq!(s.window_scale, 6); // borné à 6
+        assert!(s.fullscreen);
+        assert!(s.show_ips);
+        let out = s.serialize();
+        let s2 = Settings::parse(&out);
+        assert_eq!(s, s2);
+    }
+
+    #[test]
+    fn filter_cycles_and_defaults() {
+        assert_eq!(FilterMode::Nearest.next(), FilterMode::Linear);
+        assert_eq!(FilterMode::Linear.next(), FilterMode::Scanlines);
+        assert_eq!(FilterMode::Scanlines.next(), FilterMode::Nearest);
+        assert_eq!(FilterMode::Nearest.prev(), FilterMode::Scanlines);
+        let d = Settings::default();
+        assert_eq!(d.internal_scale, 1);
+        assert!(matches!(d.filter, FilterMode::Nearest));
+        assert_eq!(d.window_scale, 3);
+        assert!(!d.fullscreen && !d.show_ips);
+    }
+
+    #[test]
+    fn pointer_maps_letterboxed_viewport() {
+        let dst = FRect {
+            x: 100.0,
+            y: 50.0,
+            w: 512.0,
+            h: 478.0,
+        };
+        assert_eq!(
+            pointer_to_framebuffer_rect(100.0, 50.0, 256, 239, &dst),
+            (0, 0)
+        );
+        assert_eq!(
+            pointer_to_framebuffer_rect(611.9, 527.9, 256, 239, &dst),
+            (255, 238)
+        );
+        assert_eq!(
+            pointer_to_framebuffer_rect(99.0, 50.0, 256, 239, &dst),
+            (-1, -1)
+        );
+        assert_eq!(
+            pointer_to_framebuffer_rect(612.0, 50.0, 256, 239, &dst),
+            (-1, -1)
+        );
+    }
 
     #[test]
     fn pointer_maps_to_standard_and_hires_framebuffers() {

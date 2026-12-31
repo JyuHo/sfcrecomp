@@ -258,6 +258,11 @@ identiques à l'interpréteur ; gain de perf mesuré et documenté ; build Windo
 ## M5 — Outils, robustesse, confort (4–6 semaines, puis continu)
 
 - Save states, rewind, frame advance, replay déterministe.
+- Confort vidéo (déjà amorcé en fin M3) : overlay de réglages `F1`
+  (résolution interne 1×–4×, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`, taille
+  de fenêtre, plein écran, IPS), fenêtre redimensionnable et persistance des
+  réglages. Backend graphique GPU à prévoir (SDL_GPU/Vulkan multiplateforme)
+  pour les shaders avancés type CRT, pixel remaster et éclairage dynamique.
 - Debug : mapping ROM → fonction C générée, import de symboles `.sym` (WLA-DX),
   trace CPU, breakpoints, viewers VRAM/OAM/CGRAM, désassemblage autour du PC.
 - Base de cartouches (No-Intro/Redump, tables de boards type ares/bsnes) avec

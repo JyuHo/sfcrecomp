@@ -102,6 +102,19 @@ gauche = Fire, droit = Cursor, milieu = Turbo, touche P = Pause ; `multitap` =
 4 manettes SDL par port (manettes 1–4 sur le port 1, 5–8 sur le port 2, clavier
 fusionné dans le sous-port 0 du port 1) ; `none` = port vide.
 
+Réglages vidéo (overlay intégré, sans dépendance externe) :
+
+- `F1` : ouvrir/fermer le menu **RÉGLAGES** (flèches haut/bas pour choisir,
+  gauche/droite pour régler) : résolution interne 1×–4×, filtre
+  `NEAREST`/`LINEAIRE`/`SCANLINES`, taille de fenêtre (256×239 ×1 à ×6),
+  plein écran, affichage des IPS ;
+- `F11` : basculer fenêtré / plein écran ;
+- `F2` : afficher/masquer le compteur IPS ; `F3` : filtre suivant ;
+- les réglages sont conservés dans `~/.config/sfcrecomp/settings.conf`
+  (ou `$XDG_CONFIG_HOME/sfcrecomp/settings.conf`, surchargeable via
+  `SFCRECOMP_CONFIG`). La fenêtre est redimensionnable avec conservation du
+  ratio et letterboxing automatique.
+
 Contrôles clavier (AZERTY et QWERTY, les deux positions physiques de Z et A
 sont prises en charge) : flèches (D-pad), Z/X (B/A), A/S (Y/X), C/Espace
 (L/R), Entrée (Start), Retour arrière (Select), Échap (quitter).
