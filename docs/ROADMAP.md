@@ -40,9 +40,9 @@ support au cas par cas.
 
 **Statut :** M0, M1 et M2 livrés, finitions M2 comprises (2026-12-31) ;
 jalon actif : **M3** — S-DSP fidèle et **audio PCM identique échantillon par
-échantillon à MesenCE** sur plusieurs jeux et ROMs synthétiques, SRAM `.srm`
-persistante, horloge master/SPC et timers alignés ; restent entrées avancées
-et checklist complète du corpus.
+échantillon à MesenCE sur les 16 ROMs locales et 17 ROMs synthétiques**, SRAM
+`.srm` persistante, horloge master/SPC, timers, ports et auto-joypad alignés,
+ExHiROM/ExLoROM ; restent souris/multitap/SuperScope et vérification GoodSNES.
 
 ---
 
@@ -161,27 +161,33 @@ c'est l'oracle maison qui servira de vérité en M4.
 **Livré au 2026-12-31 :**
 - S-DSP réécrit selon le pipeline Mesen (32 micro-étapes/échantillon à
   32 040 Hz, BRR, ADSR/GAIN, Gauss, pitch modulation, bruit, écho/FIR) ;
-  **PCM bit-exact** vs MesenCE : Chrono Trigger FR (300 frames, 159 861
-  échantillons), Zelda ALttP FR et F-Zero Europe (PAL, 192 033), Aladdin
-  (159 861), 5 jeux locaux supplémentaires (180 frames), 17/17 ROMs
-  synthétiques audio.
+  **PCM bit-exact** vs MesenCE sur les 16 ROMs locales (300 frames chacune),
+  et 17/17 ROMs synthétiques audio ; vidéo 15/16 à 300/300 (*Final Fantasy
+  IV* 299/300, frame 1 transitoire connue).
 - Horloge master NTSC 21 477 270 Hz (PAL 21 281 370 Hz), SPC 1 025 280 Hz,
   timers SPC (allumage `$0F`, remise à zéro à la lecture, cibles), visibilité
-  des ports CPU→SPC et écritures SPC alignées au cycle ; correction de
-  l'horloge qui a éliminé les dérives audio résiduelles.
+  des ports CPU→SPC et écritures SPC alignées au cycle ; lectures
+  ports/timers de `CBNE`/`BBS`/`BBC`/`DBNZ` au cycle d'accès réel (corrige
+  *The Lion King*) ; correction de l'horloge qui a éliminé les dérives audio
+  résiduelles.
 - SRAM persistante `.srm` (lecture au démarrage, écriture sur modification,
   uniquement cartouches batterie, `SFCRECOMP_NO_SRAM=1`) + tests unitaires
   et test d'intégration CLI sur ROM synthétique (1 → 2 → 3).
 - WAV `--dump-audio` à 32 040 Hz (en-tête et libellé), flux SDL3 réglé sur
   32 040 Hz ; SingleStepTests SPC700 256 000 cas, 0 échec.
-- Non-régression vidéo : snes-test-roms 29/29 (120 frames), Chrono 300/300,
-  F-Zero 160/160, jeux locaux 120 frames (7/8 à 120/120, FF4 119/120 frame 1
-  transitoire connue).
+- Entrées standard : auto-joypad Mesen (planning, strobe, bit busy `$4212.0`,
+  `$4218-$421F`), lecture série `$4016/$4017`, `$4213`, latch `$4201.7`,
+  effacement des directions opposées au clavier/manette.
+- Cartouches : **ExHiROM** et **ExLoROM** (détection + mapping), mapping SRAM
+  HiROM/ExHiROM/LoROM aligné Mesen ; *Tales of Phantasia* 48 Mbit corrigé.
+- Non-régression : snes-test-roms 29/29 (120 frames), Chrono 300/300, F-Zero
+  160/160, les 16 ROMs locales 300 frames (audio 16/16, vidéo 15/16 + FF4
+  frame 1 transitoire).
 
-**Reste à faire M3 :** entrées avancées (auto-joypad, souris, multitap,
-SuperScope), checklist complète boot/titre/en jeu/son/sauvegarde des 16 ROMs
-locales, vérification sur le corpus GoodSNES, et éventuellement intégrer le
-harnais PCM audio dans `tools/`.
+**Reste à faire M3 :** périphériques avancés (souris, multitap, SuperScope
+côté cœur et frontend), checklist complète au-delà de 300 frames (jeu effectif
+et sauvegarde réelle des 16 ROMs locales), vérification sur le corpus GoodSNES,
+et éventuellement intégrer le harnais PCM audio dans `tools/`.
 
 **Sortie :** émulateur/interpréteur SNES maison fiable ; checklist corpus remplie
 (boot, titre, en jeu, son, sauvegarde) ; aucun crash.

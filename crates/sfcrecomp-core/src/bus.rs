@@ -110,7 +110,17 @@ pub struct Bus {
     pub joypad1: u16,
     pub joypad2: u16,
     pub joypad_enable: bool,
-    auto_joy: [u8; 8],
+    // Auto-joypad et contrôleurs standard (modèle Mesen).
+    controller_data: [u16; 4],
+    auto_read_strobe: bool,
+    auto_read_clock_start: u64,
+    auto_read_next_clock: u64,
+    auto_read_active: bool,
+    auto_read_disabled: bool,
+    auto_read_port1_value: u8,
+    auto_read_port2_value: u8,
+    joy_shift: [u16; 2],
+    joy_strobe: [bool; 2],
 
     // Interruptions (modèle Mesen : source IRQ CPU, compteur NMI, échantillon
     // PrevIrqSource/NmiFlagCounter au début de chaque cycle CPU).
@@ -202,7 +212,16 @@ impl Bus {
             joypad1: 0,
             joypad2: 0,
             joypad_enable: false,
-            auto_joy: [0; 8],
+            controller_data: [0; 4],
+            auto_read_strobe: false,
+            auto_read_clock_start: 0,
+            auto_read_next_clock: 0,
+            auto_read_active: false,
+            auto_read_disabled: true,
+            auto_read_port1_value: 0,
+            auto_read_port2_value: 0,
+            joy_shift: [0; 2],
+            joy_strobe: [false; 2],
             nmi_enable: false,
             nmi_flag: false,
             need_nmi: false,
@@ -307,7 +326,18 @@ impl Bus {
         self.irq_lock = false;
         self.wai_over = false;
         self.joypad_enable = false;
-        self.auto_joy = [0; 8];
+        self.joypad_strobe = 0;
+        self.wrio = 0;
+        self.controller_data = [0; 4];
+        self.auto_read_strobe = false;
+        self.auto_read_clock_start = 0;
+        self.auto_read_next_clock = 0;
+        self.auto_read_active = false;
+        self.auto_read_disabled = true;
+        self.auto_read_port1_value = 0;
+        self.auto_read_port2_value = 0;
+        self.joy_shift = [0; 2];
+        self.joy_strobe = [false; 2];
         self.memsel = false;
         self.dma_active = 0;
         self.hdma_enable = 0;
@@ -620,6 +650,7 @@ impl Bus {
             self.v_line + 1
         };
         self.v_line = next;
+        self.process_auto_joypad();
         if next == 0 {
             // Fin de trame : Mesen programme l'événement HdmaInit au début de
             // la scanline 0 (hClock = 12 + (masterClock & 7)).
@@ -662,25 +693,152 @@ impl Bus {
         }
         // SendFrame de Mesen intervient après l'événement EndFrame (hash).
         self.ppu.send_frame();
-        if self.joypad_enable {
-            self.latch_joypads();
+        // SnesConsole::ProcessEndOfFrame (Mesen) : programme le cycle de
+        // l'auto-lecture des joypads pour la trame suivante.
+        self.schedule_auto_joypad_read();
+    }
+
+    fn schedule_auto_joypad_read(&mut self) {
+        // L'auto-lecture démarre au premier multiple de 256 clocks master
+        // suivant le dot 32,5 (hClock 130) ; le strobe commence 128 clocks
+        // avant (formule d'InternalRegisters::SetAutoJoypadReadClock).
+        let range_start = self.master_cycles.wrapping_add(130);
+        let rounded = if range_start & 0xFF != 0 {
+            (range_start & !0xFF) + 256
+        } else {
+            range_start
+        };
+        self.auto_read_clock_start = rounded.saturating_sub(128);
+        self.auto_read_next_clock = self.auto_read_clock_start;
+        self.auto_read_disabled = false;
+    }
+
+    fn refresh_joy_shift(&mut self, port: usize) {
+        // Rapport standard : B,Y,Select,Start,Up,Down,Left,Right,A,X,L,R
+        // puis 4 zéros ; les lectures suivantes renvoient 1 (SnesController).
+        let mask = if port == 0 {
+            self.joypad1
+        } else {
+            self.joypad2
+        };
+        self.joy_shift[port] = mask & 0x0FFF;
+    }
+
+    fn update_joy_strobe_line(&mut self) {
+        let line = (self.joypad_strobe & 1 != 0) || self.auto_read_strobe;
+        for port in 0..2 {
+            let prev = self.joy_strobe[port];
+            self.joy_strobe[port] = line;
+            if prev && !line {
+                self.refresh_joy_shift(port);
+            }
         }
     }
 
-    fn latch_joypads(&mut self) {
-        // $4218/$4219 = JOY1L/H, $421A/$421B = JOY2L/H, ports 3-4 à zéro.
-        let j1 = auto_joy_word(self.joypad1);
-        let j2 = auto_joy_word(self.joypad2);
-        // Le transfert série auto (B,Y,Select,Start,Up,Down,Left,Right,A,X,L,R)
-        // place le premier bit dans le bit 15 du mot 16 bits :
-        //   $4219 (JOY1H) = B,Y,Select,Start,Up,Down,Left,Right
-        //   $4218 (JOY1L) = A,X,L,R,0,0,0,0 (bits 7..4 = A,X,L,R ; 3..0 = 0)
-        // (convention matérielle / Mesen : B=$8000, A=$0080, Down=$0400…).
-        self.auto_joy[0] = (j1 & 0xFF) as u8;
-        self.auto_joy[1] = (j1 >> 8) as u8;
-        self.auto_joy[2] = (j2 & 0xFF) as u8;
-        self.auto_joy[3] = (j2 >> 8) as u8;
-        self.auto_joy[4..8].fill(0);
+    fn set_auto_read_strobe(&mut self, strobe: bool) {
+        if self.auto_read_strobe != strobe {
+            self.auto_read_strobe = strobe;
+            self.update_joy_strobe_line();
+        }
+    }
+
+    fn write_joypad_strobe(&mut self, val: u8) {
+        if self.joypad_strobe != val {
+            self.process_auto_joypad();
+            self.joypad_strobe = val;
+            self.update_joy_strobe_line();
+        }
+    }
+
+    fn read_joypad_port(&mut self, addr: u16, for_auto_read: bool) -> u8 {
+        if !for_auto_read {
+            self.process_auto_joypad();
+        }
+        let port = (addr - 0x4016) as usize;
+        let mut value = self.open_bus & if addr == 0x4016 { 0xFC } else { 0xE0 };
+        if self.joy_strobe[port] {
+            self.refresh_joy_shift(port);
+        }
+        let bit = (self.joy_shift[port] & 1) as u8;
+        self.joy_shift[port] = (self.joy_shift[port] >> 1) | 0x8000;
+        value |= bit & 0x01;
+        if addr == 0x4017 {
+            value |= 0x1C;
+        }
+        value
+    }
+
+    fn read_auto_joy(&mut self, idx: usize) -> u8 {
+        self.process_auto_joypad();
+        let word = self.controller_data[(idx >> 1) & 3];
+        if idx & 1 == 0 {
+            word as u8
+        } else {
+            (word >> 8) as u8
+        }
+    }
+
+    fn process_auto_joypad(&mut self) {
+        let master = self.master_cycles;
+        if master < self.auto_read_clock_start {
+            return;
+        }
+        if self.auto_read_disabled {
+            if master - self.auto_read_clock_start >= 256 {
+                self.set_auto_read_strobe(false);
+            }
+            return;
+        }
+        while self.auto_read_next_clock <= master {
+            let clock = self.auto_read_next_clock;
+            self.auto_read_next_clock = clock.wrapping_add(128);
+            let mut step = (clock - self.auto_read_clock_start) / 128;
+            match step {
+                0 => {
+                    let enabled = self.joypad_enable;
+                    self.set_auto_read_strobe(enabled);
+                }
+                1 => {
+                    if !self.joypad_enable {
+                        self.auto_read_disabled = true;
+                        self.auto_read_active = false;
+                    } else {
+                        self.auto_read_active = true;
+                        self.controller_data = [0; 4];
+                    }
+                }
+                2 => self.set_auto_read_strobe(false),
+                _ => {
+                    if !self.joypad_enable {
+                        step = 34;
+                    } else if step & 1 == 1 {
+                        self.auto_read_port1_value = self.read_joypad_port(0x4016, true);
+                        self.auto_read_port2_value = self.read_joypad_port(0x4017, true);
+                    } else {
+                        let p1 = self.auto_read_port1_value;
+                        let p2 = self.auto_read_port2_value;
+                        for d in &mut self.controller_data {
+                            *d <<= 1;
+                        }
+                        self.controller_data[0] |= (p1 & 0x01) as u16;
+                        self.controller_data[1] |= (p2 & 0x01) as u16;
+                        self.controller_data[2] |= ((p1 & 0x02) >> 1) as u16;
+                        self.controller_data[3] |= ((p2 & 0x02) >> 1) as u16;
+                    }
+                }
+            }
+            if step >= 34 {
+                self.auto_read_disabled = true;
+                self.auto_read_active = false;
+                self.set_auto_read_strobe(false);
+                return;
+            }
+        }
+        if !self.joypad_enable && master - self.auto_read_clock_start >= 128 * 3 {
+            self.auto_read_disabled = true;
+            self.auto_read_active = false;
+            self.set_auto_read_strobe(false);
+        }
     }
 
     // -------------------------------------------------------- DMA / HDMA
@@ -1071,7 +1229,7 @@ impl Bus {
             0x2181 => (self.wmadd & 0xFF) as u8,
             0x2182 => ((self.wmadd >> 8) & 0xFF) as u8,
             0x2183 => ((self.wmadd >> 16) & 0x01) as u8,
-            0x4016 | 0x4017 => 0,
+            0x4016 | 0x4017 => self.read_joypad_port(addr, false),
             0x4210 => {
                 let v = (if self.nmi_flag { 0x80 } else { 0x02 }) | (self.open_bus & 0x70);
                 // Lecture de $4210 acquitte le drapeau PPU, sauf pendant les
@@ -1093,19 +1251,24 @@ impl Bus {
             0x4212 => {
                 // HVBJOY : bit7 = VBlank, bit6 = HBlank (0 pour H=1..274,
                 // 1 sinon comme Mesen), bits 5..1 = open bus, bit0 = auto-
-                // joypad busy (non implémenté : 0).
+                // joypad read in progress.
+                self.process_auto_joypad();
                 let mut v = if self.vblank { 0x80 } else { 0x00 };
                 let h_clock = self.current_h_clock();
                 if !(4..=274 * 4).contains(&h_clock) {
                     v |= 0x40;
                 }
+                if self.auto_read_active {
+                    v |= 0x01;
+                }
                 v | (self.open_bus & 0x3E)
             }
+            0x4213 => self.wrio,
             0x4214 => (self.rddiv & 0xFF) as u8,
             0x4215 => (self.rddiv >> 8) as u8,
             0x4216 => (self.rdmpy & 0xFF) as u8,
             0x4217 => (self.rdmpy >> 8) as u8,
-            0x4218..=0x421F => self.auto_joy[(addr - 0x4218) as usize],
+            0x4218..=0x421F => self.read_auto_joy((addr - 0x4218) as usize),
             0x4202 | 0x4203 => self.open_bus,
             0x4204..=0x4206 => self.open_bus,
             0x4207 => (self.htime & 0xFF) as u8,
@@ -1156,10 +1319,19 @@ impl Bus {
             0x2181 => self.wmadd = (self.wmadd & 0x1FF00) | val as u32,
             0x2182 => self.wmadd = (self.wmadd & 0x100FF) | ((val as u32) << 8),
             0x2183 => self.wmadd = (self.wmadd & 0x0FFFF) | (((val & 1) as u32) << 16),
-            0x4016 => self.joypad_strobe = val,
+            0x4016 => self.write_joypad_strobe(val),
             0x4200 => {
                 let enable_nmi = val & 0x80 != 0;
-                self.joypad_enable = val & 0x01 != 0;
+                let auto_read = val & 0x01 != 0;
+                if self.joypad_enable != auto_read {
+                    self.process_auto_joypad();
+                    if self.auto_read_clock_start <= self.master_cycles
+                        && self.master_cycles - self.auto_read_clock_start < 256
+                    {
+                        self.set_auto_read_strobe(auto_read);
+                    }
+                }
+                self.joypad_enable = auto_read;
                 self.irq_h_enable = val & 0x10 != 0;
                 self.irq_v_enable = val & 0x20 != 0;
                 self.irq_enabled = self.irq_h_enable || self.irq_v_enable;
@@ -1173,7 +1345,15 @@ impl Bus {
                 }
                 self.nmi_enable = enable_nmi;
             }
-            0x4201 => self.wrio = val,
+            0x4201 => {
+                self.process_auto_joypad();
+                if (self.wrio & 0x80 != 0) && (val & 0x80 == 0) {
+                    // Latch H/V à la retombée de WRIO.7 (utilisé par le
+                    // SuperScope pour $2137).
+                    self.ppu.latch_counters(self.h_dot, self.v_line);
+                }
+                self.wrio = val;
+            }
             0x4202 => self.mul_a = val,
             0x4203 => {
                 self.mul_b = val;
@@ -1432,9 +1612,13 @@ mod tests {
     fn test_cart(mapping: Mapping, sram_code: u8) -> Cartridge {
         let mut rom = vec![0u8; 0x10000];
         match mapping {
-            Mapping::LoRom => {
+            Mapping::LoRom | Mapping::ExLoRom => {
                 let h = &mut rom[0x7FC0..0x8000];
-                h[0x15] = 0x20;
+                h[0x15] = if mapping == Mapping::ExLoRom {
+                    0x22
+                } else {
+                    0x20
+                };
                 h[0x16] = 0x02;
                 h[0x17] = 0x05;
                 h[0x18] = sram_code;
@@ -1444,9 +1628,13 @@ mod tests {
                 h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
                 h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
             }
-            Mapping::HiRom => {
+            Mapping::HiRom | Mapping::ExHiRom => {
                 let h = &mut rom[0xFFC0..0x10000];
-                h[0x15] = 0x21;
+                h[0x15] = if mapping == Mapping::ExHiRom {
+                    0x25
+                } else {
+                    0x21
+                };
                 h[0x17] = 0x05;
                 h[0x18] = sram_code;
                 h[0x19] = 0x02;
@@ -1691,20 +1879,52 @@ mod tests {
         assert_eq!(auto_joy_word(0x0800), 0x0010); // R
         assert_eq!(auto_joy_word(0x0FFF), 0xFFF0);
         assert_eq!(auto_joy_word(0xF000), 0x0000);
+    }
 
+    #[test]
+    fn joypad_auto_read_timing_busy_and_registers() {
         let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
         bus.joypad1 = 0x0001; // B -> $4219 bit7
         bus.joypad2 = 0x0100; // A -> $4218 bit7
-        bus.latch_joypads();
-        assert_eq!(bus.auto_joy[0], 0x00);
-        assert_eq!(bus.auto_joy[1], 0x80);
-        assert_eq!(bus.auto_joy[2], 0x80);
-        assert_eq!(bus.auto_joy[3], 0x00);
-        assert_eq!(&bus.auto_joy[4..8], &[0u8; 4]);
-        bus.joypad1 = 0;
-        bus.joypad2 = 0;
-        bus.latch_joypads();
-        assert_eq!(&bus.auto_joy, &[0u8; 8]);
+        bus.io_write(0x4200, 0x01);
+        bus.master_cycles = 1000;
+        bus.schedule_auto_joypad_read();
+        let start = bus.auto_read_clock_start;
+        assert!(start >= 1000);
+
+        // À l'étape 1 (strobe + actif), le bit busy de $4212 est à 1.
+        bus.master_cycles = start + 128;
+        assert_eq!(bus.io_read(0x4212) & 0x01, 0x01);
+        // Fin de l'auto-lecture : busy retombe, registres $4218-$421F mis à jour.
+        bus.master_cycles = start + 34 * 128;
+        assert_eq!(bus.io_read(0x4212) & 0x01, 0x00);
+        assert_eq!(bus.io_read(0x4218), 0x00);
+        assert_eq!(bus.io_read(0x4219), 0x80);
+        assert_eq!(bus.io_read(0x421A), 0x80);
+        assert_eq!(bus.io_read(0x421B), 0x00);
+        assert_eq!(&bus.controller_data[2..], &[0, 0]);
+    }
+
+    #[test]
+    fn joypad_manual_serial_read_and_strobe() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.open_bus = 0;
+        let mask = 0x0A05u16; // B, Select, X, L (bits 0,2,9,11)
+        bus.joypad1 = mask;
+        // Strobe haut puis retombée : capture du rapport courant.
+        bus.io_write(0x4016, 0x01);
+        assert_eq!(bus.io_read(0x4016) & 0x01, 0x01); // B maintenu tant que strobe=1
+        assert_eq!(bus.io_read(0x4016) & 0x01, 0x01);
+        bus.io_write(0x4016, 0x00);
+        let mut bits = 0u32;
+        for i in 0..16 {
+            let b = (bus.io_read(0x4016) & 0x01) as u32;
+            bits |= b << i;
+        }
+        assert_eq!(bits as u16, mask); // 12 boutons puis 4 zéros
+        assert_eq!(bus.io_read(0x4016) & 0x01, 0x01); // lectures suivantes = 1
+        bus.io_write(0x4201, 0x80);
+        assert_eq!(bus.io_read(0x4213), 0x80);
     }
 
     #[test]

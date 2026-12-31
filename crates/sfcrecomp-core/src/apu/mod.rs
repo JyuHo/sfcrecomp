@@ -726,6 +726,21 @@ impl Apu {
         self.aram[self.pc as usize]
     }
 
+    /// Cycle (relatif au début de l'instruction) de l'accès mémoire de
+    /// données pour les instructions qui ont des cycles résiduels après cet
+    /// accès (CBNE, BBS/BBC, DBNZ dp) : les ports CPU et timers doivent être
+    /// lus à ce cycle, pas à la fin de l'instruction (modèle Mesen).
+    fn access_prefix_cycles(op: Op, mode: Mode, base: u64) -> u64 {
+        let prefix = match (op, mode) {
+            (Op::Bbs | Op::Bbc, _) => 3,
+            (Op::Cbne, Mode::DpXRel) => 4,
+            (Op::Cbne, _) => 3,
+            (Op::Dbnz, Mode::DpRel) => 3,
+            _ => base,
+        };
+        prefix.min(base)
+    }
+
     /// Avance le S-DSP d'une micro-étape par cycle SPC700 (32 étapes par
     /// échantillon, soit 32 040 Hz avec l'horloge SPC de MesenCE).
     fn advance_dsp(&mut self, cycles: u32) {
@@ -766,35 +781,35 @@ impl Apu {
         self.pc = self.pc.wrapping_add(1);
         let instr = TABLE[opcode as usize];
         let base = instr.cycles as u64;
-        // Une instruction est exécutée à son cycle de fin (dernier accès) :
-        // les lectures de ports voient l'état à ce cycle et les écritures de
-        // ports $F4-$F7 sont publiées au même instant.
         let start = self.cycles;
         let mut extra = 0u8;
-        self.apply_cpu_port_writes(start + base);
-        self.tick_timers(base as u32);
-        self.advance_dsp(base as u32);
+        let prefix = Self::access_prefix_cycles(instr.op, instr.mode, base);
+        self.apply_cpu_port_writes(start + prefix);
+        self.tick_timers(prefix as u32);
+        self.advance_dsp(prefix as u32);
         self.out_writes_this_instr.clear();
         self.execute(opcode, instr, &mut extra);
         let total = base + extra as u64;
-        self.cycles = start.wrapping_add(total);
-        if extra != 0 {
-            self.tick_timers(extra as u32);
-            self.advance_dsp(extra as u32);
+        let remaining = total - prefix;
+        if remaining != 0 {
+            self.tick_timers(remaining as u32);
+            self.advance_dsp(remaining as u32);
         }
         let writes = core::mem::take(&mut self.out_writes_this_instr);
         for (port, val) in writes {
             self.out_port[port] = val;
         }
+        self.cycles = start.wrapping_add(total);
     }
 
     fn step_instruction_prefetched(&mut self, opcode: u8, instr: Instr, base: u64) {
         let start = self.cycles;
         self.pc = self.pc.wrapping_add(1);
         let mut extra = 0u8;
-        self.apply_cpu_port_writes(start + base);
-        self.tick_timers(base as u32);
-        self.advance_dsp(base as u32);
+        let prefix = Self::access_prefix_cycles(instr.op, instr.mode, base);
+        self.apply_cpu_port_writes(start + prefix);
+        self.tick_timers(prefix as u32);
+        self.advance_dsp(prefix as u32);
         self.out_writes_this_instr.clear();
         self.execute(opcode, instr, &mut extra);
         let total = base + extra as u64;
@@ -802,9 +817,10 @@ impl Apu {
         for (port, val) in writes {
             self.out_port[port] = val;
         }
-        if extra != 0 {
-            self.tick_timers(extra as u32);
-            self.advance_dsp(extra as u32);
+        let remaining = total - prefix;
+        if remaining != 0 {
+            self.tick_timers(remaining as u32);
+            self.advance_dsp(remaining as u32);
         }
         self.cycles = start + total;
     }

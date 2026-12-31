@@ -28,13 +28,14 @@ hi-res 512 px, entrelacement et timing sub-dot HDMAEN/IRQ H/V.
 
 M3 en cours : S-DSP complet (BRR, ADSR/GAIN, interpolation gaussienne,
 modulation de pitch, bruit, écho/FIR, mixage stéréo 32 040 Hz) **identique
-échantillon par échantillon à MesenCE** sur Chrono Trigger, Zelda ALttP,
-F-Zero, Aladdin, 5 autres jeux locaux et 17 ROMs synthétiques ; SRAM `.srm`
-persistante (`SFCRECOMP_NO_SRAM=1` pour désactiver) ; horloge master NTSC
-21 477 270 Hz / SPC 1 025 280 Hz et timers/ports alignés ; interpréteur
-SPC700 validé sur SingleStepTests/spc700 (**256 000 cas, 0 échec**) ; sortie
-audio SDL3 en 32 040 Hz rééchantillonnée vers 48 kHz. Voir
-[docs/ROADMAP.md](docs/ROADMAP.md) et [docs/TESTING.md](docs/TESTING.md).
+échantillon par échantillon à MesenCE sur les 16 ROMs locales** (300 frames)
+et 17 ROMs synthétiques ; vidéo 300/300 sur 15/16 ROMs locales (FF4 : frame 1
+transitoire connue) ; SRAM `.srm` persistante (`SFCRECOMP_NO_SRAM=1` pour
+désactiver) ; horloge master NTSC 21 477 270 Hz / SPC 1 025 280 Hz, timers,
+ports et auto-joypad/lecture série alignés ; ExHiROM/ExLoROM supportés ;
+interpréteur SPC700 validé sur SingleStepTests/spc700 (**256 000 cas,
+0 échec**) ; sortie audio SDL3 en 32 040 Hz rééchantillonnée vers 48 kHz.
+Voir [docs/ROADMAP.md](docs/ROADMAP.md) et [docs/TESTING.md](docs/TESTING.md).
 
 ## Structure
 

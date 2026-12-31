@@ -20,6 +20,8 @@ const MIN_ROM_SIZE: usize = 0x8000;
 pub enum Mapping {
     LoRom,
     HiRom,
+    ExLoRom,
+    ExHiRom,
 }
 
 impl fmt::Display for Mapping {
@@ -27,6 +29,8 @@ impl fmt::Display for Mapping {
         match self {
             Mapping::LoRom => write!(f, "LoROM"),
             Mapping::HiRom => write!(f, "HiROM"),
+            Mapping::ExLoRom => write!(f, "ExLoROM"),
+            Mapping::ExHiRom => write!(f, "ExHiROM"),
         }
     }
 }
@@ -115,6 +119,13 @@ impl Cartridge {
         let checksum = u16::from_le_bytes([h[0x1E], h[0x1F]]);
         let checksum_valid = checksum ^ checksum_complement == 0xFFFF;
         let region = region_from_country(country);
+        let mut mapping = mapping;
+        let map_mode_slow = map_mode & !0x10;
+        match mapping {
+            Mapping::HiRom if map_mode_slow == 0x25 => mapping = Mapping::ExHiRom,
+            Mapping::LoRom if map_mode_slow == 0x22 => mapping = Mapping::ExLoRom,
+            _ => {}
+        }
 
         Ok(Self {
             rom: data,
@@ -182,6 +193,26 @@ impl Cartridge {
                 let offset = (((bank & 0x3F) as u32) << 16) | addr as u32;
                 Some(mirror_offset(offset, len))
             }
+            Mapping::ExLoRom => {
+                if addr < 0x8000 || !(bank <= 0x7D || bank >= 0x80) {
+                    return None;
+                }
+                let base = (((bank & 0x7F) as u32) << 15) | (addr as u32 & 0x7FFF);
+                let offset = if bank < 0x80 { 0x40_0000 + base } else { base };
+                Some(mirror_offset(offset, len))
+            }
+            Mapping::ExHiRom => {
+                let upper = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+                if upper && addr < 0x8000 {
+                    return None;
+                }
+                let base = (((bank & 0x3F) as u32) << 16) | addr as u32;
+                // Banques $40-$7D et $00-$3F:$8000-$FFFF = seconde moitié
+                // (à partir de 0x400000) ; $C0-$FF et $80-$BF = première.
+                let second = (0x40..=0x7D).contains(&bank) || bank <= 0x3F;
+                let offset = if second { 0x40_0000 + base } else { base };
+                Some(mirror_offset(offset, len))
+            }
         }
     }
 
@@ -193,15 +224,26 @@ impl Cartridge {
         }
         let len = size as u32;
         match self.mapping {
-            Mapping::LoRom => {
-                if ((0x70..=0x7D).contains(&bank) || bank >= 0xF0) && addr < 0x8000 {
+            Mapping::LoRom | Mapping::ExLoRom => {
+                let full_bank = self.rom.len() < 2 * 1024 * 1024;
+                let addr_ok = addr < 0x8000 || full_bank;
+                if ((0x70..=0x7D).contains(&bank) || bank >= 0xF0) && addr_ok {
                     let off = (((bank & 0x0F) as u32) << 15) | (addr as u32 & 0x7FFF);
                     return Some(mirror_offset(off, len));
                 }
                 None
             }
             Mapping::HiRom => {
-                if ((0x30..=0x3F).contains(&bank) || (0xB0..=0xBF).contains(&bank))
+                if ((0x20..=0x3F).contains(&bank) || (0xA0..=0xBF).contains(&bank))
+                    && (0x6000..0x8000).contains(&addr)
+                {
+                    let off = (((bank & 0x0F) as u32) << 13) | (addr as u32 & 0x1FFF);
+                    return Some(mirror_offset(off, len));
+                }
+                None
+            }
+            Mapping::ExHiRom => {
+                if ((0x20..=0x3F).contains(&bank) || (0x80..=0xBF).contains(&bank))
                     && (0x6000..0x8000).contains(&addr)
                 {
                     let off = (((bank & 0x0F) as u32) << 13) | (addr as u32 & 0x1FFF);
@@ -261,11 +303,11 @@ fn header_score(rom: &[u8], base: usize, expected: Mapping) -> i32 {
         }
     }
 
-    let map_mode = h[0x15];
-    let map_low = map_mode & 0x0F;
-    if (map_low == 0 || map_low == 1) && (map_mode & 0xF0 == 0x20 || map_mode & 0xF0 == 0x30) {
-        let is_hi = map_low == 1;
-        if (is_hi && expected == Mapping::HiRom) || (!is_hi && expected == Mapping::LoRom) {
+    let map_mode = h[0x15] & !0x10; // ignore le bit FastROM
+    let is_lo = map_mode == 0x20 || map_mode == 0x22;
+    let is_hi = map_mode == 0x21 || map_mode == 0x25;
+    if is_lo || is_hi {
+        if (is_hi && expected == Mapping::HiRom) || (is_lo && expected == Mapping::LoRom) {
             score += 4;
         } else {
             score -= 2;
@@ -435,7 +477,41 @@ mod tests {
         assert_eq!(cart.sram_offset(0x70, 0x07FF), Some(0x7FF));
         assert_eq!(cart.sram_offset(0x70, 0x0800), Some(0x0)); // miroir 2 Ko
         assert_eq!(cart.sram_offset(0x00, 0x6000), None);
-        assert_eq!(cart.sram_offset(0x70, 0x8000), None);
+        // ROM 64 Ko (< 2 Mo) : la LoROM miroite aussi $70:$8000-$FFFF.
+        assert_eq!(cart.sram_offset(0x70, 0x8000), Some(0));
+
+        // HiROM : SRAM en $20-$3F/$A0-$BF:$6000-$7FFF (modèle Mesen).
+        let mut hi_data = make_hirom();
+        hi_data[0xFFC0 + 0x18] = 0x01; // 2 Ko de SRAM
+        let hi = Cartridge::from_bytes(hi_data).unwrap();
+        assert_eq!(hi.sram_offset(0x20, 0x6000), Some(0));
+        assert_eq!(hi.sram_offset(0x30, 0x6000), Some(0));
+        assert_eq!(hi.sram_offset(0xA0, 0x6000), Some(0));
+    }
+
+    #[test]
+    fn exhirom_mapping_and_detection() {
+        let mut rom = vec![0u8; 0x60_0000];
+        let h = &mut rom[0xFFC0..0x10000];
+        h[..7].copy_from_slice(b"TEST EX");
+        h[0x15] = 0x35; // ExHiROM + FastROM
+        h[0x16] = 0x02;
+        h[0x17] = 0x0D; // 48 Mbit
+        h[0x18] = 0x03; // 8 Ko SRAM
+        h[0x19] = 0x01;
+        let checksum: u16 = 0x4321;
+        h[0x1C..0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
+        h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        let cart = Cartridge::from_bytes(rom).unwrap();
+        assert_eq!(cart.mapping, Mapping::ExHiRom);
+        assert_eq!(cart.rom_offset(0xC0, 0x0000), Some(0));
+        assert_eq!(cart.rom_offset(0x80, 0x8000), Some(0x8000));
+        assert_eq!(cart.rom_offset(0x40, 0x0000), Some(0x40_0000));
+        assert_eq!(cart.rom_offset(0x00, 0x8000), Some(0x40_8000));
+        assert_eq!(cart.rom_offset(0x00, 0x7FFF), None);
+        assert_eq!(cart.sram_offset(0x80, 0x6000), Some(0));
+        assert_eq!(cart.sram_offset(0x20, 0x6000), Some(0));
     }
 
     #[test]

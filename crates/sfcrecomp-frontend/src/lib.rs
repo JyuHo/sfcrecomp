@@ -669,7 +669,7 @@ impl Frontend {
             self.poll_events();
             let kb = self.read_keys();
             let gp = self.poll_gamepad();
-            let input = kb | gp;
+            let input = normalize_joypad(kb | gp);
             if self.input_debug && input != self.debug_last_input {
                 eprintln!(
                     "sfcrecomp: joypad=0x{input:04x} B={} Y={} Select={} Start={} Up={} Down={} Left={} Right={} A={} X={} L={} R={}",
@@ -733,6 +733,18 @@ impl Frontend {
     }
 }
 
+/// Efface les combinatoires invalides haut+bas et gauche+droite (comme
+/// Mesen avec `AllowInvalidInput = false`).
+fn normalize_joypad(mut input: u16) -> u16 {
+    if input & (1 << 4) != 0 && input & (1 << 5) != 0 {
+        input &= !((1 << 4) | (1 << 5));
+    }
+    if input & (1 << 6) != 0 && input & (1 << 7) != 0 {
+        input &= !((1 << 6) | (1 << 7));
+    }
+    input
+}
+
 impl Drop for Frontend {
     fn drop(&mut self) {
         unsafe {
@@ -749,5 +761,18 @@ impl Drop for Frontend {
             (self.sdl.destroy_window)(self.window);
             (self.sdl.quit)();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_joypad;
+
+    #[test]
+    fn opposing_directions_are_cleared() {
+        assert_eq!(normalize_joypad(0x0030), 0x0000); // Up+Down
+        assert_eq!(normalize_joypad(0x00C0), 0x0000); // Left+Right
+        assert_eq!(normalize_joypad(0x0010 | 0x0040), 0x0050); // Up+Left conservés
+        assert_eq!(normalize_joypad(0x0FFF), 0x0F0F);
     }
 }

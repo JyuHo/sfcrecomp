@@ -184,13 +184,38 @@ Limites M2 restantes : aucune sur le périmètre prévu.
     **95 886 / 95 886** chacun, identiques ;
   - 17 ROMs synthétiques audio libres (60 frames, 31 912 échantillons chacune :
     tonalités/volumes, pitch modulation, bruit, écho propre/retard, ADSR/KOFF,
-    modes GAIN, timers) : **17/17** identiques.
+    modes GAIN, timers) : **17/17** identiques ;
+  - les 16 ROMs locales à 300 frames : **16/16** audio identiques (détail dans
+    la section corpus local ci-dessous).
 - **Horloge et synchronisation** : fréquence master NTSC corrigée à
   **21 477 270 Hz** (PAL 21 281 370 Hz), horloge SPC 1 025 280 Hz
   (`SpcClockSpeedAdjustment` Mesen 40 inclus) et port SPC alignés au cycle ;
   visibilité des écritures CPU→SPC (première/second demi-cycle SPC) et valeur
-  d'allumage `TnOUT=$0F` alignées. C'est cette correction d'horloge qui a
-  supprimé les dérives audio résiduelles sur les longs morceaux (Chrono).
+  d'allumage `TnOUT=$0F` alignées. Les instructions SPC à cycles résiduels
+  après l'accès données (`CBNE`, `BBS`/`BBC`, `DBNZ dp`) lisent ports CPU et
+  timers à leur cycle d'accès réel (et non en fin d'instruction) : correction
+  qui a rendu *The Lion King* audio bit-exact. C'est la correction d'horloge
+  qui a supprimé les dérives audio résiduelles sur les longs morceaux (Chrono).
+- **Entrées standard fidèles** : auto-joypad avec planning master-clock Mesen
+  (démarrage dot 32,5, 34 étapes de 128 clocks, strobe, bit busy `$4212.0`,
+  `$4218-$421F`), lecture série manuelle `$4016/$4017` avec strobe et bits
+  forcés `$4017`, `$4213` (RDIO) et latch H/V PPU sur retombée `$4201.7` ;
+  le frontend efface les combinaisons haut+bas et gauche+droite
+  (`AllowInvalidInput=false`). Souris, multitap et SuperScope restent à
+  implémenter côté périphériques.
+- **Cartouches étendues** : support **ExHiROM** (métadonnées de mapping,
+  banques `$C0-$FF`/`$80-$BF` pour la première moitié et
+  `$40-$7D`/`$00-$3F:$8000-$FFFF` pour la seconde à partir de `0x400000`) et
+  **ExLoROM**, plus mapping SRAM aligné Mesen (HiROM/ExHiROM
+  `$20-$3F`/`$A0-$BF` ou `$80-$BF`:$6000-$7FFF, LoROM < 2 Mo sur banque
+  entière). *Tales of Phantasia FR* (48 Mbit ExHiROM) devient identique à
+  Mesen en vidéo et audio.
+- **Corpus local complet (16 ROMs, 300 frames chacune, ROMs non commitées)** :
+  **16/16 audio PCM identiques** (Chrono/FF4/FF5/FF6/BoF/BoF II/Secret of
+  Mana/Bahamut Lagoon/Aladdin/Tales of Phantasia : 159 861/159 861 ;
+  F-Zero/Zelda ALttP : 192 033/192 033 ; Ys III/Ys IV : 159 892/159 892) et
+  vidéo **15/16 à 300/300** (toutes identiques sauf *Final Fantasy IV* :
+  299/300, frame 1 transitoire d'init PPU déjà connue).
 - **SRAM persistante** : sauvegarde `.srm` à côté de la ROM
   (`<rom>.srm`), uniquement pour les cartouches à batterie avec SRAM > 0,
   relecture au démarrage, écriture seulement si la SRAM a été modifiée,
@@ -207,11 +232,11 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   120/120, *Final Fantasy IV* 119/120 (frame 1 transitoire d'init PPU déjà
   connue) ; SingleStepTests SPC700 **256 fichiers / 256 000 cas, 0 échec**.
 
-Limites M3 restantes : entrées avancées (multitap, souris, SuperScope,
-vérification auto-joypad), checklist complète des 16 ROMs locales
-(boot/titre/en jeu/son/sauvegarde) et vérification sur le corpus GoodSNES
-(1 864 archives) ; le harnais de comparaison audio PCM n'est pas encore
-intégré au dépôt (capture native MesenCore locale).
+Limites M3 restantes : périphériques avancés (souris, multitap, SuperScope
+côté cœur et frontend), checklist complète des 16 ROMs locales au-delà des
+300 frames (jeu effectif, sauvegarde réelle) et vérification sur le corpus
+GoodSNES (1 864 archives) ; le harnais de comparaison audio PCM n'est pas
+encore intégré au dépôt (capture native MesenCore locale).
 
 ## ROMs locales et No-Intro
 
