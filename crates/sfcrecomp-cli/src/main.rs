@@ -37,6 +37,9 @@ enum Command {
         /// Écrit la dernière frame en RGB24 brut (256×239×3 octets).
         #[arg(long)]
         dump_frame: Option<PathBuf>,
+        /// Écrit la sortie audio S-DSP en WAV PCM16 stéréo 32 kHz.
+        #[arg(long)]
+        dump_audio: Option<PathBuf>,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -63,6 +66,7 @@ fn main() -> ExitCode {
             frames,
             hash_frames,
             dump_frame,
+            dump_audio,
         } => {
             let result = if headless {
                 run_headless(
@@ -70,9 +74,13 @@ fn main() -> ExitCode {
                     frames.unwrap_or(60),
                     hash_frames,
                     dump_frame.as_deref(),
+                    dump_audio.as_deref(),
                 )
-            } else if hash_frames || dump_frame.is_some() {
-                Err("--hash-frames et --dump-frame nécessitent --headless".to_string())
+            } else if hash_frames || dump_frame.is_some() || dump_audio.is_some() {
+                Err(
+                    "--hash-frames, --dump-frame et --dump-audio nécessitent --headless"
+                        .to_string(),
+                )
             } else {
                 run_gui(&rom, frames.map(u64::from))
             };
@@ -101,6 +109,32 @@ fn load_cartridge(rom: &std::path::Path) -> Result<Cartridge, String> {
     Cartridge::from_file(rom).map_err(|e| format!("{}: {e}", rom.display()))
 }
 
+fn write_wav_s16_stereo(
+    path: &std::path::Path,
+    samples: &[i16],
+    sample_rate: u32,
+) -> Result<(), String> {
+    let data_len = (samples.len() * 2) as u32;
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36 + data_len).to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&2u16.to_le_bytes()); // stéréo
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&(sample_rate * 4).to_le_bytes()); // octets/seconde
+    out.extend_from_slice(&4u16.to_le_bytes()); // alignement bloc
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits/échantillon
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for s in samples {
+        out.extend_from_slice(&s.to_le_bytes());
+    }
+    std::fs::write(path, out).map_err(|e| format!("écriture {}: {e}", path.display()))
+}
+
 fn run_gui(rom: &std::path::Path, frames: Option<u64>) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
     let title = if cart.title.is_empty() {
@@ -121,6 +155,7 @@ fn run_headless(
     frames: u32,
     hash_frames: bool,
     dump_frame: Option<&std::path::Path>,
+    dump_audio: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
     println!("ROM : {}", rom.display());
@@ -155,11 +190,21 @@ fn run_headless(
         snes.bus.record_hashes = true;
     }
     let target = frames as u64;
+    let capture_audio = dump_audio.is_some();
+    let mut audio_samples: Vec<i16> = Vec::new();
+    let mut last_audio_frame = snes.bus.frames;
     while snes.bus.frames < target {
         snes.step();
+        if capture_audio && snes.bus.frames != last_audio_frame {
+            last_audio_frame = snes.bus.frames;
+            snes.drain_audio(&mut audio_samples);
+        }
         if snes.cpu.halt == sfcrecomp_core::cpu::HaltState::Stopped {
             break;
         }
+    }
+    if capture_audio {
+        snes.drain_audio(&mut audio_samples);
     }
     let hashes = snes.bus.frame_hashes.clone();
     let emitted = (target as usize).min(hashes.len());
@@ -178,6 +223,14 @@ fn run_headless(
         std::fs::write(path, rgb).map_err(|e| format!("écriture {}: {e}", path.display()))?;
         let (w, h) = snes.frame_dimensions();
         println!("Frame écrite : {} ({}×{} RGB24)", path.display(), w, h);
+    }
+    if let Some(path) = dump_audio {
+        write_wav_s16_stereo(path, &audio_samples, 32_000)?;
+        println!(
+            "Audio écrit : {} ({} échantillons stéréo, 32000 Hz)",
+            path.display(),
+            audio_samples.len() / 2
+        );
     }
     let ppu = &snes.bus.ppu;
     println!(
@@ -258,12 +311,14 @@ mod tests {
                 frames,
                 hash_frames,
                 dump_frame,
+                dump_audio,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(headless);
                 assert_eq!(frames, Some(60));
                 assert!(!hash_frames);
                 assert!(dump_frame.is_none());
+                assert!(dump_audio.is_none());
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }

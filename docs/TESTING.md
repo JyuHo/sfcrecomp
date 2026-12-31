@@ -59,6 +59,24 @@ fichiers, 5 080 400 cas, 0 échec** (16–17 s en release). Sans la variable
 `SFCRECOMP_RUN_CPU_TESTS=1` (ou sans les JSON), le test est ignoré : la CI
 standard reste rapide et sans ROM.
 
+### Valider le SPC700 (M3)
+
+```sh
+# Suite officielle MIT SingleStepTests/spc700 (commit 67d15f492b2740964abd4efd1229e0ec9c342228)
+git clone --depth 1 https://github.com/SingleStepTests/spc700.git tests/roms/spc700-json
+SFCRECOMP_RUN_SPC_TESTS=1 SFCRECOMP_SPC_TESTS_DIR=tests/roms/spc700-json \
+  cargo test -p sfcrecomp-core --test single_step_spc700 --release -- --nocapture
+# Filtre sur un opcode :
+SFCRECOMP_RUN_SPC_TESTS=1 SFCRECOMP_SPC_TESTS_DIR=tests/roms/spc700-json \
+  SFCRECOMP_SPC_TESTS_FILTER=9e cargo test -p sfcrecomp-core \
+  --test single_step_spc700 --release -- --nocapture
+```
+
+Résultat au 2026-12-31 : **256 fichiers, 256 000 cas, 0 échec** (état final des
+registres PSW/PC/A/X/Y/SP et RAM comparé après exécution d'une instruction).
+Sans `SFCRECOMP_RUN_SPC_TESTS=1` (ou sans les JSON), le test est ignoré et la
+CI reste sans ROMs.
+
 ### Exécuter une ROM (M2)
 
 ```sh
@@ -73,8 +91,14 @@ cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
 `--frames` est obligatoire pour borner le mode headless (défaut 60) et optionnel
 en mode fenêtre. `--hash-frames` émet les hashes de frames au format du harnais
 Mesen2 ; `--dump-frame` écrit la dernière frame en RGB24 brut (256×239×3 octets).
+`--dump-audio` écrit la sortie du S-DSP en WAV PCM16 stéréo 32 kHz (utile pour
+écouter ou analyser une piste sans périphérique audio).
+
 Le mode headless n'a aucune dépendance SDL ; le frontend charge SDL3
 dynamiquement (`libloading`) et n'est donc pas requis pour compiler la CI.
+En mode fenêtré, le flux audio SDL3 est optionnel : si le sous-système audio
+échoue, la vidéo et les entrées restent fonctionnelles ; `SFCRECOMP_NO_AUDIO=1`
+désactive explicitement l'audio.
 
 ### Harnais Mesen2 : réglages indispensables
 
@@ -117,9 +141,11 @@ Hashes de frames comparés à MesenCE 2.2.1 avec les réglages ci-dessus :
 
 Limites M2 connues : pas de sortie hi-res/pseudo-hi-res 512 px, entrelacement
 partiel, modes 5/6 et offset-per-tile approximatifs, timing fin HDMAEN/IRQ
-H/V non identique à Mesen sur les tests matériels ci-dessus, pas de DSP audio
-(M3), plusieurs jeux du corpus restent bloqués au boot (driver APU/DSP non
-complet).
+H/V non identique à Mesen sur les tests matériels ci-dessus. Côté M3, le
+S-DSP et l'interpréteur SPC700 sont en place (validation SingleStepTests
+SPC700 256 000/256 000 ; audio non silencieux vérifié sur F-Zero, Zelda ALttP
+et Aladdin) ; la comparaison hash audio avec Mesen2 et la persistance SRAM
+restent à ajouter.
 
 ## ROMs locales et No-Intro
 

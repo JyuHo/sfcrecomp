@@ -1,11 +1,13 @@
-//! APU SNES : S-SMP (SPC700) + ARAM 64 Ko + ports CPU + timers + registres
-//! S-DSP (stub M2/M3 : pas encore de génération audio).
+//! APU SNES : S-SMP (SPC700) + ARAM 64 Ko + ports CPU + timers + S-DSP
+//! (génération audio 32 kHz, voir `dsp`).
 //!
 //! Le chargement du programme SPC par le protocole IPL est émulé par une
 //! machine à états native (sans embarquer la ROM IPL propriétaire).
 
+mod dsp;
 mod table;
 
+pub use dsp::Dsp;
 use table::{Instr, TABLE};
 
 pub const PSW_N: u8 = 0x80;
@@ -188,7 +190,9 @@ pub struct Apu {
     pub test: u8,
     pub dsp_addr: u8,
     dsp_readonly: bool,
-    pub dsp_regs: [u8; 128],
+    pub dsp: Dsp,
+    dsp_accum: u32,
+    flat_memory_for_test: bool,
     pub aux: [u8; 2],
     pub timer_target: [u8; 3],
     pub timer_out: [u8; 3],
@@ -230,7 +234,9 @@ impl Apu {
             test: 0x0A,
             dsp_addr: 0,
             dsp_readonly: false,
-            dsp_regs: [0; 128],
+            dsp: Dsp::new(),
+            dsp_accum: 0,
+            flat_memory_for_test: false,
             aux: [0; 2],
             timer_target: [0; 3],
             timer_out: [0; 3],
@@ -263,8 +269,9 @@ impl Apu {
         self.test = 0x0A;
         self.dsp_addr = 0;
         self.dsp_readonly = false;
-        self.dsp_regs.fill(0);
-        self.dsp_regs[0x6C] = 0xE0; // FLG : mute/echo désactivés
+        self.dsp.reset();
+        self.dsp_accum = 0;
+        self.flat_memory_for_test = false;
         self.aux = [0; 2];
         self.timer_target = [0; 3];
         self.timer_out = [0; 3];
@@ -402,7 +409,9 @@ impl Apu {
     /// l'horloge.
     pub fn run_until(&mut self, target: u64) {
         if self.ipl_state != IplState::Running {
+            let delta = target.saturating_sub(self.cycles);
             self.cycles = self.cycles.max(target);
+            self.advance_dsp(delta as u32);
             return;
         }
         let mut guard = 0u32;
@@ -411,8 +420,49 @@ impl Apu {
             guard += 1;
         }
         if self.cycles < target {
+            let delta = target - self.cycles;
             self.cycles = target;
+            self.advance_dsp(delta as u32);
         }
+    }
+
+    /// Avance le S-DSP d'un échantillon tous les 32 cycles SPC700 (32 kHz).
+    fn advance_dsp(&mut self, cycles: u32) {
+        if cycles == 0 {
+            return;
+        }
+        self.dsp_accum += cycles;
+        while self.dsp_accum >= 32 {
+            self.dsp_accum -= 32;
+            let aram = &mut *self.aram;
+            self.dsp.sample(aram);
+        }
+    }
+
+    /// Vide le tampon PCM stéréo entrelacé (i16 L,R) produit par le S-DSP.
+    pub fn drain_audio(&mut self, out: &mut Vec<i16>) {
+        out.extend_from_slice(&self.dsp.audio);
+        self.dsp.audio.clear();
+    }
+
+    /// Prépare le SPC700 pour un test unitaire (état arbitraire, sans IPL).
+    #[doc(hidden)]
+    pub fn force_state_for_test(&mut self, pc: u16, a: u8, x: u8, y: u8, sp: u8, psw: u8) {
+        self.ipl_state = IplState::Running;
+        self.pc = pc;
+        self.a = a;
+        self.x = x;
+        self.y = y;
+        self.sp = sp;
+        self.psw = psw;
+        self.halted = false;
+        self.flat_memory_for_test = true;
+    }
+
+    /// Exécute une seule instruction SPC700 (tests de conformité).
+    #[doc(hidden)]
+    pub fn step_for_test(&mut self) {
+        self.step_instruction();
     }
 
     fn step_instruction(&mut self) {
@@ -424,6 +474,7 @@ impl Apu {
         let total = instr.cycles.saturating_add(extra) as u64;
         self.cycles = self.cycles.wrapping_add(total);
         self.tick_timers(total as u32);
+        self.advance_dsp(total as u32);
     }
 
     fn tick_timers(&mut self, cycles: u32) {
@@ -444,18 +495,20 @@ impl Apu {
     // -------------------------------------------------- mémoire SPC
 
     fn read(&mut self, addr: u16) -> u8 {
-        if (0x00F0..=0x00FF).contains(&addr) {
-            return self.read_io(addr as u8);
-        }
-        if addr >= 0xFFC0 && (self.control & 0x80) != 0 {
-            // ROM IPL non fournie : lecture neutre.
-            return 0x00;
+        if !self.flat_memory_for_test {
+            if (0x00F0..=0x00FF).contains(&addr) {
+                return self.read_io(addr as u8);
+            }
+            if addr >= 0xFFC0 && (self.control & 0x80) != 0 {
+                // ROM IPL non fournie : lecture neutre.
+                return 0x00;
+            }
         }
         self.aram[addr as usize]
     }
 
     fn write(&mut self, addr: u16, val: u8) {
-        if (0x00F0..=0x00FF).contains(&addr) {
+        if !self.flat_memory_for_test && (0x00F0..=0x00FF).contains(&addr) {
             self.write_io(addr as u8, val);
         } else {
             self.aram[addr as usize] = val;
@@ -465,7 +518,7 @@ impl Apu {
     fn read_io(&mut self, reg: u8) -> u8 {
         match reg {
             0xF2 => self.dsp_addr & 0x7F,
-            0xF3 => self.dsp_regs[(self.dsp_addr & 0x7F) as usize],
+            0xF3 => self.dsp.read(self.dsp_addr),
             0xF4..=0xF7 => self.in_port[(reg - 0xF4) as usize],
             0xF8 | 0xF9 => self.aux[(reg - 0xF8) as usize],
             0xFD..=0xFF => {
@@ -506,7 +559,8 @@ impl Apu {
             }
             0xF3 => {
                 if !self.dsp_readonly {
-                    self.dsp_regs[self.dsp_addr as usize] = val;
+                    let aram = &mut *self.aram;
+                    self.dsp.write(self.dsp_addr, val, aram);
                 }
             }
             0xF4..=0xF7 => self.out_port[(reg - 0xF4) as usize] = val,
@@ -542,16 +596,17 @@ impl Apu {
         lo | (hi << 8)
     }
 
-    fn write16(&mut self, addr: u16, val: u16) {
-        self.write(addr, val as u8);
-        self.write(addr.wrapping_add(1), (val >> 8) as u8);
-    }
-
     fn read16_dp(&mut self, off: u8) -> u16 {
         let base = self.dp_base();
         let lo = self.read(base | off as u16) as u16;
         let hi = self.read(base | off.wrapping_add(1) as u16) as u16;
         lo | (hi << 8)
+    }
+
+    fn write16_dp(&mut self, off: u8, val: u16) {
+        let base = self.dp_base();
+        self.write(base | off as u16, val as u8);
+        self.write(base | off.wrapping_add(1) as u16, (val >> 8) as u8);
     }
 
     fn push(&mut self, val: u8) {
@@ -603,8 +658,8 @@ impl Apu {
         match mode {
             Mode::Imm => self.fetch8(),
             Mode::IndX => {
-                let ptr = self.read16_dp(self.x);
-                self.read(ptr)
+                let a = self.dp_addr(self.x);
+                self.read(a)
             }
             Mode::Dp => {
                 let off = self.fetch8();
@@ -646,13 +701,14 @@ impl Apu {
         match mode {
             Mode::AImm => self.fetch8(),
             Mode::AIndX => {
-                let ptr = self.read16_dp(self.x);
-                self.read(ptr)
+                let a = self.dp_addr(self.x);
+                self.read(a)
             }
             Mode::AIndXInc => {
-                let ptr = self.read16_dp(self.x);
+                let a = self.dp_addr(self.x);
+                let v = self.read(a);
                 self.x = self.x.wrapping_add(1);
-                self.read(ptr)
+                v
             }
             Mode::ADp => {
                 let off = self.fetch8();
@@ -724,7 +780,7 @@ impl Apu {
                 let diff = a as i16 - m as i16 - borrow;
                 let r = diff as u8;
                 let h = ((a & 0x0F) as i16 - (m & 0x0F) as i16 - borrow) >= 0;
-                let v = ((a ^ r) & (m ^ r) & 0x80) != 0;
+                let v = ((a ^ m) & (a ^ r) & 0x80) != 0;
                 self.set_flag(PSW_C, diff >= 0);
                 self.set_flag(PSW_H, h);
                 self.set_flag(PSW_V, v);
@@ -748,26 +804,26 @@ impl Apu {
             Op::Nop => {}
             Op::Or | Op::And | Op::Eor | Op::Adc | Op::Sbc => match mode {
                 Mode::DpImm => {
-                    let off = self.fetch8();
                     let imm = self.fetch8();
+                    let off = self.fetch8();
                     let addr = self.dp_addr(off);
                     let old = self.read(addr);
                     let r = self.alu_op(op, old, imm);
                     self.write(addr, r);
                 }
                 Mode::DpDp => {
-                    let d = self.fetch8();
-                    let s = self.fetch8();
-                    let da = self.dp_addr(d);
-                    let sa = self.dp_addr(s);
+                    let src = self.fetch8();
+                    let dst = self.fetch8();
+                    let sa = self.dp_addr(src);
+                    let da = self.dp_addr(dst);
                     let old = self.read(da);
                     let m = self.read(sa);
                     let r = self.alu_op(op, old, m);
                     self.write(da, r);
                 }
                 Mode::PtrXPtrY => {
-                    let da = self.read16_dp(self.x);
-                    let sa = self.read16_dp(self.y);
+                    let da = self.dp_addr(self.x);
+                    let sa = self.dp_addr(self.y);
                     let old = self.read(da);
                     let m = self.read(sa);
                     let r = self.alu_op(op, old, m);
@@ -818,24 +874,24 @@ impl Apu {
                     self.do_compare(y, m);
                 }
                 Mode::DpImm => {
-                    let off = self.fetch8();
                     let imm = self.fetch8();
+                    let off = self.fetch8();
                     let a = self.dp_addr(off);
                     let old = self.read(a);
                     self.do_compare(old, imm);
                 }
                 Mode::DpDp => {
-                    let d = self.fetch8();
-                    let s = self.fetch8();
-                    let da = self.dp_addr(d);
-                    let sa = self.dp_addr(s);
+                    let src = self.fetch8();
+                    let dst = self.fetch8();
+                    let sa = self.dp_addr(src);
+                    let da = self.dp_addr(dst);
                     let old = self.read(da);
                     let m = self.read(sa);
                     self.do_compare(old, m);
                 }
                 Mode::PtrXPtrY => {
-                    let da = self.read16_dp(self.x);
-                    let sa = self.read16_dp(self.y);
+                    let da = self.dp_addr(self.x);
+                    let sa = self.dp_addr(self.y);
                     let old = self.read(da);
                     let m = self.read(sa);
                     self.do_compare(old, m);
@@ -850,30 +906,26 @@ impl Apu {
             Op::Movw => match mode {
                 Mode::YaDp => {
                     let off = self.fetch8();
-                    let a = self.dp_addr(off);
-                    let v = self.read16(a);
+                    let v = self.read16_dp(off);
                     self.a = v as u8;
                     self.y = (v >> 8) as u8;
                     self.set_nz16(v);
                 }
                 Mode::DpYa => {
                     let off = self.fetch8();
-                    let a = self.dp_addr(off);
                     let v = self.a as u16 | ((self.y as u16) << 8);
-                    self.write16(a, v);
+                    self.write16_dp(off, v);
                 }
                 _ => {}
             },
             Op::Addw | Op::Subw => {
                 let off = self.fetch8();
-                let addr = self.dp_addr(off);
-                let m = self.read16(addr);
+                let m = self.read16_dp(off);
                 let ya = self.a as u16 | ((self.y as u16) << 8);
-                let c = self.flag(PSW_C) as i32;
                 if op == Op::Addw {
-                    let sum = ya as u32 + m as u32 + c as u32;
+                    let sum = ya as u32 + m as u32;
                     let res = sum as u16;
-                    let h = ((ya & 0x0FFF) as u32 + (m & 0x0FFF) as u32 + c as u32) > 0x0FFF;
+                    let h = ((ya & 0x0FFF) as u32 + (m & 0x0FFF) as u32) > 0x0FFF;
                     let v = (((ya ^ res) & (m ^ res)) & 0x8000) != 0;
                     self.a = res as u8;
                     self.y = (res >> 8) as u8;
@@ -882,10 +934,9 @@ impl Apu {
                     self.set_flag(PSW_V, v);
                     self.set_flag(PSW_H, h);
                 } else {
-                    let borrow = 1 - c;
-                    let diff = ya as i32 - m as i32 - borrow;
+                    let diff = ya as i32 - m as i32;
                     let res = diff as u16;
-                    let h = ((ya & 0x0FFF) as i32 - (m & 0x0FFF) as i32 - borrow) >= 0;
+                    let h = ((ya & 0x0FFF) as i32 - (m & 0x0FFF) as i32) >= 0;
                     let v = (((ya ^ m) & (ya ^ res)) & 0x8000) != 0;
                     self.a = res as u8;
                     self.y = (res >> 8) as u8;
@@ -897,8 +948,7 @@ impl Apu {
             }
             Op::Cmpw => {
                 let off = self.fetch8();
-                let addr = self.dp_addr(off);
-                let m = self.read16(addr);
+                let m = self.read16_dp(off);
                 let ya = self.a as u16 | ((self.y as u16) << 8);
                 let diff = ya.wrapping_sub(m);
                 self.set_nz16(diff);
@@ -912,16 +962,24 @@ impl Apu {
                 self.set_nz8(y);
             }
             Op::Div => {
-                let ya = self.a as u16 | ((self.y as u16) << 8);
+                let ya = (self.a as u16) | ((self.y as u16) << 8);
+                let y = self.y;
                 let x = self.x;
-                let (q, r) = if x == 0 {
-                    (0xFFu16, 0xFFu8)
+                self.set_flag(PSW_H, (y & 0x0F) >= (x & 0x0F));
+                self.set_flag(PSW_V, y >= x);
+                if (y as u16) < ((x as u16) << 1) {
+                    let q = if x == 0 { 0xFF } else { (ya / x as u16) as u8 };
+                    let r = if x == 0 { 0xFF } else { (ya % x as u16) as u8 };
+                    self.a = q;
+                    self.y = r;
                 } else {
-                    (ya / x as u16, (ya % x as u16) as u8)
-                };
-                self.a = q as u8;
-                self.y = r;
-                self.set_flag(PSW_V, q > 0xFF);
+                    let xs = x as u32;
+                    let diff = (ya as u32) - (xs << 9);
+                    let q = 255 - diff / (256 - xs);
+                    let r = xs + diff % (256 - xs);
+                    self.a = q as u8;
+                    self.y = r as u8;
+                }
                 let a = self.a;
                 self.set_nz8(a);
             }
@@ -968,14 +1026,13 @@ impl Apu {
             Op::Inc | Op::Dec => self.exec_incdec(op, mode),
             Op::Incw | Op::Decw => {
                 let off = self.fetch8();
-                let addr = self.dp_addr(off);
-                let v = self.read16(addr);
+                let v = self.read16_dp(off);
                 let nv = if op == Op::Incw {
                     v.wrapping_add(1)
                 } else {
                     v.wrapping_sub(1)
                 };
-                self.write16(addr, nv);
+                self.write16_dp(off, nv);
                 self.set_nz16(nv);
             }
             Op::Bpl
@@ -1086,7 +1143,10 @@ impl Apu {
                 let c = self.flag(PSW_C);
                 self.set_flag(PSW_C, !c);
             }
-            Op::Clrv => self.set_flag(PSW_V, false),
+            Op::Clrv => {
+                self.set_flag(PSW_V, false);
+                self.set_flag(PSW_H, false);
+            }
             Op::Clrp => self.set_flag(PSW_P, false),
             Op::Setp => self.set_flag(PSW_P, true),
             Op::Ei => self.set_flag(PSW_I, true),
@@ -1182,9 +1242,9 @@ impl Apu {
                 let ret = self.pc;
                 self.push((ret >> 8) as u8);
                 self.push(ret as u8);
-                // PSW poussé avec B=1 et I=0.
-                let p = (self.psw | PSW_B) & !PSW_I;
+                let p = self.psw;
                 self.push(p);
+                self.psw = (self.psw | PSW_B) & !PSW_I;
                 let target = self.read16(0xFFDE);
                 self.pc = target;
             }
@@ -1353,22 +1413,22 @@ impl Apu {
                     }
                     Mode::AbsYA => {
                         let a = self.fetch16().wrapping_add(self.y as u16);
-                        (a, self.y)
+                        (a, self.a)
                     }
                     _ => (0, 0),
                 };
                 self.write(addr, val);
             }
             Mode::PtrXA => {
-                let addr = self.read16_dp(self.x);
+                let addr = self.dp_addr(self.x);
                 let a = self.a;
                 self.write(addr, a);
             }
             Mode::PtrXIncA => {
-                let addr = self.read16_dp(self.x);
-                self.x = self.x.wrapping_add(1);
+                let addr = self.dp_addr(self.x);
                 let a = self.a;
                 self.write(addr, a);
+                self.x = self.x.wrapping_add(1);
             }
             Mode::IndDpXA => {
                 let off = self.fetch8();
@@ -1383,16 +1443,16 @@ impl Apu {
                 self.write(ptr, a);
             }
             Mode::DpDp => {
-                let d = self.fetch8();
-                let s = self.fetch8();
-                let da = self.dp_addr(d);
-                let sa = self.dp_addr(s);
+                let src = self.fetch8();
+                let dst = self.fetch8();
+                let sa = self.dp_addr(src);
+                let da = self.dp_addr(dst);
                 let v = self.read(sa);
                 self.write(da, v);
             }
             Mode::DpImm => {
-                let off = self.fetch8();
                 let imm = self.fetch8();
+                let off = self.fetch8();
                 let a = self.dp_addr(off);
                 self.write(a, imm);
             }
@@ -1538,6 +1598,91 @@ mod tests {
         assert!(apu.pc >= 0x0210 && apu.pc <= 0x0220, "pc = {:04x}", apu.pc);
         assert_eq!(apu.aram[0x200], 0x00);
         assert_eq!(apu.aram[0x201], 0x00);
+    }
+
+    #[test]
+    fn spc700_dp_operand_order_and_direct_page_wrap() {
+        let mut apu = Apu::new();
+        // 8F imm dp : MOV dp[$9C], #$17 ; FA src dst : MOV dp[$9C], dp[$35].
+        apu.aram[0x0200] = 0x8F;
+        apu.aram[0x0201] = 0x17;
+        apu.aram[0x0202] = 0x9C;
+        apu.aram[0x0203] = 0xFA;
+        apu.aram[0x0204] = 0x35;
+        apu.aram[0x0205] = 0x9C;
+        apu.aram[0x35] = 0x42;
+        apu.force_state_for_test(0x0200, 0, 0, 0, 0xEF, 0);
+        apu.step_for_test();
+        assert_eq!(apu.pc, 0x0203);
+        assert_eq!(apu.aram[0x9C], 0x17);
+        apu.step_for_test();
+        assert_eq!(apu.pc, 0x0206);
+        assert_eq!(apu.aram[0x9C], 0x42);
+
+        // MOVW YA, dp[$FF] avec P=1 : mot à $01FF/$0100 (bouclage page directe).
+        let mut apu = Apu::new();
+        apu.aram[0x0200] = 0xBA; // MOVW YA, dp
+        apu.aram[0x0201] = 0xFF;
+        apu.aram[0x01FF] = 0x2E;
+        apu.aram[0x0100] = 0x4D;
+        apu.aram[0x0200 + 0x100] = 0xBA;
+        apu.force_state_for_test(0x0200, 0, 0, 0, 0xEF, PSW_P);
+        apu.step_for_test();
+        assert_eq!(apu.a, 0x2E);
+        assert_eq!(apu.y, 0x4D);
+    }
+
+    #[test]
+    fn spc700_adc_dp_imm_and_subw_without_carry_in() {
+        let mut apu = Apu::new();
+        // 98 imm dp : ADC dp[$FE], #$4E (valeur initiale 0x01, C=0 -> 0x4F).
+        apu.aram[0x0200] = 0x98;
+        apu.aram[0x0201] = 0x4E;
+        apu.aram[0x0202] = 0xFE;
+        apu.aram[0xFE] = 0x01;
+        apu.force_state_for_test(0x0200, 0, 0, 0, 0xEF, 0);
+        apu.step_for_test();
+        assert_eq!(apu.aram[0xFE], 0x4F);
+        assert_eq!(apu.psw & PSW_C, 0);
+
+        // 9A dp : SUBW YA, dp sans emprunt d'entrée (C=0) : 0x2FCF-0xCF90=0x603F.
+        let mut apu = Apu::new();
+        apu.aram[0x0200] = 0x9A;
+        apu.aram[0x0201] = 0x63;
+        apu.aram[0x163] = 0x90;
+        apu.aram[0x164] = 0xCF;
+        apu.force_state_for_test(0x0200, 0xCF, 0, 0x2F, 0xEF, PSW_P);
+        apu.step_for_test();
+        assert_eq!(apu.a, 0x3F);
+        assert_eq!(apu.y, 0x60);
+    }
+
+    #[test]
+    fn spc700_brk_and_div_overflow_quirks() {
+        let mut apu = Apu::new();
+        // BRK : pousse PC (0x5059), puis PSW d'origine (0x94), saute via $FFDE.
+        apu.aram[0x5058] = 0x0F;
+        apu.aram[0xFFDE] = 0x10;
+        apu.aram[0xFFDF] = 0xF6;
+        apu.force_state_for_test(0x5058, 0, 0, 0, 0x6B, 0x94);
+        apu.step_for_test();
+        assert_eq!(apu.pc, 0xF610);
+        assert_eq!(apu.sp, 0x68);
+        assert_eq!(apu.aram[0x016B], 0x50);
+        assert_eq!(apu.aram[0x016A], 0x59);
+        assert_eq!(apu.aram[0x0169], 0x94);
+        assert_eq!(apu.psw, 0x90);
+
+        // DIV YA=0xD1A6 (Y=0xD1, A=0xA6), X=0x52 : branche quotient > 511.
+        let mut apu = Apu::new();
+        apu.aram[0x0200] = 0x9E;
+        apu.force_state_for_test(0x0200, 0xAA, 0x52, 0xD1, 0xEF, 0);
+        apu.step_for_test();
+        let ya = 0xD1AAu32;
+        let x = 0x52u32;
+        let diff = ya - (x << 9);
+        assert_eq!(apu.a, (255 - diff / (256 - x)) as u8);
+        assert_eq!(apu.y, (x + diff % (256 - x)) as u8);
     }
 
     #[test]

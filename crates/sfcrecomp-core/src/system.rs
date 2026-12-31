@@ -51,6 +51,11 @@ impl Snes {
         (self.bus.ppu.width, self.bus.ppu.height)
     }
 
+    /// Vide le tampon audio stéréo entrelacé (i16 L,R, 32 kHz) du S-DSP.
+    pub fn drain_audio(&mut self, out: &mut Vec<i16>) {
+        self.bus.apu.drain_audio(out);
+    }
+
     fn deliver_interrupts(&mut self) -> u32 {
         if self.cpu.halt == HaltState::Stopped {
             return 0;

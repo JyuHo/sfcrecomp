@@ -7,6 +7,8 @@
 //!
 //! Entrées : clavier (touches repérées par leur position physique compatible
 //! AZERTY et QWERTY) + manettes SDL Gamepad (DualShock 4, Xbox, etc.).
+//! Audio : flux SDL3 stéréo S16 (32000 Hz fourni par le S-DSP, rééchantillonné
+//! par SDL vers le format du périphérique de sortie).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::time::{Duration, Instant};
@@ -15,8 +17,11 @@ use libloading::Library;
 use sfcrecomp_core::cpu::HaltState;
 use sfcrecomp_core::{Region, Snes};
 
+const SDL_INIT_AUDIO: u32 = 0x0000_0010;
 const SDL_INIT_VIDEO: u32 = 0x0000_0020;
 const SDL_INIT_GAMEPAD: u32 = 0x0000_2000;
+const SDL_AUDIO_S16LE: u32 = 0x8010;
+const SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK: u32 = 0xFFFF_FFFF;
 const SDL_TEXTUREACCESS_STREAMING: c_int = 1;
 const SDL_PIXELFORMAT_XRGB8888: u32 = 0x1616_1804;
 const SDL_EVENT_QUIT: u32 = 0x100;
@@ -63,6 +68,13 @@ struct FRect {
     h: f32,
 }
 
+#[repr(C)]
+struct AudioSpec {
+    format: u32,
+    channels: c_int,
+    freq: c_int,
+}
+
 type FnInit = unsafe extern "C" fn(u32) -> u8;
 type FnInitSubSystem = unsafe extern "C" fn(u32) -> u8;
 type FnQuit = unsafe extern "C" fn();
@@ -90,6 +102,14 @@ type FnGetGamepadButton = unsafe extern "C" fn(*mut c_void, c_int) -> u8;
 type FnGetGamepadAxis = unsafe extern "C" fn(*mut c_void, c_int) -> i16;
 type FnGamepadConnected = unsafe extern "C" fn(*mut c_void) -> u8;
 type FnGetGamepadName = unsafe extern "C" fn(*mut c_void) -> *const c_char;
+type FnOpenAudioDeviceStream =
+    unsafe extern "C" fn(u32, *const AudioSpec, *mut c_void, *mut c_void) -> *mut c_void;
+type FnSetAudioStreamFormat =
+    unsafe extern "C" fn(*mut c_void, *const AudioSpec, *const AudioSpec) -> u8;
+type FnPutAudioStreamData = unsafe extern "C" fn(*mut c_void, *const c_void, c_int) -> u8;
+type FnGetAudioStreamQueued = unsafe extern "C" fn(*mut c_void) -> c_int;
+type FnResumeAudioStreamDevice = unsafe extern "C" fn(*mut c_void) -> u8;
+type FnDestroyAudioStream = unsafe extern "C" fn(*mut c_void);
 
 struct Sdl {
     _lib: Library,
@@ -119,6 +139,12 @@ struct Sdl {
     get_gamepad_axis: FnGetGamepadAxis,
     gamepad_connected: FnGamepadConnected,
     get_gamepad_name: FnGetGamepadName,
+    open_audio_device_stream: Option<FnOpenAudioDeviceStream>,
+    set_audio_stream_format: Option<FnSetAudioStreamFormat>,
+    put_audio_stream_data: Option<FnPutAudioStreamData>,
+    get_audio_stream_queued: Option<FnGetAudioStreamQueued>,
+    resume_audio_stream_device: Option<FnResumeAudioStreamDevice>,
+    destroy_audio_stream: Option<FnDestroyAudioStream>,
 }
 
 impl Sdl {
@@ -147,6 +173,21 @@ impl Sdl {
                 }
             }};
         }
+        let opt = |name: &[u8]| -> Option<*const ()> {
+            unsafe { lib.get::<*const ()>(name).ok().map(|s| *s) }
+        };
+        let open_audio_device_stream = opt(b"SDL_OpenAudioDeviceStream\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnOpenAudioDeviceStream>(p) });
+        let set_audio_stream_format = opt(b"SDL_SetAudioStreamFormat\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnSetAudioStreamFormat>(p) });
+        let put_audio_stream_data = opt(b"SDL_PutAudioStreamData\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnPutAudioStreamData>(p) });
+        let get_audio_stream_queued = opt(b"SDL_GetAudioStreamQueued\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGetAudioStreamQueued>(p) });
+        let resume_audio_stream_device = opt(b"SDL_ResumeAudioStreamDevice\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnResumeAudioStreamDevice>(p) });
+        let destroy_audio_stream = opt(b"SDL_DestroyAudioStream\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnDestroyAudioStream>(p) });
         let sdl = Self {
             init: sym!(b"SDL_Init\0": FnInit),
             init_subsystem: sym!(b"SDL_InitSubSystem\0": FnInitSubSystem),
@@ -174,6 +215,12 @@ impl Sdl {
             get_gamepad_axis: sym!(b"SDL_GetGamepadAxis\0": FnGetGamepadAxis),
             gamepad_connected: sym!(b"SDL_GamepadConnected\0": FnGamepadConnected),
             get_gamepad_name: sym!(b"SDL_GetGamepadName\0": FnGetGamepadName),
+            open_audio_device_stream,
+            set_audio_stream_format,
+            put_audio_stream_data,
+            get_audio_stream_queued,
+            resume_audio_stream_device,
+            destroy_audio_stream,
             _lib: lib,
         };
         Ok(sdl)
@@ -208,6 +255,8 @@ pub struct Frontend {
     input_debug: bool,
     debug_last_input: u16,
     debug_last_scancodes: [u64; 8],
+    audio_stream: *mut c_void,
+    audio_buf: Vec<i16>,
 }
 
 impl Frontend {
@@ -217,9 +266,10 @@ impl Frontend {
             if (sdl.init)(SDL_INIT_VIDEO) == 0 {
                 return Err(format!("SDL_Init a échoué : {}", sdl.err()));
             }
-            // Sous-système manette optionnel : si son initialisation échoue,
-            // le clavier reste utilisable.
+            // Sous-systèmes manette et audio optionnels : si leur
+            // initialisation échoue, le clavier et la vidéo restent utilisables.
             let _ = (sdl.init_subsystem)(SDL_INIT_GAMEPAD);
+            let _ = (sdl.init_subsystem)(SDL_INIT_AUDIO);
         }
         let c_title = CString::new(title).unwrap_or_else(|_| CString::new("sfcrecomp").unwrap());
         // 256×239 ×3 = 768×717.
@@ -279,8 +329,11 @@ impl Frontend {
             input_debug,
             debug_last_input: 0,
             debug_last_scancodes: [0; 8],
+            audio_stream: std::ptr::null_mut(),
+            audio_buf: Vec::new(),
         };
         frontend.try_open_gamepad();
+        frontend.try_open_audio();
         if input_debug {
             eprintln!(
                 "sfcrecomp: input debug actif (clavier AZERTY/QWERTY + manette) ; \
@@ -322,6 +375,83 @@ impl Frontend {
         }
         unsafe { (self.sdl.free)(ids as *mut c_void) };
         self.next_gamepad_scan = Instant::now() + Duration::from_secs(2);
+    }
+
+    fn try_open_audio(&mut self) {
+        if std::env::var_os("SFCRECOMP_NO_AUDIO").is_some() {
+            return;
+        }
+        let (Some(open), Some(set_fmt), Some(resume)) = (
+            self.sdl.open_audio_device_stream,
+            self.sdl.set_audio_stream_format,
+            self.sdl.resume_audio_stream_device,
+        ) else {
+            return;
+        };
+        // Ouvre le périphérique par défaut en 48 kHz S16 stéréo, puis règle
+        // l'entrée du flux sur le format natif du S-DSP (32 kHz S16 stéréo) :
+        // SDL rééchantillonne automatiquement vers le périphérique.
+        let dev_spec = AudioSpec {
+            format: SDL_AUDIO_S16LE,
+            channels: 2,
+            freq: 48_000,
+        };
+        let stream = unsafe {
+            open(
+                SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
+                &dev_spec,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if stream.is_null() {
+            return;
+        }
+        let src_spec = AudioSpec {
+            format: SDL_AUDIO_S16LE,
+            channels: 2,
+            freq: 32_000,
+        };
+        let ok = unsafe { set_fmt(stream, &src_spec, std::ptr::null()) != 0 };
+        if !ok {
+            if let Some(destroy) = self.sdl.destroy_audio_stream {
+                unsafe { destroy(stream) };
+            }
+            return;
+        }
+        unsafe {
+            let _ = resume(stream);
+        }
+        self.audio_stream = stream;
+    }
+
+    fn pump_audio(&mut self, snes: &mut Snes) {
+        if self.audio_stream.is_null() {
+            return;
+        }
+        let (Some(put), Some(queued_fn)) = (
+            self.sdl.put_audio_stream_data,
+            self.sdl.get_audio_stream_queued,
+        ) else {
+            return;
+        };
+        self.audio_buf.clear();
+        snes.drain_audio(&mut self.audio_buf);
+        if self.audio_buf.is_empty() {
+            return;
+        }
+        let queued = unsafe { queued_fn(self.audio_stream) };
+        if queued > 48_000 {
+            return;
+        }
+        let bytes = self.audio_buf.len() * 2;
+        unsafe {
+            let _ = put(
+                self.audio_stream,
+                self.audio_buf.as_ptr() as *const c_void,
+                bytes as c_int,
+            );
+        }
     }
 
     fn poll_events(&mut self) {
@@ -553,6 +683,7 @@ impl Frontend {
                 guard += 1;
             }
             self.present(snes);
+            self.pump_audio(snes);
             done += 1;
             if let Some(m) = max_frames {
                 if snes.frames().saturating_sub(start_frame) >= m || done >= m {
@@ -590,6 +721,11 @@ impl Drop for Frontend {
         unsafe {
             if !self.gamepad.is_null() {
                 (self.sdl.close_gamepad)(self.gamepad);
+            }
+            if !self.audio_stream.is_null() {
+                if let Some(destroy) = self.sdl.destroy_audio_stream {
+                    destroy(self.audio_stream);
+                }
             }
             (self.sdl.destroy_texture)(self.texture);
             (self.sdl.destroy_renderer)(self.renderer);

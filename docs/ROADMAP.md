@@ -39,7 +39,9 @@ Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèl
 support au cas par cas.
 
 **Statut :** M0, M1 et M2 livrés (M2 : 2026-12-31, limites de finition
-documentées ci-dessous) ; jalon actif : **M3**.
+documentées ci-dessous) ; jalon actif : **M3** (S-DSP + audio SDL3 + SPC700
+validé 256 000 cas SingleStepTests/spc700 ; entrées complètes et sauvegardes
+en cours).
 
 ---
 
