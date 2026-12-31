@@ -263,7 +263,8 @@ identiques à l'interpréteur ; gain de perf mesuré et documenté ; build Windo
   16:9 actif/4:3/natif, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`, fenêtres
   16:9, plein écran, IPS, bandes noires automatiques), fenêtre redimensionnable
   et persistance des réglages. Extension PPU 16:9 générique livrée (352×224,
-  48 colonnes de BG de chaque côté, sprites limités à la zone native ; patchs
+  48 colonnes de BG de chaque côté, limitée aux tilemaps 64 tuiles et au
+  Mode 7 sans rebouclage, sprites limités à la zone native ; patchs
   widescreen par jeu/caméra à prévoir plus tard). Backend graphique GPU à
   prévoir (SDL_GPU/Vulkan multiplateforme) pour les shaders avancés type CRT,
   pixel remaster et éclairage dynamique.

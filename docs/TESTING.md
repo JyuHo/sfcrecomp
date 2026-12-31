@@ -287,9 +287,12 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   référence SNESLab/bsnes-hd) et **704×448** en hi-res/entrelacé, avec
   recadrage sur les lignes actives (224, ou 239 si overscan). Les BG sont
   échantillonnées hors pipeline de fetch dans les marges (modes 0–4, 5–6 et
-  Mode 7 ; autoHor&Ver : une BG fixe large comme l'écran et de scroll (0,0)
-  n'est pas étendue ; fenêtres/color math évaluées au centre 128 comme
-  `ignore window: outside` de bsnes-hd). Les sprites restent strictement dans
+  Mode 7). Politique conservatrice : seules les BG à tilemap 64 tuiles
+  (512 px, bit `bgsc.0`) et le Mode 7 sont étendues ; une BG 32 tuiles
+  (256 px, HUD/menus/décors fixes) ne produit pas de tuiles rebouclées dans
+  les marges (rendu transparent/backdrop), et une colonne hors carte n'est
+  jamais rebouclée au bord. Fenêtres/color math évaluées au centre 128 comme
+  `ignore window: outside` de bsnes-hd. Les sprites restent strictement dans
   la zone native 256 px : aucun patch de caméra/apparition n'est appliqué.
   Le mode natif reste inchangé (256×239 / 512×478, hashes M3 identiques) ;
   tests unitaires : dimensions natives/wide/hi-res/overscan, parité des

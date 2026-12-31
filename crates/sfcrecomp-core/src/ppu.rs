@@ -2135,17 +2135,35 @@ impl Ppu {
         }
     }
 
-    /// AutoHor&Ver (bsnes-hd) : une BG fixe, large comme l'écran et de
-    /// position (0,0), est probablement un HUD/menu ; on ne l'étend pas dans
-    /// les marges pour éviter les rebouclages de tilemap. Les BG défilantes
-    /// et le Mode 7 sont étendus.
+    /// Seules les BG réellement plus larges que l'écran (tilemap 64 tuiles,
+    /// bit `bgsc.0`) et le Mode 7 sont étendues dans les marges. Une tilemap
+    /// 32 tuiles (256 px) n'a pas de contenu hors écran : l'étendre ne ferait
+    /// que reboucler les tuiles de l'autre bord (artefacts visibles).
     fn wide_bg_layer_enabled(&self, layer: usize) -> bool {
-        let mode = self.bgmode & 7;
-        if mode == 7 {
+        if (self.bgmode & 7) == 7 {
             return true;
         }
-        let double_width = self.bgsc[layer] & 1 != 0;
-        !(!double_width && self.bg_hofs[layer] == 0 && self.bg_vofs[layer] == 0)
+        self.bgsc[layer] & 1 != 0
+    }
+
+    /// Vérifie qu'une colonne de tuile demandée dans une marge tombe bien
+    /// dans la tilemap 64 tuiles (512 px) sans rebouclage de bord.
+    fn wide_column_in_map(&self, layer: usize, column: i32) -> bool {
+        if (self.bgmode & 7) == 7 {
+            return true;
+        }
+        if self.bgsc[layer] & 1 == 0 {
+            return false;
+        }
+        let hscroll = (self.bg_hofs[layer] & 0x01FF) as i32;
+        let raw = column + (hscroll >> 3);
+        let large_tiles = self.bgmode & (0x10u8 << layer) != 0;
+        if large_tiles {
+            let big = raw >> 1;
+            (0..32).contains(&big)
+        } else {
+            (0..64).contains(&raw)
+        }
     }
 
     fn tile_offsets_at(&self, column_index: u16) -> (u16, u16) {
@@ -2399,6 +2417,9 @@ impl Ppu {
         };
         let hscroll = self.bg_hofs[layer] as i32;
         let lookup = (sx + (hscroll & 7)).div_euclid(8);
+        if !self.wide_column_in_map(layer, lookup) {
+            return None;
+        }
         let td = self.load_tile_direct(layer, lookup as u16, false);
         let tilemap_data = td.tilemap_data;
         let hmirror = tilemap_data & 0x4000 != 0;
@@ -2438,6 +2459,9 @@ impl Ppu {
         let lookup = (xd + (hscroll_orig & 0x07)) >> 2;
         let chr_offset = ((lookup & 1) * (bpp as i32) / 2) as usize;
         let lookup_idx = lookup >> 1;
+        if !self.wide_column_in_map(layer, lookup_idx) {
+            return (None, None);
+        }
         let td = self.load_tile_direct(layer, lookup_idx as u16, true);
         let tilemap_data = td.tilemap_data;
         let hmirror = tilemap_data & 0x4000 != 0;
@@ -3257,13 +3281,13 @@ mod tests {
     fn wide_bg_sampler_matches_native_pipeline() {
         let mut ppu = Ppu::new(Region::Ntsc);
         ppu.bgmode = 1; // BG1/BG2 4bpp, BG3 2bpp
-        ppu.bgsc[0] = 0x10; // tilemap BG1 à 0x1000
+        ppu.bgsc[0] = 0x11; // tilemap BG1 à 0x1000, double largeur
         ppu.bg_nba[0] = 0; // CHR à 0x0000
         ppu.bg_hofs[0] = 0x0015;
         ppu.bg_vofs[0] = 0x0007;
         ppu.bg_hofs[1] = 0x00F3;
         ppu.bg_vofs[1] = 0x0011;
-        ppu.bgsc[1] = 0x14; // tilemap BG2 à 0x1400
+        ppu.bgsc[1] = 0x15; // tilemap BG2 à 0x1400, double largeur
         ppu.bg_nba[1] = 1; // CHR à 0x1000
         ppu.tm = 0x03;
         ppu.inidisp = 0x0F;
@@ -3300,9 +3324,9 @@ mod tests {
     fn wide_hires_bg_sampler_matches_native_pipeline() {
         let mut ppu = Ppu::new(Region::Ntsc);
         ppu.bgmode = 5; // BG1 4bpp hi-res, BG2 2bpp
-        ppu.bgsc[0] = 0x10;
+        ppu.bgsc[0] = 0x11;
         ppu.bg_nba[0] = 0;
-        ppu.bgsc[1] = 0x14;
+        ppu.bgsc[1] = 0x15;
         ppu.bg_nba[1] = 1;
         ppu.bg_hofs[0] = 0x0017;
         ppu.bg_vofs[0] = 0x0005;
@@ -3355,6 +3379,103 @@ mod tests {
         assert_eq!(px(&ppu, WIDESCREEN_MARGIN), (255, 0, 0));
         ppu.send_frame();
         assert_eq!(px(&ppu, 0), (255, 0, 0));
+    }
+
+    #[test]
+    fn wide_bg_sampler_matches_native_double_width_and_large_tiles() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 1 | 0x10; // BG1 16x16
+        ppu.bgsc[0] = 0x11; // tilemap 0x1000 + double width (64 tuiles)
+        ppu.bg_nba[0] = 0;
+        ppu.bgsc[1] = 0x15;
+        ppu.bg_nba[1] = 1;
+        ppu.bg_hofs[0] = 0x00B5;
+        ppu.bg_vofs[0] = 0x0023;
+        ppu.bg_hofs[1] = 0x00D7;
+        ppu.bg_vofs[1] = 0x0019;
+        ppu.tm = 0x03;
+        ppu.inidisp = 0x0F;
+        ppu.cur_scanline = 3;
+        for i in 0..8192usize {
+            ppu.vram[i] = (i as u16).wrapping_mul(0x9E37) ^ 0x3C3C;
+        }
+        ppu.h_offset = 0;
+        ppu.v_offset = 0;
+        ppu.fetch_bg_start = 0;
+        ppu.fetch_bg_end = 0;
+        ppu.fetch_bg_to(263);
+        for layer in 0..2usize {
+            for x in 0..256usize {
+                let native = ppu.sample_bg(layer, x as u16, 0);
+                let wide = ppu.sample_bg_wide(layer, x as i32, 0);
+                match (native, wide) {
+                    (None, None) => {}
+                    (Some(a), Some(b)) => assert_eq!(
+                        (a.r, a.g, a.b, a.layer, a.rank),
+                        (b.r, b.g, b.b, b.layer, b.rank),
+                        "layer {layer} x={x}"
+                    ),
+                    (a, b) => panic!("divergence layer {layer} x={x}: {a:?} vs {b:?}"),
+                }
+            }
+        }
+        // Extrapolation à droite = même tuile que le pipeline natif avec
+        // hscroll décalé de 256 px (map 64 tuiles = 512 px).
+        let mut shifted = ppu.clone();
+        shifted.bg_hofs[0] = ppu.bg_hofs[0].wrapping_add(256);
+        shifted.bg_hofs[1] = ppu.bg_hofs[1].wrapping_add(256);
+        shifted.h_offset = 0;
+        shifted.v_offset = 0;
+        shifted.fetch_bg_start = 0;
+        shifted.fetch_bg_end = 0;
+        shifted.fetch_bg_to(263);
+        for layer in 0..2usize {
+            for x in 0..48usize {
+                let native = shifted.sample_bg(layer, x as u16, 0);
+                let wide = ppu.sample_bg_wide(layer, (x + 256) as i32, 0);
+                match (native, wide) {
+                    // Hors de la tilemap 64 tuiles : pas d'extension (pas de
+                    // rebouclage de bord), même si le PPU natif rebouclerait.
+                    (_, None) => {}
+                    (Some(a), Some(b)) => assert_eq!(
+                        (a.r, a.g, a.b, a.layer, a.rank),
+                        (b.r, b.g, b.b, b.layer, b.rank),
+                        "extrapolation layer {layer} x={}",
+                        256 + x
+                    ),
+                    (None, Some(b)) => panic!(
+                        "extension inattendue hors carte layer {layer} x={}: {b:?}",
+                        256 + x
+                    ),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_policy_skips_32_tile_maps_and_wraps() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 1;
+        ppu.bgsc[0] = 0x10; // 32 tuiles : pas de contenu hors écran
+        ppu.bg_nba[0] = 0;
+        ppu.bg_hofs[0] = 0x0020;
+        ppu.bg_vofs[0] = 0x0010;
+        ppu.tm = 0x01;
+        ppu.inidisp = 0x0F;
+        for i in 0..1024usize {
+            ppu.vram[i] = 0x1111;
+            ppu.cgram[i % 256] = (i as u16) & 0x7FFF;
+        }
+        assert!(!ppu.wide_bg_layer_enabled(0));
+        assert!(ppu.sample_bg_wide(0, 256, 0).is_none());
+        // Tilemap 64 tuiles : extension autorisée dans la carte, refusée
+        // au-delà du bord (pas de rebouclage).
+        ppu.bgsc[0] = 0x11;
+        assert!(ppu.wide_bg_layer_enabled(0));
+        assert!(ppu.wide_column_in_map(0, 32));
+        assert!(!ppu.wide_column_in_map(0, 64));
+        ppu.bg_hofs[0] = 0;
+        assert!(!ppu.wide_column_in_map(0, -1));
     }
 
     #[test]
