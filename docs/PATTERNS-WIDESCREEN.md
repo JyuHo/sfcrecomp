@@ -345,7 +345,9 @@ de ROM local obligatoire, ex. `features: ["cull","spawn","oam"]`, helpers
   courante. Les gates de scène sont disponibles côté profils JSON
   (`gates`, voir [OVERRIDES.md](OVERRIDES.md)).
 - Aucun override F-Zero n'est fourni : le jeu n'en a pas besoin en Mode 7 ;
-  un éventuel profil 2D (BG 64 tuiles) fera l'objet de C4.
+  le premier profil 2D (BG 64 tuiles, scène bornée, BSO + override local
+  `ActorInRange` + portes) est documenté dans
+  [PROFIL-2D-PILOTE.md](PROFIL-2D-PILOTE.md).
 
 ## Checklist rapide par profil (à cocher avant de versionner un profil)
 

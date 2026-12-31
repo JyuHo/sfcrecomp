@@ -5532,6 +5532,40 @@ mod tests {
     }
 
     #[test]
+    fn wide_policy_64_tile_margins_fail_closed_outside_scroll_window() {
+        // Carte 64 tuiles (512 px) entièrement en VRAM : les deux marges
+        // (gauche -48..-1, droite 256..303) restent dans 0..63 uniquement
+        // pour une fenêtre de scroll finie ; hors fenêtre la marge fautive
+        // retombe sur le backdrop sans rebouclage (P2/P16).
+        let mut ppu = bg_scene(0x11, 0, 0);
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_bg1(BgWs::On));
+        for &(hs, left, right) in &[
+            (0u16, BLUE, RED),
+            (47, BLUE, RED),
+            (48, RED, RED),
+            (207, RED, RED),
+            (208, RED, RED),
+            (215, RED, BLUE),
+            (248, RED, BLUE),
+            (511, RED, BLUE),
+        ] {
+            ppu.bg_hofs[0] = hs;
+            ppu.begin_frame(224, false);
+            assert_eq!(
+                ppu.compute_wide_rgb(-48, 0),
+                left,
+                "marge gauche hors carte hs={hs}"
+            );
+            assert_eq!(
+                ppu.compute_wide_rgb(303, 0),
+                right,
+                "marge droite hors carte hs={hs}"
+            );
+        }
+    }
+
+    #[test]
     fn wide_policy_all_auto_hor_rules() {
         // Tuiles 8×8, hscroll = 0, vscroll = 0 : auto coupe l'extension.
         let mut ppu = bg_scene(0x11, 0, 0);
