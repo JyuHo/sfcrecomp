@@ -13,6 +13,8 @@ pub use exec::{AddrMode, Op, decode};
 
 use core::fmt;
 
+use crate::state::{StateReader, StateWriter, halt_from_u8, halt_to_u8};
+
 /// Carry.
 pub const FLAG_C: u8 = 0x01;
 /// Zero.
@@ -315,6 +317,60 @@ impl Cpu {
         };
         self.halt = HaltState::Running;
         self.cycles = 0;
+    }
+
+    /// Sérialise l'état CPU pour un save state (M5-D) : registres complets,
+    /// état de veille et compteur de cycles. La trace (debug) n'est pas
+    /// sérialisée.
+    pub(crate) fn write_state(&self, w: &mut StateWriter) {
+        w.u16(self.state.pc);
+        w.u16(self.state.s);
+        w.u8(self.state.p);
+        w.u16(self.state.a);
+        w.u16(self.state.x);
+        w.u16(self.state.y);
+        w.u8(self.state.dbr);
+        w.u16(self.state.d);
+        w.u8(self.state.pbr);
+        w.u8(self.state.e);
+        w.u8(halt_to_u8(self.halt));
+        w.u64(self.cycles);
+    }
+
+    /// Relit un état CPU depuis un save state (trace désactivée).
+    pub(crate) fn read_state(r: &mut StateReader) -> Result<Cpu, String> {
+        let pc = r.u16()?;
+        let s = r.u16()?;
+        let p = r.u8()?;
+        let a = r.u16()?;
+        let x = r.u16()?;
+        let y = r.u16()?;
+        let dbr = r.u8()?;
+        let d = r.u16()?;
+        let pbr = r.u8()?;
+        let e = r.u8()?;
+        if e > 1 {
+            return Err(format!("état invalide : drapeau E hors domaine ({e})"));
+        }
+        let halt = halt_from_u8(r.u8()?)?;
+        let cycles = r.u64()?;
+        Ok(Cpu {
+            state: CpuState {
+                pc,
+                s,
+                p,
+                a,
+                x,
+                y,
+                dbr,
+                d,
+                pbr,
+                e,
+            },
+            halt,
+            cycles,
+            trace: None,
+        })
     }
 
     /// Déclenche une interruption matérielle (NMI ou IRQ) : empile l'état,

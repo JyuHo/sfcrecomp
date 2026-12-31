@@ -10,6 +10,8 @@ mod table;
 pub use dsp::Dsp;
 use table::{Instr, TABLE};
 
+use crate::state::{StateReader, StateWriter};
+
 pub const PSW_N: u8 = 0x80;
 pub const PSW_V: u8 = 0x40;
 pub const PSW_P: u8 = 0x20;
@@ -254,6 +256,95 @@ impl SpcTimer {
     }
 }
 
+fn write_spc_timer(w: &mut StateWriter, timer: &SpcTimer) {
+    w.u8(timer.rate);
+    w.bool(timer.enabled);
+    w.bool(timer.timers_enabled);
+    w.u8(timer.output);
+    w.u8(timer.stage0);
+    w.bool(timer.stage1);
+    w.bool(timer.prev_stage1);
+    w.u8(timer.stage2);
+    w.u8(timer.target);
+}
+
+fn read_spc_timer(r: &mut StateReader) -> Result<SpcTimer, String> {
+    Ok(SpcTimer {
+        rate: r.u8()?,
+        enabled: r.bool()?,
+        timers_enabled: r.bool()?,
+        output: r.u8()?,
+        stage0: r.u8()?,
+        stage1: r.bool()?,
+        prev_stage1: r.bool()?,
+        stage2: r.u8()?,
+        target: r.u8()?,
+    })
+}
+
+fn ipl_mon_to_u8(state: IplMonState) -> u8 {
+    match state {
+        IplMonState::BootAA => 0,
+        IplMonState::BootBB => 1,
+        IplMonState::WaitCmdCmp => 2,
+        IplMonState::WaitCmdBne => 3,
+        IplMonState::CmdBra => 4,
+        IplMonState::CmdReadAddr => 5,
+        IplMonState::CmdStoreAddr => 6,
+        IplMonState::CmdReadRegs => 7,
+        IplMonState::CmdEchoCmd => 8,
+        IplMonState::CmdMovAY => 9,
+        IplMonState::CmdMovXA => 10,
+        IplMonState::CmdBneX => 11,
+        IplMonState::CmdJmp => 12,
+        IplMonState::TrWaitZero => 13,
+        IplMonState::TrWaitZeroBne => 14,
+        IplMonState::TrCmpY => 15,
+        IplMonState::TrBneY => 16,
+        IplMonState::TrEchoY => 17,
+        IplMonState::TrReadData => 18,
+        IplMonState::TrStore => 19,
+        IplMonState::TrIncY => 20,
+        IplMonState::TrBneWrap => 21,
+        IplMonState::TrIncHigh => 22,
+        IplMonState::TrBplAfterCmp => 23,
+        IplMonState::TrCmpY2 => 24,
+        IplMonState::TrBplAfterCmp2 => 25,
+    }
+}
+
+fn ipl_mon_from_u8(v: u8) -> Result<IplMonState, String> {
+    Ok(match v {
+        0 => IplMonState::BootAA,
+        1 => IplMonState::BootBB,
+        2 => IplMonState::WaitCmdCmp,
+        3 => IplMonState::WaitCmdBne,
+        4 => IplMonState::CmdBra,
+        5 => IplMonState::CmdReadAddr,
+        6 => IplMonState::CmdStoreAddr,
+        7 => IplMonState::CmdReadRegs,
+        8 => IplMonState::CmdEchoCmd,
+        9 => IplMonState::CmdMovAY,
+        10 => IplMonState::CmdMovXA,
+        11 => IplMonState::CmdBneX,
+        12 => IplMonState::CmdJmp,
+        13 => IplMonState::TrWaitZero,
+        14 => IplMonState::TrWaitZeroBne,
+        15 => IplMonState::TrCmpY,
+        16 => IplMonState::TrBneY,
+        17 => IplMonState::TrEchoY,
+        18 => IplMonState::TrReadData,
+        19 => IplMonState::TrStore,
+        20 => IplMonState::TrIncY,
+        21 => IplMonState::TrBneWrap,
+        22 => IplMonState::TrIncHigh,
+        23 => IplMonState::TrBplAfterCmp,
+        24 => IplMonState::TrCmpY2,
+        25 => IplMonState::TrBplAfterCmp2,
+        other => return Err(format!("état invalide : IplMonState inconnu ({other})")),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IplState {
     Monitor,
@@ -424,6 +515,135 @@ impl Apu {
         self.mon_n = false;
     }
 
+    /// Sérialise l'état complet de l'APU/SPC700 (M5-D) : ARAM, ports,
+    /// registres, timers, moniteur IPL, files d'écritures de ports et S-DSP.
+    pub(crate) fn write_state(&self, w: &mut StateWriter) {
+        w.bytes(&self.aram[..]);
+        w.bytes(&self.in_port);
+        w.bytes(&self.out_port);
+        w.u8(self.control);
+        w.u8(self.test);
+        w.u8(self.dsp_addr);
+        w.bool(self.dsp_readonly);
+        self.dsp.write_state(w);
+        w.bool(self.flat_memory_for_test);
+        w.bytes(&self.aux);
+        for timer in &self.timers {
+            write_spc_timer(w, timer);
+        }
+        w.u8(self.internal_speed);
+        w.u8(self.external_speed);
+        w.bool(self.write_enabled);
+        w.bool(self.timers_globally_enabled);
+        w.bool(self.timers_disabled);
+        w.u16(self.pc);
+        w.u8(self.a);
+        w.u8(self.x);
+        w.u8(self.y);
+        w.u8(self.sp);
+        w.u8(self.psw);
+        w.bool(self.halted);
+        w.u64(self.cycles);
+        w.u8(match self.ipl_state {
+            IplState::Monitor => 0,
+            IplState::Running => 1,
+        });
+        w.u8(ipl_mon_to_u8(self.mon_state));
+        w.u8(self.mon_a);
+        w.u8(self.mon_yreg);
+        w.u8(self.mon_y);
+        w.u8(self.mon_data);
+        w.bool(self.mon_z);
+        w.bool(self.mon_n);
+        w.u32(self.cpu_port_writes_pending.len() as u32);
+        for &(at, idx, val) in &self.cpu_port_writes_pending {
+            w.u64(at);
+            w.u8(idx as u8);
+            w.u8(val);
+        }
+        w.u32(self.out_writes_this_instr.len() as u32);
+        for &(idx, val) in &self.out_writes_this_instr {
+            w.u8(idx as u8);
+            w.u8(val);
+        }
+    }
+
+    /// Relit un état APU/SPC700 depuis un save state.
+    pub(crate) fn read_state(r: &mut StateReader) -> Result<Apu, String> {
+        let mut apu = Apu::new();
+        r.fill_u8(&mut apu.aram[..])?;
+        r.fill_u8(&mut apu.in_port)?;
+        r.fill_u8(&mut apu.out_port)?;
+        apu.control = r.u8()?;
+        apu.test = r.u8()?;
+        apu.dsp_addr = r.u8()?;
+        apu.dsp_readonly = r.bool()?;
+        apu.dsp = Dsp::read_state(r)?;
+        apu.flat_memory_for_test = r.bool()?;
+        r.fill_u8(&mut apu.aux)?;
+        for timer in &mut apu.timers {
+            *timer = read_spc_timer(r)?;
+        }
+        apu.internal_speed = r.u8()?;
+        apu.external_speed = r.u8()?;
+        apu.write_enabled = r.bool()?;
+        apu.timers_globally_enabled = r.bool()?;
+        apu.timers_disabled = r.bool()?;
+        apu.pc = r.u16()?;
+        apu.a = r.u8()?;
+        apu.x = r.u8()?;
+        apu.y = r.u8()?;
+        apu.sp = r.u8()?;
+        apu.psw = r.u8()?;
+        apu.halted = r.bool()?;
+        apu.cycles = r.u64()?;
+        apu.ipl_state = match r.u8()? {
+            0 => IplState::Monitor,
+            1 => IplState::Running,
+            v => return Err(format!("état invalide : IplState inconnu ({v})")),
+        };
+        apu.mon_state = ipl_mon_from_u8(r.u8()?)?;
+        apu.mon_a = r.u8()?;
+        apu.mon_yreg = r.u8()?;
+        apu.mon_y = r.u8()?;
+        apu.mon_data = r.u8()?;
+        apu.mon_z = r.bool()?;
+        apu.mon_n = r.bool()?;
+        let pending_len = r.u32()? as usize;
+        if pending_len > r.remaining() / 10 {
+            return Err(format!(
+                "état tronqué : {pending_len} écritures de port CPU en attente"
+            ));
+        }
+        apu.cpu_port_writes_pending = Vec::with_capacity(pending_len);
+        for _ in 0..pending_len {
+            let at = r.u64()?;
+            let idx = r.u8()?;
+            if idx >= 4 {
+                return Err(format!("état invalide : port APU {idx}"));
+            }
+            let val = r.u8()?;
+            apu.cpu_port_writes_pending
+                .push((at, usize::from(idx), val));
+        }
+        let out_len = r.u32()? as usize;
+        if out_len > r.remaining() / 2 {
+            return Err(format!(
+                "état tronqué : {out_len} écritures de port SPC en attente"
+            ));
+        }
+        apu.out_writes_this_instr = Vec::with_capacity(out_len);
+        for _ in 0..out_len {
+            let idx = r.u8()?;
+            if idx >= 4 {
+                return Err(format!("état invalide : port APU {idx}"));
+            }
+            let val = r.u8()?;
+            apu.out_writes_this_instr.push((usize::from(idx), val));
+        }
+        Ok(apu)
+    }
+
     pub fn is_running(&self) -> bool {
         self.ipl_state == IplState::Running
     }
@@ -461,7 +681,7 @@ impl Apu {
         }
     }
 
-    fn start_running(&mut self, addr: u16) {
+    pub(crate) fn start_running(&mut self, addr: u16) {
         self.ipl_state = IplState::Running;
         self.pc = addr;
         self.a = 0;

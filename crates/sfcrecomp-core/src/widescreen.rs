@@ -29,6 +29,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::state::{StateReader, StateWriter};
+
 /// Marge horizontale maximale (colonnes par côté) : 128 → 512×224 en basse
 /// résolution (8:3, maximum SNES widescreen), 1024×448 en hi-res (×2).
 pub const WIDESCREEN_MAX_MARGIN: usize = 128;
@@ -362,6 +364,128 @@ impl WidescreenConfig {
         push('C', self.bg[3].to_bso());
         push('m', self.marker.to_bso());
         out
+    }
+}
+
+impl WidescreenConfig {
+    /// Sérialise la configuration dans un save state (M5-D) : discriminants
+    /// stables pour toutes les énumérations, ordre fixe.
+    pub(crate) fn write_state(&self, w: &mut StateWriter) {
+        w.u8(match self.mode {
+            WsMode::None => 0,
+            WsMode::Mode7 => 1,
+            WsMode::All => 2,
+        });
+        w.u16(self.width);
+        w.u8(match self.sprites {
+            WsObj::Safe => 0,
+            WsObj::Unsafe => 1,
+            WsObj::Clip => 2,
+        });
+        w.bool(self.stretch_window);
+        w.u8(match self.ignore_window {
+            WsIgnoreWindow::None => 0,
+            WsIgnoreWindow::Outside => 1,
+            WsIgnoreWindow::OutsideAlways => 2,
+            WsIgnoreWindow::All => 3,
+        });
+        w.u8(self.fallback_x);
+        w.bool(self.overscan);
+        w.bool(self.pixel_aspect);
+        for policy in self.bg {
+            match policy {
+                BgWs::Off => w.u8(0),
+                BgWs::On => w.u8(1),
+                BgWs::AutoHorVer => w.u8(2),
+                BgWs::AutoHor => w.u8(3),
+                BgWs::Crop => w.u8(4),
+                BgWs::CropAuto => w.u8(5),
+                BgWs::Disable => w.u8(6),
+                BgWs::BeforeLine(n) => {
+                    w.u8(7);
+                    w.u16(n);
+                }
+                BgWs::AfterLine(n) => {
+                    w.u8(8);
+                    w.u16(n);
+                }
+            }
+        }
+        w.u8(match self.marker.kind {
+            WsMarkerKind::Off => 0,
+            WsMarkerKind::Lines => 1,
+            WsMarkerKind::Darken => 2,
+        });
+        w.u8(self.marker.alpha);
+    }
+
+    /// Relit une configuration widescreen depuis un save state, en validant
+    /// tous les discriminants et bornes.
+    pub(crate) fn read_state(r: &mut StateReader) -> Result<Self, String> {
+        let mode = match r.u8()? {
+            0 => WsMode::None,
+            1 => WsMode::Mode7,
+            2 => WsMode::All,
+            v => return Err(format!("état invalide : WsMode inconnu ({v})")),
+        };
+        let width = r.u16()?;
+        let sprites = match r.u8()? {
+            0 => WsObj::Safe,
+            1 => WsObj::Unsafe,
+            2 => WsObj::Clip,
+            v => return Err(format!("état invalide : WsObj inconnu ({v})")),
+        };
+        let stretch_window = r.bool()?;
+        let ignore_window = match r.u8()? {
+            0 => WsIgnoreWindow::None,
+            1 => WsIgnoreWindow::Outside,
+            2 => WsIgnoreWindow::OutsideAlways,
+            3 => WsIgnoreWindow::All,
+            v => return Err(format!("état invalide : WsIgnoreWindow inconnu ({v})")),
+        };
+        let fallback_x = r.u8()?;
+        let overscan = r.bool()?;
+        let pixel_aspect = r.bool()?;
+        let mut bg = [BgWs::Off; 4];
+        for slot in &mut bg {
+            *slot = match r.u8()? {
+                0 => BgWs::Off,
+                1 => BgWs::On,
+                2 => BgWs::AutoHorVer,
+                3 => BgWs::AutoHor,
+                4 => BgWs::Crop,
+                5 => BgWs::CropAuto,
+                6 => BgWs::Disable,
+                7 => BgWs::BeforeLine(r.u16()?),
+                8 => BgWs::AfterLine(r.u16()?),
+                v => return Err(format!("état invalide : BgWs inconnu ({v})")),
+            };
+        }
+        let marker_kind = match r.u8()? {
+            0 => WsMarkerKind::Off,
+            1 => WsMarkerKind::Lines,
+            2 => WsMarkerKind::Darken,
+            v => return Err(format!("état invalide : WsMarkerKind inconnu ({v})")),
+        };
+        let alpha = r.u8()?;
+        if !(1..=10).contains(&alpha) {
+            return Err(format!("état invalide : alpha de marqueur {alpha}"));
+        }
+        Ok(Self {
+            mode,
+            width,
+            sprites,
+            stretch_window,
+            ignore_window,
+            fallback_x,
+            overscan,
+            pixel_aspect,
+            bg,
+            marker: WsMarker {
+                kind: marker_kind,
+                alpha,
+            },
+        })
     }
 }
 

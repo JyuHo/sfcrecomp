@@ -7,6 +7,7 @@
 //! dots actifs et `prepare_line` au début de chaque ligne visible.
 
 use crate::Region;
+use crate::state::{StateReader, StateWriter, region_from_u8, region_to_u8};
 use crate::widescreen::{BgWs, WidescreenConfig, WsIgnoreWindow, WsMarkerKind, WsMode, WsObj};
 
 /// Marge horizontale (en dots basse résolution) du profil par défaut (`W` =
@@ -211,6 +212,329 @@ pub struct Ppu {
 }
 
 impl Ppu {
+    /// Sérialise l'état complet du PPU pour un save state (M5-D) : mémoires
+    /// (VRAM, CGRAM, OAM), registres, latches, pipelines BG/sprites, sprites,
+    /// framebuffers (double tampon), état de ligne et configuration
+    /// widescreen. Tous les champs sont inclus pour restaurer exactement les
+    /// frames suivantes.
+    pub(crate) fn write_state(&self, w: &mut StateWriter) {
+        w.u8(region_to_u8(self.region));
+        // VRAM 64 Ko (u16 LE), CGRAM, OAM.
+        w.u16_slice(&self.vram[..]);
+        w.u16_slice(&self.cgram);
+        w.bytes(&self.oam);
+
+        // Registres $2100-$2133.
+        w.u8(self.inidisp);
+        w.u8(self.obsel);
+        w.u8(self.oamadd_l);
+        w.u8(self.oamadd_h);
+        w.u16(self.oam_internal);
+        w.u8(self.oam_latch);
+        w.u8(self.bgmode);
+        w.u8(self.mosaic);
+        w.bytes(&self.bgsc);
+        w.bytes(&self.bg_nba);
+        w.u16_slice(&self.bg_hofs);
+        w.u16_slice(&self.bg_vofs);
+        w.u8(self.scroll_ofs_latch);
+        w.u8(self.scroll_hofs_latch);
+        w.u8(self.vmain);
+        w.u16(self.vmadd);
+        w.u16(self.vram_latch);
+        w.u8(self.vram_write_latch);
+        w.u8(self.m7sel);
+        w.u8(self.m7_latch);
+        for &v in &self.m7 {
+            w.i16(v);
+        }
+        w.i8(self.m7b_factor);
+        w.i32(self.mpy);
+        w.i16(self.m7x);
+        w.i16(self.m7y);
+        w.i16(self.m7hofs);
+        w.i16(self.m7vofs);
+        w.i16(self.m7_h_latch);
+        w.i16(self.m7_v_latch);
+        w.u16(self.cgadd);
+        w.bool(self.cgram_byte);
+        w.u8(self.cgram_latch);
+        w.u8(self.w12sel);
+        w.u8(self.w34sel);
+        w.u8(self.wobjsel);
+        w.bytes(&self.wh);
+        w.u8(self.wbglog);
+        w.u8(self.wobjlog);
+        w.u8(self.tm);
+        w.u8(self.ts);
+        w.u8(self.tmw);
+        w.u8(self.tsw);
+        w.u8(self.cgwsel);
+        w.u8(self.cgadsub);
+        w.bytes(&self.coldata);
+        w.u8(self.setini);
+
+        // Compteurs/statuts.
+        w.bool(self.vblank);
+        w.bool(self.field);
+        w.bool(self.slhv_latch);
+        w.u16(self.ophct);
+        w.u16(self.opvct);
+        w.bool(self.ophct_toggle);
+        w.bool(self.opvct_toggle);
+        w.bool(self.time_over);
+        w.bool(self.range_over);
+
+        // Pipeline de prélecture BG.
+        for layer in &self.layer_data {
+            for td in layer {
+                w.u16(td.tilemap_data);
+                w.u16(td.vscroll);
+                w.u16_slice(&td.chr_data);
+            }
+        }
+        w.u16(self.h_offset);
+        w.u16(self.v_offset);
+        w.u16(self.fetch_bg_start);
+        w.u16(self.fetch_bg_end);
+        w.u16(self.cur_scanline);
+        w.u16(self.cur_h_clock);
+        w.u16(self.internal_cgram_address);
+
+        // Pipeline sprites.
+        let sp = &self.current_sprite;
+        w.i16(sp.x);
+        w.u8(sp.y);
+        w.u8(sp.index);
+        w.u8(sp.width);
+        w.u8(sp.height);
+        w.bool(sp.horizontal_mirror);
+        w.u8(sp.priority);
+        w.u8(sp.palette);
+        w.i8(sp.column_offset);
+        w.i16(sp.draw_x);
+        w.u16(sp.fetch_address);
+        w.u16_slice(&sp.chr_data);
+        w.u8(self.oam_evaluation_index);
+        w.u8(self.oam_time_index);
+        w.u16(self.fetch_sprite_start);
+        w.u16(self.fetch_sprite_end);
+        w.u16(self.sprite_eval_start);
+        w.u16(self.sprite_eval_end);
+        w.bool(self.sprite_fetching_done);
+        w.bytes(&self.sprite_indexes);
+        w.u8(self.sprite_count);
+        w.u8(self.sprite_tile_count);
+        w.bytes(&self.sprite_priority_copy);
+        w.bytes(&self.sprite_colors_copy);
+        w.bytes(&self.sprite_palette_copy);
+        w.bytes(&self.sprite_priority);
+        w.bytes(&self.sprite_colors);
+        w.bytes(&self.sprite_palette);
+
+        // Framebuffer et état de rendu.
+        w.bytes(&self.fb);
+        w.u32(self.width as u32);
+        w.u32(self.height as u32);
+        w.u32(self.visible_lines as u32);
+        w.u32(self.row_offset as u32);
+        w.bool(self.hires);
+        w.bool(self.high_res_output);
+        w.bool(self.screen_interlace);
+        w.bool(self.interlaced_frame);
+        w.u16_slice(&self.hires_mosaic_color);
+        w.bytes(&self.hires_mosaic_priority);
+        w.bytes(&self.hires_prev_main);
+        w.bool(self.hires_prev_allow);
+        w.bool(self.hires_prev_sub_present);
+        w.bytes(&self.fb_backup);
+        w.bool(self.overscan_frame);
+        w.u16_slice(&self.sprite_row);
+        w.bool(self.line_prepared);
+        w.u32(self.line_drawn as u32);
+        w.u8(self.mosaic_counter);
+        w.u16(self.line_v);
+        for layer in &self.crop_auto_black {
+            for &v in layer {
+                w.bool(v);
+            }
+        }
+        w.bool(self.widescreen_requested);
+        self.widescreen_config.write_state(w);
+        w.u32(self.frame_margin as u32);
+    }
+
+    /// Relit un état PPU complet depuis un save state (validations de bornes
+    /// et de longueurs avant retour ; construit un nouveau PPU).
+    pub(crate) fn read_state(r: &mut StateReader, expect_region: Region) -> Result<Ppu, String> {
+        let region = region_from_u8(r.u8()?)?;
+        if region != expect_region {
+            return Err(format!(
+                "état incompatible : région PPU {region:?} != {expect_region:?}"
+            ));
+        }
+        let mut ppu = Ppu::new(region);
+        r.fill_u16(&mut ppu.vram[..])?;
+        r.fill_u16(&mut ppu.cgram)?;
+        r.fill_u8(&mut ppu.oam)?;
+
+        ppu.inidisp = r.u8()?;
+        ppu.obsel = r.u8()?;
+        ppu.oamadd_l = r.u8()?;
+        ppu.oamadd_h = r.u8()?;
+        ppu.oam_internal = r.u16()?;
+        ppu.oam_latch = r.u8()?;
+        ppu.bgmode = r.u8()?;
+        ppu.mosaic = r.u8()?;
+        r.fill_u8(&mut ppu.bgsc)?;
+        r.fill_u8(&mut ppu.bg_nba)?;
+        r.fill_u16(&mut ppu.bg_hofs)?;
+        r.fill_u16(&mut ppu.bg_vofs)?;
+        ppu.scroll_ofs_latch = r.u8()?;
+        ppu.scroll_hofs_latch = r.u8()?;
+        ppu.vmain = r.u8()?;
+        ppu.vmadd = r.u16()?;
+        ppu.vram_latch = r.u16()?;
+        ppu.vram_write_latch = r.u8()?;
+        ppu.m7sel = r.u8()?;
+        ppu.m7_latch = r.u8()?;
+        for slot in &mut ppu.m7 {
+            *slot = r.i16()?;
+        }
+        ppu.m7b_factor = r.i8()?;
+        ppu.mpy = r.i32()?;
+        ppu.m7x = r.i16()?;
+        ppu.m7y = r.i16()?;
+        ppu.m7hofs = r.i16()?;
+        ppu.m7vofs = r.i16()?;
+        ppu.m7_h_latch = r.i16()?;
+        ppu.m7_v_latch = r.i16()?;
+        ppu.cgadd = r.u16()?;
+        ppu.cgram_byte = r.bool()?;
+        ppu.cgram_latch = r.u8()?;
+        ppu.w12sel = r.u8()?;
+        ppu.w34sel = r.u8()?;
+        ppu.wobjsel = r.u8()?;
+        r.fill_u8(&mut ppu.wh)?;
+        ppu.wbglog = r.u8()?;
+        ppu.wobjlog = r.u8()?;
+        ppu.tm = r.u8()?;
+        ppu.ts = r.u8()?;
+        ppu.tmw = r.u8()?;
+        ppu.tsw = r.u8()?;
+        ppu.cgwsel = r.u8()?;
+        ppu.cgadsub = r.u8()?;
+        r.fill_u8(&mut ppu.coldata)?;
+        ppu.setini = r.u8()?;
+
+        ppu.vblank = r.bool()?;
+        ppu.field = r.bool()?;
+        ppu.slhv_latch = r.bool()?;
+        ppu.ophct = r.u16()?;
+        ppu.opvct = r.u16()?;
+        ppu.ophct_toggle = r.bool()?;
+        ppu.opvct_toggle = r.bool()?;
+        ppu.time_over = r.bool()?;
+        ppu.range_over = r.bool()?;
+
+        for layer in &mut ppu.layer_data {
+            for td in layer {
+                td.tilemap_data = r.u16()?;
+                td.vscroll = r.u16()?;
+                r.fill_u16(&mut td.chr_data)?;
+            }
+        }
+        ppu.h_offset = r.u16()?;
+        ppu.v_offset = r.u16()?;
+        ppu.fetch_bg_start = r.u16()?;
+        ppu.fetch_bg_end = r.u16()?;
+        ppu.cur_scanline = r.u16()?;
+        ppu.cur_h_clock = r.u16()?;
+        ppu.internal_cgram_address = r.u16()?;
+
+        let sp = &mut ppu.current_sprite;
+        sp.x = r.i16()?;
+        sp.y = r.u8()?;
+        sp.index = r.u8()?;
+        sp.width = r.u8()?;
+        sp.height = r.u8()?;
+        sp.horizontal_mirror = r.bool()?;
+        sp.priority = r.u8()?;
+        sp.palette = r.u8()?;
+        sp.column_offset = r.i8()?;
+        sp.draw_x = r.i16()?;
+        sp.fetch_address = r.u16()?;
+        r.fill_u16(&mut sp.chr_data)?;
+        ppu.oam_evaluation_index = r.u8()?;
+        ppu.oam_time_index = r.u8()?;
+        ppu.fetch_sprite_start = r.u16()?;
+        ppu.fetch_sprite_end = r.u16()?;
+        ppu.sprite_eval_start = r.u16()?;
+        ppu.sprite_eval_end = r.u16()?;
+        ppu.sprite_fetching_done = r.bool()?;
+        r.fill_u8(&mut ppu.sprite_indexes)?;
+        ppu.sprite_count = r.u8()?;
+        ppu.sprite_tile_count = r.u8()?;
+        r.fill_u8(&mut ppu.sprite_priority_copy)?;
+        r.fill_u8(&mut ppu.sprite_colors_copy)?;
+        r.fill_u8(&mut ppu.sprite_palette_copy)?;
+        r.fill_u8(&mut ppu.sprite_priority)?;
+        r.fill_u8(&mut ppu.sprite_colors)?;
+        r.fill_u8(&mut ppu.sprite_palette)?;
+
+        let fb = r.bytes(FB_MAX_BYTES)?;
+        ppu.fb = fb.to_vec();
+        ppu.width = r.u32()? as usize;
+        ppu.height = r.u32()? as usize;
+        ppu.visible_lines = r.u32()? as usize;
+        ppu.row_offset = r.u32()? as usize;
+        if ppu.width == 0
+            || ppu.width > FB_MAX_W
+            || ppu.height == 0
+            || ppu.height > FB_MAX_H
+            || ppu.visible_lines > 239
+            || ppu.row_offset > 32
+        {
+            return Err(format!(
+                "état invalide : dimensions PPU {}×{} (visible {}, offset {})",
+                ppu.width, ppu.height, ppu.visible_lines, ppu.row_offset
+            ));
+        }
+        ppu.hires = r.bool()?;
+        ppu.high_res_output = r.bool()?;
+        ppu.screen_interlace = r.bool()?;
+        ppu.interlaced_frame = r.bool()?;
+        r.fill_u16(&mut ppu.hires_mosaic_color)?;
+        r.fill_u8(&mut ppu.hires_mosaic_priority)?;
+        r.fill_u8(&mut ppu.hires_prev_main)?;
+        ppu.hires_prev_allow = r.bool()?;
+        ppu.hires_prev_sub_present = r.bool()?;
+        let fb_backup = r.bytes(FB_MAX_BYTES)?;
+        ppu.fb_backup = fb_backup.to_vec();
+        ppu.overscan_frame = r.bool()?;
+        r.fill_u16(&mut ppu.sprite_row)?;
+        ppu.line_prepared = r.bool()?;
+        ppu.line_drawn = r.u32()? as usize;
+        ppu.mosaic_counter = r.u8()?;
+        ppu.line_v = r.u16()?;
+        for layer in &mut ppu.crop_auto_black {
+            r.fill_bool(layer)?;
+        }
+        ppu.widescreen_requested = r.bool()?;
+        ppu.widescreen_config = WidescreenConfig::read_state(r)?;
+        ppu.frame_margin = r.u32()? as usize;
+        if ppu.frame_margin > WIDESCREEN_MAX_MARGIN {
+            return Err(format!(
+                "état invalide : marge widescreen {} > {WIDESCREEN_MAX_MARGIN}",
+                ppu.frame_margin
+            ));
+        }
+        if ppu.line_drawn > FB_MAX_W {
+            return Err(format!("état invalide : line_drawn {}", ppu.line_drawn));
+        }
+        Ok(ppu)
+    }
+
     pub fn new(region: Region) -> Self {
         let height = match region {
             Region::Ntsc => 224,

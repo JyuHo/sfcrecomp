@@ -61,6 +61,8 @@ const ENV_OFFSETS: [u32; 32] = [
     536, 0, 1040, 536, 0, 1040, 536, 0, 1040, 0, 0,
 ];
 
+use crate::state::{StateReader, StateWriter};
+
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
 enum EnvState {
     Attack,
@@ -175,6 +177,133 @@ impl Default for Dsp {
 }
 
 impl Dsp {
+    /// Sérialise l'état complet du S-DSP (M5-D) : registres, 8 voix (enveloppe,
+    /// interpolation, buffer BRR), LFSR de bruit, pipeline, écho et
+    /// échantillons stéréo en attente.
+    pub(crate) fn write_state(&self, w: &mut StateWriter) {
+        w.bytes(&self.regs);
+        w.bytes(&self.external_regs);
+        for v in &self.voices {
+            w.i32(v.env_volume);
+            w.i32(v.prev_calculated_env);
+            w.i32(v.interpolation_pos);
+            w.u8(match v.env_state {
+                EnvState::Attack => 0,
+                EnvState::Decay => 1,
+                EnvState::Sustain => 2,
+                EnvState::Release => 3,
+            });
+            w.u16(v.brr_address);
+            w.u16(v.brr_offset);
+            w.u8(v.voice_bit);
+            w.u8(v.key_on_delay);
+            w.u8(v.env_out);
+            w.u8(v.buffer_pos);
+            w.i16_slice(&v.sample_buffer);
+        }
+        w.i32(self.noise_lfsr);
+        w.u16(self.counter);
+        w.u8(self.step);
+        w.u8(self.out_reg_buffer);
+        w.u8(self.env_reg_buffer);
+        w.u8(self.voice_end_buffer);
+        w.i32(self.voice_output);
+        w.i32_slice(&self.out_samples);
+        w.i32(self.pitch);
+        w.u16(self.sample_address);
+        w.u16(self.brr_next_address);
+        w.u8(self.dir_sample_table_address);
+        w.u8(self.noise_on);
+        w.u8(self.pitch_modulation_on);
+        w.u8(self.key_on);
+        w.u8(self.new_key_on);
+        w.u8(self.key_off);
+        w.u8(self.every_other_sample);
+        w.u8(self.source_number);
+        w.u8(self.brr_header);
+        w.u8(self.brr_data);
+        w.u8(self.looped);
+        w.u8(self.adsr1);
+        w.i32_slice(&self.echo_in);
+        w.i32_slice(&self.echo_out);
+        for pair in &self.echo_history {
+            w.i16_slice(pair);
+        }
+        w.u16(self.echo_pointer);
+        w.u16(self.echo_length);
+        w.u16(self.echo_offset);
+        w.u8(self.echo_history_pos);
+        w.u8(self.echo_ring_buffer_address);
+        w.u8(self.echo_on);
+        w.bool(self.echo_enabled);
+        w.u32(self.audio.len() as u32);
+        w.i16_slice(&self.audio);
+    }
+
+    /// Relit un état S-DSP depuis un save state (tous les champs sont
+    /// restaurés ; les discriminants sont validés).
+    pub(crate) fn read_state(r: &mut StateReader) -> Result<Dsp, String> {
+        let mut dsp = Dsp::new();
+        r.fill_u8(&mut dsp.regs)?;
+        r.fill_u8(&mut dsp.external_regs)?;
+        for v in &mut dsp.voices {
+            v.env_volume = r.i32()?;
+            v.prev_calculated_env = r.i32()?;
+            v.interpolation_pos = r.i32()?;
+            v.env_state = match r.u8()? {
+                0 => EnvState::Attack,
+                1 => EnvState::Decay,
+                2 => EnvState::Sustain,
+                3 => EnvState::Release,
+                x => return Err(format!("état invalide : EnvState inconnu ({x})")),
+            };
+            v.brr_address = r.u16()?;
+            v.brr_offset = r.u16()?;
+            v.voice_bit = r.u8()?;
+            v.key_on_delay = r.u8()?;
+            v.env_out = r.u8()?;
+            v.buffer_pos = r.u8()?;
+            r.fill_i16(&mut v.sample_buffer)?;
+        }
+        dsp.noise_lfsr = r.i32()?;
+        dsp.counter = r.u16()?;
+        dsp.step = r.u8()?;
+        dsp.out_reg_buffer = r.u8()?;
+        dsp.env_reg_buffer = r.u8()?;
+        dsp.voice_end_buffer = r.u8()?;
+        dsp.voice_output = r.i32()?;
+        r.fill_i32(&mut dsp.out_samples)?;
+        dsp.pitch = r.i32()?;
+        dsp.sample_address = r.u16()?;
+        dsp.brr_next_address = r.u16()?;
+        dsp.dir_sample_table_address = r.u8()?;
+        dsp.noise_on = r.u8()?;
+        dsp.pitch_modulation_on = r.u8()?;
+        dsp.key_on = r.u8()?;
+        dsp.new_key_on = r.u8()?;
+        dsp.key_off = r.u8()?;
+        dsp.every_other_sample = r.u8()?;
+        dsp.source_number = r.u8()?;
+        dsp.brr_header = r.u8()?;
+        dsp.brr_data = r.u8()?;
+        dsp.looped = r.u8()?;
+        dsp.adsr1 = r.u8()?;
+        r.fill_i32(&mut dsp.echo_in)?;
+        r.fill_i32(&mut dsp.echo_out)?;
+        for pair in &mut dsp.echo_history {
+            r.fill_i16(pair)?;
+        }
+        dsp.echo_pointer = r.u16()?;
+        dsp.echo_length = r.u16()?;
+        dsp.echo_offset = r.u16()?;
+        dsp.echo_history_pos = r.u8()?;
+        dsp.echo_ring_buffer_address = r.u8()?;
+        dsp.echo_on = r.u8()?;
+        dsp.echo_enabled = r.bool()?;
+        dsp.audio = r.vec_i16()?;
+        Ok(dsp)
+    }
+
     pub fn new() -> Self {
         let mut voices = [Voice::default(); 8];
         for (i, v) in voices.iter_mut().enumerate() {

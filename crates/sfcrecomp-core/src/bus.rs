@@ -10,6 +10,9 @@ use crate::apu::Apu;
 use crate::cartridge::Cartridge;
 use crate::cpu::CpuBus;
 use crate::ppu::Ppu;
+use crate::state::{
+    StateReader, StateWriter, fnv1a64, mapping_from_u8, mapping_to_u8, region_from_u8, region_to_u8,
+};
 
 const WRAM_SIZE: usize = 0x20000;
 
@@ -129,6 +132,200 @@ struct SuperScopeState {
     strobe: bool,
 }
 
+fn input_device_to_u8(device: InputDevice) -> u8 {
+    match device {
+        InputDevice::Standard => 0,
+        InputDevice::Mouse => 1,
+        InputDevice::Multitap => 2,
+        InputDevice::SuperScope => 3,
+        InputDevice::None => 4,
+    }
+}
+
+fn input_device_from_u8(v: u8) -> Result<InputDevice, String> {
+    match v {
+        0 => Ok(InputDevice::Standard),
+        1 => Ok(InputDevice::Mouse),
+        2 => Ok(InputDevice::Multitap),
+        3 => Ok(InputDevice::SuperScope),
+        4 => Ok(InputDevice::None),
+        other => Err(format!(
+            "état invalide : périphérique d'entrée inconnu ({other})"
+        )),
+    }
+}
+
+fn write_hdma_channel(w: &mut StateWriter, c: &HdmaChannel) {
+    w.bool(c.do_transfer);
+    w.bool(c.finished);
+    w.u8(c.line_counter_and_repeat);
+    w.u16(c.table_addr);
+    w.u8(c.table_bank);
+    w.u16(c.transfer_size);
+    w.bool(c.indirect);
+    w.u8(c.indirect_bank);
+}
+
+fn read_hdma_channel(r: &mut StateReader) -> Result<HdmaChannel, String> {
+    Ok(HdmaChannel {
+        do_transfer: r.bool()?,
+        finished: r.bool()?,
+        line_counter_and_repeat: r.u8()?,
+        table_addr: r.u16()?,
+        table_bank: r.u8()?,
+        transfer_size: r.u16()?,
+        indirect: r.bool()?,
+        indirect_bank: r.u8()?,
+    })
+}
+
+fn write_mouse_state(w: &mut StateWriter, m: &MouseState) {
+    w.bool(m.left);
+    w.bool(m.right);
+    w.i16(m.dx);
+    w.i16(m.dy);
+    w.u8(m.sensitivity);
+    w.u8(m.up_flag);
+    w.u8(m.left_flag);
+    w.u32(m.buffer);
+    w.bool(m.strobe);
+}
+
+fn read_mouse_state(r: &mut StateReader) -> Result<MouseState, String> {
+    Ok(MouseState {
+        left: r.bool()?,
+        right: r.bool()?,
+        dx: r.i16()?,
+        dy: r.i16()?,
+        sensitivity: r.u8()?,
+        up_flag: r.u8()?,
+        left_flag: r.u8()?,
+        buffer: r.u32()?,
+        strobe: r.bool()?,
+    })
+}
+
+fn write_scope_state(w: &mut StateWriter, s: &SuperScopeState) {
+    w.bool(s.fire);
+    w.bool(s.cursor);
+    w.bool(s.turbo);
+    w.bool(s.pause);
+    w.i16(s.x);
+    w.i16(s.y);
+    w.bool(s.turbo_on);
+    w.bool(s.prev_fire);
+    w.bool(s.prev_turbo);
+    w.bool(s.prev_pause);
+    w.u16(s.buffer);
+    w.bool(s.strobe);
+}
+
+fn read_scope_state(r: &mut StateReader) -> Result<SuperScopeState, String> {
+    Ok(SuperScopeState {
+        fire: r.bool()?,
+        cursor: r.bool()?,
+        turbo: r.bool()?,
+        pause: r.bool()?,
+        x: r.i16()?,
+        y: r.i16()?,
+        turbo_on: r.bool()?,
+        prev_fire: r.bool()?,
+        prev_turbo: r.bool()?,
+        prev_pause: r.bool()?,
+        buffer: r.u16()?,
+        strobe: r.bool()?,
+    })
+}
+
+/// État décodé du bus (hors cartouche immuable) prêt à être appliqué de
+/// façon transactionnelle à un `Bus` existant.
+pub(crate) struct BusState {
+    ppu: Ppu,
+    apu: Apu,
+    wram: Box<[u8; WRAM_SIZE]>,
+    sram: Vec<u8>,
+    sram_dirty: bool,
+    open_bus: u8,
+    dma_regs: [u8; 0x80],
+    dma_active: u8,
+    hdma_enable: u8,
+    memsel: bool,
+    wrio: u8,
+    joypad_strobe: u8,
+    wmadd: u32,
+    mul_a: u8,
+    mul_b: u8,
+    div_dividend: u16,
+    div_divisor: u8,
+    rddiv: u16,
+    rdmpy: u16,
+    htime: u16,
+    vtime: u16,
+    joypad1: u16,
+    joypad2: u16,
+    joypad_enable: bool,
+    controller_data: [u16; 4],
+    auto_read_strobe: bool,
+    auto_read_clock_start: u64,
+    auto_read_next_clock: u64,
+    auto_read_active: bool,
+    auto_read_disabled: bool,
+    auto_read_port1_value: u8,
+    auto_read_port2_value: u8,
+    joy_shift: [u16; 2],
+    joy_strobe: [bool; 2],
+    input_devices: [InputDevice; 2],
+    multitap_masks: [[u16; 4]; 2],
+    multitap_shift: [[u16; 4]; 2],
+    multitap_strobe: [bool; 2],
+    mouse_state: [MouseState; 2],
+    scope_state: [SuperScopeState; 2],
+    nmi_enable: bool,
+    nmi_flag: bool,
+    need_nmi: bool,
+    nmi_flag_counter: u8,
+    irq_flag: bool,
+    irq_source: bool,
+    irq_h_enable: bool,
+    irq_v_enable: bool,
+    irq_enabled: bool,
+    hcounter: u16,
+    vcounter: u16,
+    need_irq: u8,
+    irq_level: bool,
+    prev_irq: bool,
+    irq_lock: bool,
+    wai_over: bool,
+    region: Region,
+    master_cycles: u64,
+    frames: u64,
+    v_line: u16,
+    h_dot: u16,
+    dot_phase: u8,
+    refresh_done: bool,
+    refresh_position: u16,
+    odd_frame: bool,
+    vblank: bool,
+    total_lines: u16,
+    frame_visible_lines: u16,
+    frame_vblank_start: u16,
+    cycle_cost: u32,
+    access_advanced: bool,
+    cpu_speed: u8,
+    cpu_i_flag: bool,
+    hdma_init_due: bool,
+    hdma_init_position: u16,
+    hdma: [HdmaChannel; 8],
+    hdma_pending: bool,
+    hdma_init_pending: bool,
+    dma_pending: bool,
+    dma_start_delay: bool,
+    dma_clock_counter: u32,
+    cpu_pbr: u8,
+    record_hashes: bool,
+    frame_hashes: Vec<u64>,
+}
+
 /// Bus mémoire, PPU et contrôleurs matériels de la SNES.
 pub struct Bus {
     pub cart: Cartridge,
@@ -239,6 +436,454 @@ pub struct Bus {
 }
 
 impl Bus {
+    /// Sérialise l'état du bus pour un save state (M5-D) : identité de
+    /// cartouche (empreinte FNV-1a 64 + métadonnées, la ROM n'est pas
+    /// dupliquée), SRAM, WRAM, DMA/HDMA, entrées/contrôleurs, timers/IRQ,
+    /// horloge/trame, puis PPU et APU complets.
+    pub(crate) fn write_state(&self, w: &mut StateWriter) {
+        // Identité de cartouche : la ROM est immuable, on ne l'embarque pas.
+        w.u64(fnv1a64(&self.cart.rom));
+        w.u64(self.cart.rom.len() as u64);
+        w.u8(mapping_to_u8(self.cart.mapping));
+        w.u32(self.cart.header_offset as u32);
+        w.u16(self.cart.checksum);
+        w.u8(self.cart.version);
+        w.u8(region_to_u8(self.cart.region));
+
+        w.bytes_prefixed(&self.sram);
+        self.ppu.write_state(w);
+        self.apu.write_state(w);
+
+        w.bytes(&self.wram[..]);
+        w.bool(self.sram_dirty);
+        w.u8(self.open_bus);
+        w.bytes(&self.dma_regs);
+        w.u8(self.dma_active);
+        w.u8(self.hdma_enable);
+        w.bool(self.memsel);
+        w.u8(self.wrio);
+        w.u8(self.joypad_strobe);
+        w.u32(self.wmadd);
+        w.u8(self.mul_a);
+        w.u8(self.mul_b);
+        w.u16(self.div_dividend);
+        w.u8(self.div_divisor);
+        w.u16(self.rddiv);
+        w.u16(self.rdmpy);
+        w.u16(self.htime);
+        w.u16(self.vtime);
+        w.u16(self.joypad1);
+        w.u16(self.joypad2);
+        w.bool(self.joypad_enable);
+        w.u16_slice(&self.controller_data);
+        w.bool(self.auto_read_strobe);
+        w.u64(self.auto_read_clock_start);
+        w.u64(self.auto_read_next_clock);
+        w.bool(self.auto_read_active);
+        w.bool(self.auto_read_disabled);
+        w.u8(self.auto_read_port1_value);
+        w.u8(self.auto_read_port2_value);
+        w.u16_slice(&self.joy_shift);
+        for &v in &self.joy_strobe {
+            w.bool(v);
+        }
+        for &d in &self.input_devices {
+            w.u8(input_device_to_u8(d));
+        }
+        for tap in &self.multitap_masks {
+            w.u16_slice(tap);
+        }
+        for tap in &self.multitap_shift {
+            w.u16_slice(tap);
+        }
+        for &v in &self.multitap_strobe {
+            w.bool(v);
+        }
+        for m in &self.mouse_state {
+            write_mouse_state(w, m);
+        }
+        for s in &self.scope_state {
+            write_scope_state(w, s);
+        }
+        w.bool(self.nmi_enable);
+        w.bool(self.nmi_flag);
+        w.bool(self.need_nmi);
+        w.u8(self.nmi_flag_counter);
+        w.bool(self.irq_flag);
+        w.bool(self.irq_source);
+        w.bool(self.irq_h_enable);
+        w.bool(self.irq_v_enable);
+        w.bool(self.irq_enabled);
+        w.u16(self.hcounter);
+        w.u16(self.vcounter);
+        w.u8(self.need_irq);
+        w.bool(self.irq_level);
+        w.bool(self.prev_irq);
+        w.bool(self.irq_lock);
+        w.bool(self.wai_over);
+        w.u8(region_to_u8(self.region));
+        w.u64(self.master_cycles);
+        w.u64(self.frames);
+        w.u16(self.v_line);
+        w.u16(self.h_dot);
+        w.u8(self.dot_phase);
+        w.bool(self.refresh_done);
+        w.u16(self.refresh_position);
+        w.bool(self.odd_frame);
+        w.bool(self.vblank);
+        w.u16(self.total_lines);
+        w.u16(self.frame_visible_lines);
+        w.u16(self.frame_vblank_start);
+        w.u32(self.cycle_cost);
+        w.bool(self.access_advanced);
+        w.u8(self.cpu_speed);
+        w.bool(self.cpu_i_flag);
+        w.bool(self.hdma_init_due);
+        w.u16(self.hdma_init_position);
+        for channel in &self.hdma {
+            write_hdma_channel(w, channel);
+        }
+        w.bool(self.hdma_pending);
+        w.bool(self.hdma_init_pending);
+        w.bool(self.dma_pending);
+        w.bool(self.dma_start_delay);
+        w.u32(self.dma_clock_counter);
+        w.u8(self.cpu_pbr);
+        w.bool(self.record_hashes);
+        w.u32(self.frame_hashes.len() as u32);
+        w.u64_slice(&self.frame_hashes);
+    }
+
+    /// Décode et valide un état de bus depuis un save state. La cartouche
+    /// fournie doit correspondre (empreinte, taille, mapping, métadonnées) et
+    /// la SRAM restaurée doit avoir la taille attendue.
+    pub(crate) fn read_state(
+        r: &mut StateReader,
+        cart: &Cartridge,
+        region: Region,
+    ) -> Result<BusState, String> {
+        let rom_fnv = r.u64()?;
+        let rom_len = r.u64()?;
+        let mapping = mapping_from_u8(r.u8()?)?;
+        let header_offset = r.u32()? as usize;
+        let checksum = r.u16()?;
+        let version = r.u8()?;
+        let cart_region = region_from_u8(r.u8()?)?;
+        let actual_fnv = fnv1a64(&cart.rom);
+        if rom_fnv != actual_fnv
+            || rom_len != cart.rom.len() as u64
+            || mapping != cart.mapping
+            || header_offset != cart.header_offset
+            || checksum != cart.checksum
+            || version != cart.version
+            || cart_region != cart.region
+        {
+            return Err(
+                "état incompatible avec la cartouche chargée (ROM, taille, mapping ou métadonnées différentes)"
+                    .to_string(),
+            );
+        }
+        let sram = r.vec_u8()?;
+        if sram.len() != cart.sram_size() {
+            return Err(format!(
+                "état incompatible : SRAM de {} octets, cartouche {} octets",
+                sram.len(),
+                cart.sram_size()
+            ));
+        }
+        let ppu = Ppu::read_state(r, region)?;
+        let apu = Apu::read_state(r)?;
+
+        let mut wram = Box::new([0u8; WRAM_SIZE]);
+        r.fill_u8(&mut wram[..])?;
+        let sram_dirty = r.bool()?;
+        let open_bus = r.u8()?;
+        let mut dma_regs = [0u8; 0x80];
+        r.fill_u8(&mut dma_regs)?;
+        let dma_active = r.u8()?;
+        let hdma_enable = r.u8()?;
+        let memsel = r.bool()?;
+        let wrio = r.u8()?;
+        let joypad_strobe = r.u8()?;
+        let wmadd = r.u32()?;
+        let mul_a = r.u8()?;
+        let mul_b = r.u8()?;
+        let div_dividend = r.u16()?;
+        let div_divisor = r.u8()?;
+        let rddiv = r.u16()?;
+        let rdmpy = r.u16()?;
+        let htime = r.u16()?;
+        let vtime = r.u16()?;
+        let joypad1 = r.u16()?;
+        let joypad2 = r.u16()?;
+        let joypad_enable = r.bool()?;
+        let mut controller_data = [0u16; 4];
+        r.fill_u16(&mut controller_data)?;
+        let auto_read_strobe = r.bool()?;
+        let auto_read_clock_start = r.u64()?;
+        let auto_read_next_clock = r.u64()?;
+        let auto_read_active = r.bool()?;
+        let auto_read_disabled = r.bool()?;
+        let auto_read_port1_value = r.u8()?;
+        let auto_read_port2_value = r.u8()?;
+        let mut joy_shift = [0u16; 2];
+        r.fill_u16(&mut joy_shift)?;
+        let mut joy_strobe = [false; 2];
+        r.fill_bool(&mut joy_strobe)?;
+        let input_devices = [
+            input_device_from_u8(r.u8()?)?,
+            input_device_from_u8(r.u8()?)?,
+        ];
+        let mut multitap_masks = [[0u16; 4]; 2];
+        for tap in &mut multitap_masks {
+            r.fill_u16(tap)?;
+        }
+        let mut multitap_shift = [[0u16; 4]; 2];
+        for tap in &mut multitap_shift {
+            r.fill_u16(tap)?;
+        }
+        let mut multitap_strobe = [false; 2];
+        r.fill_bool(&mut multitap_strobe)?;
+        let mouse_state = [read_mouse_state(r)?, read_mouse_state(r)?];
+        let scope_state = [read_scope_state(r)?, read_scope_state(r)?];
+        let nmi_enable = r.bool()?;
+        let nmi_flag = r.bool()?;
+        let need_nmi = r.bool()?;
+        let nmi_flag_counter = r.u8()?;
+        let irq_flag = r.bool()?;
+        let irq_source = r.bool()?;
+        let irq_h_enable = r.bool()?;
+        let irq_v_enable = r.bool()?;
+        let irq_enabled = r.bool()?;
+        let hcounter = r.u16()?;
+        let vcounter = r.u16()?;
+        let need_irq = r.u8()?;
+        let irq_level = r.bool()?;
+        let prev_irq = r.bool()?;
+        let irq_lock = r.bool()?;
+        let wai_over = r.bool()?;
+        let bus_region = region_from_u8(r.u8()?)?;
+        if bus_region != region {
+            return Err(format!(
+                "état incompatible : région bus {bus_region:?} != {region:?}"
+            ));
+        }
+        let master_cycles = r.u64()?;
+        let frames = r.u64()?;
+        let v_line = r.u16()?;
+        let h_dot = r.u16()?;
+        let dot_phase = r.u8()?;
+        let refresh_done = r.bool()?;
+        let refresh_position = r.u16()?;
+        let odd_frame = r.bool()?;
+        let vblank = r.bool()?;
+        let total_lines = r.u16()?;
+        let frame_visible_lines = r.u16()?;
+        let frame_vblank_start = r.u16()?;
+        if total_lines == 0
+            || total_lines > 400
+            || frame_visible_lines > 239
+            || frame_vblank_start > total_lines
+        {
+            return Err(format!(
+                "état invalide : géométrie de trame ({total_lines} lignes, {frame_visible_lines} visibles, vblank {frame_vblank_start})"
+            ));
+        }
+        let cycle_cost = r.u32()?;
+        let access_advanced = r.bool()?;
+        let cpu_speed = r.u8()?;
+        let cpu_i_flag = r.bool()?;
+        let hdma_init_due = r.bool()?;
+        let hdma_init_position = r.u16()?;
+        let mut hdma = [HdmaChannel::default(); 8];
+        for channel in &mut hdma {
+            *channel = read_hdma_channel(r)?;
+        }
+        let hdma_pending = r.bool()?;
+        let hdma_init_pending = r.bool()?;
+        let dma_pending = r.bool()?;
+        let dma_start_delay = r.bool()?;
+        let dma_clock_counter = r.u32()?;
+        let cpu_pbr = r.u8()?;
+        let record_hashes = r.bool()?;
+        let frame_hashes = r.vec_u64()?;
+        Ok(BusState {
+            ppu,
+            apu,
+            wram,
+            sram,
+            sram_dirty,
+            open_bus,
+            dma_regs,
+            dma_active,
+            hdma_enable,
+            memsel,
+            wrio,
+            joypad_strobe,
+            wmadd,
+            mul_a,
+            mul_b,
+            div_dividend,
+            div_divisor,
+            rddiv,
+            rdmpy,
+            htime,
+            vtime,
+            joypad1,
+            joypad2,
+            joypad_enable,
+            controller_data,
+            auto_read_strobe,
+            auto_read_clock_start,
+            auto_read_next_clock,
+            auto_read_active,
+            auto_read_disabled,
+            auto_read_port1_value,
+            auto_read_port2_value,
+            joy_shift,
+            joy_strobe,
+            input_devices,
+            multitap_masks,
+            multitap_shift,
+            multitap_strobe,
+            mouse_state,
+            scope_state,
+            nmi_enable,
+            nmi_flag,
+            need_nmi,
+            nmi_flag_counter,
+            irq_flag,
+            irq_source,
+            irq_h_enable,
+            irq_v_enable,
+            irq_enabled,
+            hcounter,
+            vcounter,
+            need_irq,
+            irq_level,
+            prev_irq,
+            irq_lock,
+            wai_over,
+            region: bus_region,
+            master_cycles,
+            frames,
+            v_line,
+            h_dot,
+            dot_phase,
+            refresh_done,
+            refresh_position,
+            odd_frame,
+            vblank,
+            total_lines,
+            frame_visible_lines,
+            frame_vblank_start,
+            cycle_cost,
+            access_advanced,
+            cpu_speed,
+            cpu_i_flag,
+            hdma_init_due,
+            hdma_init_position,
+            hdma,
+            hdma_pending,
+            hdma_init_pending,
+            dma_pending,
+            dma_start_delay,
+            dma_clock_counter,
+            cpu_pbr,
+            record_hashes,
+            frame_hashes,
+        })
+    }
+
+    /// Applique un état de bus décodé (commit après validation complète) ;
+    /// la cartouche (`cart`) n'est jamais remplacée.
+    pub(crate) fn apply_state(&mut self, st: BusState) {
+        self.ppu = st.ppu;
+        self.apu = st.apu;
+        self.wram = st.wram;
+        self.sram = st.sram;
+        self.sram_dirty = st.sram_dirty;
+        self.open_bus = st.open_bus;
+        self.dma_regs = st.dma_regs;
+        self.dma_active = st.dma_active;
+        self.hdma_enable = st.hdma_enable;
+        self.memsel = st.memsel;
+        self.wrio = st.wrio;
+        self.joypad_strobe = st.joypad_strobe;
+        self.wmadd = st.wmadd;
+        self.mul_a = st.mul_a;
+        self.mul_b = st.mul_b;
+        self.div_dividend = st.div_dividend;
+        self.div_divisor = st.div_divisor;
+        self.rddiv = st.rddiv;
+        self.rdmpy = st.rdmpy;
+        self.htime = st.htime;
+        self.vtime = st.vtime;
+        self.joypad1 = st.joypad1;
+        self.joypad2 = st.joypad2;
+        self.joypad_enable = st.joypad_enable;
+        self.controller_data = st.controller_data;
+        self.auto_read_strobe = st.auto_read_strobe;
+        self.auto_read_clock_start = st.auto_read_clock_start;
+        self.auto_read_next_clock = st.auto_read_next_clock;
+        self.auto_read_active = st.auto_read_active;
+        self.auto_read_disabled = st.auto_read_disabled;
+        self.auto_read_port1_value = st.auto_read_port1_value;
+        self.auto_read_port2_value = st.auto_read_port2_value;
+        self.joy_shift = st.joy_shift;
+        self.joy_strobe = st.joy_strobe;
+        self.input_devices = st.input_devices;
+        self.multitap_masks = st.multitap_masks;
+        self.multitap_shift = st.multitap_shift;
+        self.multitap_strobe = st.multitap_strobe;
+        self.mouse_state = st.mouse_state;
+        self.scope_state = st.scope_state;
+        self.nmi_enable = st.nmi_enable;
+        self.nmi_flag = st.nmi_flag;
+        self.need_nmi = st.need_nmi;
+        self.nmi_flag_counter = st.nmi_flag_counter;
+        self.irq_flag = st.irq_flag;
+        self.irq_source = st.irq_source;
+        self.irq_h_enable = st.irq_h_enable;
+        self.irq_v_enable = st.irq_v_enable;
+        self.irq_enabled = st.irq_enabled;
+        self.hcounter = st.hcounter;
+        self.vcounter = st.vcounter;
+        self.need_irq = st.need_irq;
+        self.irq_level = st.irq_level;
+        self.prev_irq = st.prev_irq;
+        self.irq_lock = st.irq_lock;
+        self.wai_over = st.wai_over;
+        self.region = st.region;
+        self.master_cycles = st.master_cycles;
+        self.frames = st.frames;
+        self.v_line = st.v_line;
+        self.h_dot = st.h_dot;
+        self.dot_phase = st.dot_phase;
+        self.refresh_done = st.refresh_done;
+        self.refresh_position = st.refresh_position;
+        self.odd_frame = st.odd_frame;
+        self.vblank = st.vblank;
+        self.total_lines = st.total_lines;
+        self.frame_visible_lines = st.frame_visible_lines;
+        self.frame_vblank_start = st.frame_vblank_start;
+        self.cycle_cost = st.cycle_cost;
+        self.access_advanced = st.access_advanced;
+        self.cpu_speed = st.cpu_speed;
+        self.cpu_i_flag = st.cpu_i_flag;
+        self.hdma_init_due = st.hdma_init_due;
+        self.hdma_init_position = st.hdma_init_position;
+        self.hdma = st.hdma;
+        self.hdma_pending = st.hdma_pending;
+        self.hdma_init_pending = st.hdma_init_pending;
+        self.dma_pending = st.dma_pending;
+        self.dma_start_delay = st.dma_start_delay;
+        self.dma_clock_counter = st.dma_clock_counter;
+        self.cpu_pbr = st.cpu_pbr;
+        self.record_hashes = st.record_hashes;
+        self.frame_hashes = st.frame_hashes;
+    }
+
     pub fn new(cart: Cartridge, region: Region) -> Self {
         let sram_size = cart.sram_size();
         let ppu = Ppu::new(region);
