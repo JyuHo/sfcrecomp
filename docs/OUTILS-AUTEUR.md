@@ -139,6 +139,24 @@ script d'entrées ou utiliser une séquence d'attract mode. Les variables ainsi
 repérées servent de conditions `gates` dans un profil d'overrides
 (`docs/OVERRIDES.md`).
 
+## 3 ter. Script d'entrées de `run --headless` (`--input`)
+
+```sh
+# Rejoue un scénario scripté (même format que scan-camera)
+sfcrecomp run --headless --frames 120 --input "none:60 start:2 right:60" \
+  --hash-frames rom.sfc
+```
+
+`--input "boutons:frames ..."` applique le masque de boutons au port 1
+(`bus.joypad1`) avant chaque frame ; boutons `b` `y` `select` `start` `up`
+`down` `left` `right` `a` `x` `l` `r` combinables par `+`, `none`/`-` pour
+aucun, dernière entrée maintenue jusqu'à la fin. Un script plus long que
+`--frames`, un bouton inconnu ou un segment à 0 frame échoue explicitement.
+L'option est réservée à `--headless` (`--input` en mode fenêtré → erreur) ;
+elle s'utilise avec `--save-state`, `--load-state`, `--widescreen`, `--bso`
+et `--recompiled` (le `.bso`/`--widescreen` sont réappliqués après
+`--load-state`).
+
 ## 4. Workflow conseillé pour un profil widescreen
 
 1. Capturer la référence 4:3 (`--dump-frames`, `--hash-frames`) et une trace

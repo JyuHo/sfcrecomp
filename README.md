@@ -141,6 +141,10 @@ cargo run --release -p sfcrecomp-cli -- run --shader /chemin/crt-royale.glslp ro
 cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
   --hash-frames --dump-frame frame.rgb --dump-audio audio.wav rom.sfc
 
+# Script d'entrées headless (même format que scan-camera)
+cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
+  --input "none:60 right:60" --hash-frames rom.sfc
+
 # Périphériques de port (standard | mouse | multitap | superscope | none)
 cargo run --release -p sfcrecomp-cli -- run --port1 mouse --port2 superscope rom.sfc
 

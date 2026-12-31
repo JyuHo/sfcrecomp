@@ -371,6 +371,14 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > aucun hash/ROM/profil commercial dans le dépôt). C4 (profil 2D BG 64 tuiles)
 > et C5 (shadow tilemap) restent à faire.
 >
+> **M5-C4 livré (2026-12-31, commit `c9a76e1`)** : premier profil 2D
+> BG 64 tuiles sur *Aladdin* local hors dépôt (centre 256×224 wide vs 4:3 :
+> 0 diff sur 100/100 frames, wide recompilé+profil = interpréteur 100/100,
+> portes fail-closed, test PPU bornes 64 tuiles) — voir
+> `docs/PROFIL-2D-PILOTE.md`. Suivi CLI/frontend (2027-01-01) :
+> `run --headless --input`, réapplication `.bso`/`--widescreen` après
+> `--load-state`, clé de porte canonique `bg_mode` (alias `bgmode` accepté).
+>
 > **M5-C2 livré (2026-12-31)** : framework d'overrides/hooks déclaratif
 > (`overrides.rs`, `docs/OVERRIDES.md`) — profil JSON par hash ROM/versions
 > codegen/ABI, règles `insert_before`/`insert_after`/`replace` ancrées sur le

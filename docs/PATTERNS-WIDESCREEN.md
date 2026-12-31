@@ -129,7 +129,7 @@ Pour chaque pattern : **invariant** / **levier sfcrecomp** / **contrôle 4:3**.
   ou `s=0` (safe). Côté overrides : fonctionnalités dédiées avec kill-switch
   (`features`), jamais un test sur un octet ambigu. Utiliser
   `scan-camera` ([OUTILS-AUTEUR.md](OUTILS-AUTEUR.md)) pour identifier les
-  variables d'état fiables, puis les `gates` (`wram8`/`wram16`/`bgmode`,
+  variables d'état fiables, puis les `gates` (`wram8`/`wram16`/`bg_mode`,
   fail-closed, évaluées par frame côté runtime Rust — voir
   [OVERRIDES.md](OVERRIDES.md)) pour conditionner une fonctionnalité ; ne
   jamais lire la WRAM dans un hook via `rt->read8` (cycle bus).
@@ -142,7 +142,7 @@ Pour chaque pattern : **invariant** / **levier sfcrecomp** / **contrôle 4:3**.
   ou un fondu ; n'activer les hooks que sur un état réellement vivant.
 - **Levier** : `w=2` (Mode 7) vs `w=1` (toutes scènes) pour la portée des
   scènes étendues ; les gates de scène/overrides (`gates` : conditions
-  `wram8`/`wram16`/`bgmode`, opérateurs `eq/ne/lt/le/gt/ge`, évaluation par
+  `wram8`/`wram16`/`bg_mode`, opérateurs `eq/ne/lt/le/gt/ge`, évaluation par
   frame, fail-closed, priorité des kill-switches env — voir
   [OVERRIDES.md](OVERRIDES.md)) se testent sur tous les modes (menus, pause,
   boss, transition). Un script d'entrées `scan-camera --input` permet de
@@ -193,7 +193,7 @@ Pour chaque pattern : **invariant** / **levier sfcrecomp** / **contrôle 4:3**.
   `spawn-native`) et helpers C séparés ; ne jamais mélanger les deux dans une
   même règle. BSO `w`/`bg` sans effet sur la logique. Si une passe ne doit
   s'activer que dans un état de jeu précis, la conditionner par une `gate`
-  fail-closed (`wram8`/`wram16`/`bgmode`, voir [OVERRIDES.md](OVERRIDES.md))
+  fail-closed (`wram8`/`wram16`/`bg_mode`, voir [OVERRIDES.md](OVERRIDES.md))
   plutôt que par un test dans le code C.
 - **Contrôle 4:3** : `SFCRECOMP_WS_SPAWN=0` et marge 0 → bit-identique ;
   comparer WRAM/hashes de frames.

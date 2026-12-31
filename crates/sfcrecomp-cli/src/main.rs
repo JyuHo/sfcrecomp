@@ -93,6 +93,10 @@ enum Command {
         /// rendu fenêtré (backend OpenGL 3.3 ; ignoré en headless).
         #[arg(long)]
         shader: Option<PathBuf>,
+        /// Script d'entrées headless (`boutons:frames ...`, même format que
+        /// `scan-camera`, ex. `none:60 start:2 right:120`).
+        #[arg(long)]
+        input: Option<String>,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -220,6 +224,7 @@ fn main() -> ExitCode {
             load_state,
             save_state,
             shader,
+            input,
         } => {
             if headless && shader.is_some() {
                 eprintln!("sfcrecomp: --shader ignoré en mode headless");
@@ -233,6 +238,7 @@ fn main() -> ExitCode {
                     dump_audio.as_deref(),
                     trace_ppu.as_deref(),
                     dump_frames.as_deref(),
+                    input.as_deref(),
                     port1,
                     port2,
                     recompiled.as_deref(),
@@ -248,9 +254,10 @@ fn main() -> ExitCode {
                 || dump_audio.is_some()
                 || trace_ppu.is_some()
                 || dump_frames.is_some()
+                || input.is_some()
             {
                 Err(
-                    "--hash-frames, --dump-frame, --dump-audio, --trace-ppu et --dump-frames nécessitent --headless"
+                    "--hash-frames, --dump-frame, --dump-audio, --trace-ppu, --dump-frames et --input nécessitent --headless"
                         .to_string(),
                 )
             } else {
@@ -830,6 +837,7 @@ fn run_headless(
     dump_audio: Option<&std::path::Path>,
     trace_ppu: Option<&std::path::Path>,
     dump_frames: Option<&std::path::Path>,
+    input: Option<&str>,
     port1: PortDeviceArg,
     port2: PortDeviceArg,
     recompiled: Option<&std::path::Path>,
@@ -889,6 +897,10 @@ fn run_headless(
         sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
         println!("Backend : recompilé ({})", dir.display());
     }
+    let script = match input {
+        Some(text) => camera::parse_input_script(text, frames)?,
+        None => vec![0u16; frames as usize],
+    };
     // Active le widescreen avant le reset : `reset_machine` appelle
     // `begin_frame`, la frame 1 doit déjà avoir la géométrie étendue.
     snes.bus.ppu.set_widescreen(widescreen);
@@ -898,6 +910,12 @@ fn run_headless(
             std::fs::read(path).map_err(|e| format!("lecture état {}: {e}", path.display()))?;
         snes.load_state(&data)
             .map_err(|e| format!("chargement état {}: {e}", path.display()))?;
+        // Le snapshot restaure la configuration PPU de l'état sauvegardé :
+        // réappliquer le `.bso` courant et `--widescreen` avant de jouer.
+        snes.bus
+            .ppu
+            .set_widescreen_config(widescreen_config.clone());
+        snes.bus.ppu.set_widescreen(widescreen);
         println!("État chargé : {} (frame {})", path.display(), snes.frames());
     } else {
         load_sram_file(&mut snes, rom);
@@ -909,6 +927,8 @@ fn run_headless(
     let capture_audio = dump_audio.is_some();
     let mut audio_samples: Vec<i16> = Vec::new();
     let mut last_frame = snes.bus.frames;
+    let mut input_index = 0usize;
+    snes.bus.joypad1 = script.first().copied().unwrap_or(0);
     let mut trace_out = match trace_ppu {
         Some(path) => {
             let file = std::fs::File::create(path)
@@ -925,6 +945,8 @@ fn run_headless(
         snes.step();
         if snes.bus.frames != last_frame {
             last_frame = snes.bus.frames;
+            input_index += 1;
+            snes.bus.joypad1 = script.get(input_index).copied().unwrap_or(0);
             if capture_audio {
                 snes.drain_audio(&mut audio_samples);
             }
@@ -1118,6 +1140,25 @@ mod tests {
     }
 
     #[test]
+    fn parses_run_input_script() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "run",
+            "--headless",
+            "--frames",
+            "10",
+            "--input",
+            "none:5 right:5",
+            "rom.sfc",
+        ])
+        .expect("arguments valides");
+        match cli.command {
+            Command::Run { input, .. } => assert_eq!(input.as_deref(), Some("none:5 right:5")),
+            _ => panic!("sous-commande Run attendue"),
+        }
+    }
+
+    #[test]
     fn parses_run_headless() {
         let cli = Cli::try_parse_from([
             "sfcrecomp",
@@ -1148,9 +1189,11 @@ mod tests {
                 load_state,
                 save_state,
                 shader,
+                input,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(shader.is_none());
+                assert!(input.is_none());
                 assert!(headless);
                 assert_eq!(frames, Some(60));
                 assert!(!hash_frames);

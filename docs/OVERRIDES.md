@@ -99,7 +99,7 @@ toutes les conditions ne sont pas vraies.
     "feature": "cull",
     "all": [
       { "kind": "wram8", "addr": "7E0010", "op": "eq", "value": 2 },
-      { "kind": "bgmode", "op": "eq", "value": 1 }
+      { "kind": "bg_mode", "op": "eq", "value": 1 }
     ]
   }
 ]
@@ -112,7 +112,9 @@ toutes les conditions ne sont pas vraies.
   - `{ "kind": "wram8", "addr": "7E0010", "op": "eq|ne|lt|le|gt|ge", "value": u8 }` ;
   - `{ "kind": "wram16", "addr": "7E2000", "op": "...", "value": u16 }`
     (little-endian) ;
-  - `{ "kind": "bgmode", "op": "...", "value": 0..7 }` (compare `BGMODE & 7`).
+  - `{ "kind": "bg_mode", "op": "...", "value": 0..7 }` (compare `BGMODE & 7` ;
+    l'alias historique `bgmode` reste accepté à la lecture, la sérialisation
+    utilise `bg_mode`).
 - `addr` accepte `7E0010`, `$7E:0010`, `0x7E0010` (banques `$7E`/`$7F`,
   couvrant les 128 Ko de WRAM) ou un offset hexadécimal 4 chiffres
   (`0010` = `$7E:0010`). Une adresse hors bornes, un `wram16` à cheval sur la

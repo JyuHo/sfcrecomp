@@ -109,7 +109,9 @@ pub enum GateCondition {
         op: GateOp,
         value: u16,
     },
-    /// Mode BG courant du PPU (`bgmode & 7`, 0..7).
+    /// Mode BG courant du PPU (`bgmode & 7`, 0..7). La clé JSON canonique
+    /// est `bg_mode` ; l'alias historique `bgmode` reste accepté.
+    #[serde(alias = "bgmode")]
     BgMode { op: GateOp, value: u8 },
 }
 
@@ -967,6 +969,18 @@ mod tests {
             value: 9,
         }];
         assert!(bad.validate_structure().is_err());
+
+        // Clé canonique `bg_mode`, alias historique `bgmode` accepté en entrée.
+        let canonical: GateCondition =
+            serde_json::from_str(r#"{"kind":"bg_mode","op":"eq","value":1}"#).unwrap();
+        let alias: GateCondition =
+            serde_json::from_str(r#"{"kind":"bgmode","op":"eq","value":1}"#).unwrap();
+        assert_eq!(alias, canonical);
+        assert!(
+            serde_json::to_string(&alias)
+                .unwrap()
+                .contains("\"kind\":\"bg_mode\"")
+        );
     }
 
     #[test]

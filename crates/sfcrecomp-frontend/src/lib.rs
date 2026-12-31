@@ -2082,8 +2082,15 @@ impl Frontend {
             .set_widescreen(self.settings.aspect == AspectMode::Widescreen16x9);
         snes.reset();
         if let Some(data) = initial_state {
+            let ws_config = snes.bus.ppu.widescreen_config().clone();
             snes.load_state(data)
                 .map_err(|e| format!("chargement état: {e}"))?;
+            // Le snapshot restaure la configuration PPU de l'état sauvegardé :
+            // réappliquer le `.bso` de la session et le mode d'aspect courant.
+            snes.bus.ppu.set_widescreen_config(ws_config);
+            snes.bus
+                .ppu
+                .set_widescreen(self.settings.aspect == AspectMode::Widescreen16x9);
         }
         let start_frame = snes.frames();
         let mut done = 0u64;

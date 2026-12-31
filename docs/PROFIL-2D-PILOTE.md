@@ -92,7 +92,8 @@ C généré). Structure et rôle :
 - **Fonctionnalité** : `features: ["range_wide"]`.
 - **Porte de scène fail-closed** (`gates`, évaluée une fois par frame côté
   runtime Rust, avant le pas compilé ; le nom réel du variant est
-  **`bg_mode`**, pas `bgmode` — voir point ouvert docs) :
+  **`bg_mode`** ; l'alias historique `bgmode` reste accepté à la lecture —
+  voir §5) :
 
   | Condition | Valeur | Raison |
   |---|---|---|
@@ -149,11 +150,14 @@ C généré). Structure et rôle :
 
 ## 4. Validation
 
-Le CLI `run` headless n'a pas encore de `--input` (voir §5) ; les captures
-de la scène scriptée ont donc été faites avec un petit harnais local hors
-dépôt (`~/Projets/sfcrecomp-local/probe/`, API publique du cœur + backend
-recompilé) qui applique le script d'entrées, le `.bso` et `widescreen` après
-`load_state`, et attache la bibliothèque recompilée. Les outils CLI livrés
+Les mesures initiales de la scène scriptée ont été faites avec un petit
+harnais local hors dépôt (`~/Projets/sfcrecomp-local/probe/`, API publique
+du cœur + backend recompilé) qui applique le script d'entrées, le `.bso` et
+`widescreen` après `load_state`, et attache la bibliothèque recompilée.
+Depuis, le CLI headless accepte `--input` (même parseur que `scan-camera`)
+et `--load-state` réapplique le `.bso` + `--widescreen` (voir §5) :
+`sfcrecomp run --headless --frames … --input … --load-state … --widescreen
+--bso … --recompiled …` rejoue la scène sans harnais. Les outils CLI livrés
 (`scan-camera --input`, `--trace-ppu`, `recompile --overrides`, `identify`)
 ont servi à identifier la scène, la caméra et le HUD.
 
@@ -211,24 +215,21 @@ pixel via tableaux RGB et `tools/frame-diff.py` pour les contrôles 4:3) :
    Note : la fenêtre de placement d'origine (`caméra-64 .. caméra+320`)
    couvre déjà la vue W48 (`caméra-48 .. caméra+304`) ; un hook de spawn
    n'est donc pas nécessaire pour W48, seulement pour W plus large / C5.
-4. **Sélection de scène / entrées dans le CLI** :
-   - `sfcrecomp run` headless n'accepte pas `--input` ; pour rejouer le
-     script de boot il faut le harnais local. **Correctif minimal** :
-     ajouter `--input` à `Command::Run` (même parseur
-     `camera::parse_input_script` que `scan-camera`), puis affecter
-     `snes.bus.joypad1 = script[i]` avant chaque frame dans
-     `run_headless`.
-   - `run --load-state` applique le chargement **après**
-     `set_widescreen_config`/`set_widescreen` ; le snapshot restaure
-     `widescreen_config`/`widescreen_requested`/`frame_margin` 4:3 et
-     `--widescreen --bso ... --load-state` sort en 256×239 (constaté).
-     **Correctif minimal** : après `snes.load_state`, réappliquer
-     `widescreen_config` résolue et `set_widescreen(widescreen)` (ordre
-     inverse ou re-application), avant la boucle de frames.
-5. **Nom de clé de porte** : le parseur attend `bg_mode` (erreur
-   `unknown variant bgmode`), alors que l'exemple de `docs/OVERRIDES.md`
-   montre `bgmode`. Documenter/corriger `docs/OVERRIDES.md` (hors
-   périmètre ici ; le profil local utilise `bg_mode`).
+4. **Sélection de scène / entrées dans le CLI (corrigé)** :
+   - `sfcrecomp run --headless --input "boutons:frames ..."` (même parseur
+     que `scan-camera`) applique le masque à `bus.joypad1` frame par frame ;
+     script trop long/invalide ou `--input` hors headless refusés
+     explicitement ; test CLI
+     `run_options_cli::headless_input_script_drives_joypad`.
+   - `--load-state` réapplique la `widescreen_config` résolue (`.bso`) et
+     `--widescreen` après le chargement, en headless et dans
+     `Frontend::run_with_state` ; test CLI
+     `run_options_cli::load_state_reapplies_widescreen_and_bso`
+     (`W64` → 384×224, 4:3 sans `--widescreen` → 256×239).
+5. **Nom de clé de porte (corrigé)** : `docs/OVERRIDES.md` documente la clé
+   canonique `bg_mode` ; l'alias historique `bgmode` est accepté à la lecture
+   (sérialisation en `bg_mode`) et testé. Le profil local peut utiliser
+   `bg_mode`.
 6. **Limites du hook `range_wide`** : seules les 13 boîtes de
    `ActorInRange` 8 octets sont élargies (axe X seul) ; les routines
    `ActorInRangeX/Y` et les tests directs par kind ne sont pas compilés ou

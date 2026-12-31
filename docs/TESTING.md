@@ -551,6 +551,15 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   `SFCRECOMP_SHADER`, clé `shader=` de `settings.conf` ; 6 tests unitaires
   parseur/tailles ; validation locale crt-royal externe (12 passes) et smoke
   offscreen/dummy/SDL. Détails dans `docs/UI.md` et `docs/TESTING.md`.
+- **Suivi M5-C4 CLI/frontend (2027-01-01)** : `run --headless --input`
+  (même parseur `camera::parse_input_script` que `scan-camera`, application
+  `bus.joypad1` par frame, script trop long/invalide et `--input` fenêtré
+  refusés) ; réapplication du `.bso` + `--widescreen` après `--load-state`
+  en headless et dans `Frontend::run_with_state` ; alias de porte `bgmode` →
+  canonique `bg_mode` (sérialisation `bg_mode`, doc OVERRIDES/PATTERNS
+  corrigée). Tests CLI d'intégration `run_options_cli::headless_input_script_drives_joypad`
+  et `load_state_reapplies_widescreen_and_bso` (ROM synthétique pilotée par B,
+  état 4:3 repris en wide W64 → 384×224), test unitaire alias de porte.
 - **UI — refonte maquettes (2026-12-31)** : bibliothèque + inspecteur C11
   (badges C11/BSO/région, lignes Mapping/Checksum/Taille/Région/BSO/Patch/
   Statut AOT), overlay F1 en jeu à 5 onglets (Vidéo/Entrées/Audio/

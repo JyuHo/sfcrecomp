@@ -153,6 +153,11 @@ sfcrecomp run --headless --frames 60 --load-state avant_boss.state --hash-frames
 - `--save-state FILE` écrit un snapshot à la fin de l'exécution (les dossiers
   parents sont créés ; le CLI headless crée le fichier de façon atomique côté
   GUI pour les slots).
+- Lors d'une reprise avec `--bso`/`--widescreen` (CLI headless et
+  `Frontend::run_with_state`), la configuration widescreen courante est
+  réappliquée après `load_state` : le snapshot restaure l'état PPU mais ne
+  fige pas le mode 4:3/16:9 ni la largeur du `.bso` (test CLI
+  `run_options_cli::load_state_reapplies_widescreen_and_bso`).
 - En mode fenêtré, `--load-state` est chargé après le reset par
   `Frontend::run_with_state` et `--save-state` est écrit à la sortie.
 - Un fichier corrompu, tronqué, d'une autre ROM ou d'une autre région est
