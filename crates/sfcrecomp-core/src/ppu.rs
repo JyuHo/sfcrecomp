@@ -7,17 +7,35 @@
 //! dots actifs et `prepare_line` au début de chaque ligne visible.
 
 use crate::Region;
-use crate::widescreen::{WidescreenConfig, WsMode};
+use crate::widescreen::{WidescreenConfig, WsMode, WsObj};
 
 /// Marge horizontale (en dots basse résolution) ajoutée de chaque côté en mode
 /// 16:9 : 256 + 2×48 = 352 dots, soit 16:9 étiré avec le PAR SNES (référence
 /// SNESLab/bsnes-hd : 352×224, 48 colonnes ajoutées de chaque côté). En
 /// hi-res, chaque dot produit 2 pixels : 512 + 4×48 = 704 pixels.
 pub const WIDESCREEN_MARGIN: usize = 48;
+/// Marge horizontale maximale supportée par les buffers widescreen (M5-A2 :
+/// 512×224, 8:3, soit 128 colonnes de chaque côté).
+pub const WIDESCREEN_MAX_MARGIN: usize = 128;
+/// Décalage d'indexation des buffers sprite étendus : un dot virtuel
+/// `x ∈ [-128, 384)` est stocké à l'indice `x + SPRITE_X_OFFSET`.
+const SPRITE_X_OFFSET: usize = WIDESCREEN_MAX_MARGIN;
+/// Largeur des buffers sprite étendus (zone visible maximale : 512 dots).
+const SPRITE_BUF_W: usize = 256 + 2 * WIDESCREEN_MAX_MARGIN;
 /// Capacité maximale des framebuffers (hi-res élargi).
 const FB_MAX_W: usize = 512 + WIDESCREEN_MARGIN * 4;
 const FB_MAX_H: usize = 478;
 const FB_MAX_BYTES: usize = FB_MAX_W * FB_MAX_H * 3;
+
+/// Politique d'affichage des sprites pour la trame courante (M5-A3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpriteWindow {
+    /// 4:3 natif (marge nulle) : décodage signé historique et zone [0, 256).
+    Native,
+    /// Widescreen : décodage anneau 9 bits façon bsnes-hd ; `margin` est la
+    /// marge horizontale de la trame (≤ [`WIDESCREEN_MAX_MARGIN`]).
+    Wide { mode: WsObj, margin: i32 },
+}
 
 #[derive(Debug, Clone, Copy, Default)]
 struct LayerPixel {
@@ -146,12 +164,14 @@ pub struct Ppu {
     sprite_indexes: [u8; 32],
     sprite_count: u8,
     sprite_tile_count: u8,
-    sprite_priority_copy: [u8; 256],
-    sprite_colors_copy: [u8; 256],
-    sprite_palette_copy: [u8; 256],
-    sprite_priority: [u8; 256],
-    sprite_colors: [u8; 256],
-    sprite_palette: [u8; 256],
+    /// Buffers sprite étendus à la zone visible widescreen maximale :
+    /// indexés par `x + SPRITE_X_OFFSET` pour `x ∈ [-128, 384)`.
+    sprite_priority_copy: [u8; SPRITE_BUF_W],
+    sprite_colors_copy: [u8; SPRITE_BUF_W],
+    sprite_palette_copy: [u8; SPRITE_BUF_W],
+    sprite_priority: [u8; SPRITE_BUF_W],
+    sprite_colors: [u8; SPRITE_BUF_W],
+    sprite_palette: [u8; SPRITE_BUF_W],
 
     // Framebuffer RGB24.
     fb: Vec<u8>,
@@ -270,12 +290,12 @@ impl Ppu {
             sprite_indexes: [0xFF; 32],
             sprite_count: 0,
             sprite_tile_count: 0,
-            sprite_priority_copy: [0xFF; 256],
-            sprite_colors_copy: [0; 256],
-            sprite_palette_copy: [0; 256],
-            sprite_priority: [0xFF; 256],
-            sprite_colors: [0; 256],
-            sprite_palette: [0; 256],
+            sprite_priority_copy: [0xFF; SPRITE_BUF_W],
+            sprite_colors_copy: [0; SPRITE_BUF_W],
+            sprite_palette_copy: [0; SPRITE_BUF_W],
+            sprite_priority: [0xFF; SPRITE_BUF_W],
+            sprite_colors: [0; SPRITE_BUF_W],
+            sprite_palette: [0; SPRITE_BUF_W],
             fb: vec![0u8; FB_MAX_BYTES],
             fb_backup: vec![0u8; FB_MAX_BYTES],
             width: 256,
@@ -408,12 +428,12 @@ impl Ppu {
         self.sprite_indexes = [0xFF; 32];
         self.sprite_count = 0;
         self.sprite_tile_count = 0;
-        self.sprite_priority_copy = [0xFF; 256];
-        self.sprite_colors_copy = [0; 256];
-        self.sprite_palette_copy = [0; 256];
-        self.sprite_priority = [0xFF; 256];
-        self.sprite_colors = [0; 256];
-        self.sprite_palette = [0; 256];
+        self.sprite_priority_copy = [0xFF; SPRITE_BUF_W];
+        self.sprite_colors_copy = [0; SPRITE_BUF_W];
+        self.sprite_palette_copy = [0; SPRITE_BUF_W];
+        self.sprite_priority = [0xFF; SPRITE_BUF_W];
+        self.sprite_colors = [0; SPRITE_BUF_W];
+        self.sprite_palette = [0; SPRITE_BUF_W];
         self.fb.fill(0);
         self.fb_backup.fill(0);
         self.overscan_frame = false;
@@ -948,17 +968,67 @@ impl Ppu {
 
     // ------------------------------------------ pipeline sprites (Mesen)
 
+    /// Politique sprite de la trame courante (M5-A3).
+    ///
+    /// En 4:3 natif (marge nulle) : [`SpriteWindow::Native`] (comportement
+    /// Mesen inchangé). En widescreen : clé `s` du `.bso`, sauf en mode
+    /// `Mode 7` où une scène non-Mode 7 reste clippée à la zone native
+    /// (parité bsnes-hd : `wsOverride()` force `wsobj = 3` = clip).
+    fn sprite_window(&self) -> SpriteWindow {
+        if self.frame_margin == 0 {
+            return SpriteWindow::Native;
+        }
+        let margin = self.frame_margin.min(WIDESCREEN_MAX_MARGIN) as i32;
+        let mode = match self.widescreen_config.mode {
+            WsMode::None => return SpriteWindow::Native,
+            WsMode::Mode7 if (self.bgmode & 7) != 7 => WsObj::Clip,
+            _ => self.widescreen_config.sprites,
+        };
+        SpriteWindow::Wide { mode, margin }
+    }
+
+    /// Décode la coordonnée X OAM (9 bits : `high` = bit 8, `low` = octet) en
+    /// coordonnée écran.
+    ///
+    /// - 4:3 natif : interprétation signée historique (bit 8 = signe, cas
+    ///   particulier `-256`), strictement inchangée pour la parité Mesen ;
+    /// - widescreen : anneau 9 bits façon bsnes-hd dimensionné pour la marge
+    ///   max 128 : `0..=383` restent positifs (dont `256..=383` = marge droite)
+    ///   et `384..=511` deviennent `-128..=-1` (marge gauche).
+    fn decode_oam_x(high: bool, low: u8, wide: bool) -> i16 {
+        if wide {
+            let raw = (u16::from(high) << 8) | u16::from(low);
+            if raw >= 384 {
+                raw as i16 - 512
+            } else {
+                raw as i16
+            }
+        } else if high {
+            (low as i16) | (0xFF00u16 as i16)
+        } else {
+            low as i16
+        }
+    }
+
+    /// Bornes horizontales `[left, right)` des pixels sprite écrits dans les
+    /// buffers pour la trame courante.
+    fn sprite_draw_bounds(&self) -> (i32, i32) {
+        match self.sprite_window() {
+            SpriteWindow::Native => (0, 256),
+            SpriteWindow::Wide { mode, margin } => match mode {
+                WsObj::Clip => (0, 256),
+                WsObj::Safe | WsObj::Unsafe => (-margin, 256 + margin),
+            },
+        }
+    }
+
     fn fetch_sprite_position(&mut self, sprite_index: u8) {
         const OAM_WIDTH: [u8; 16] = [8, 8, 8, 16, 16, 32, 16, 16, 16, 32, 64, 32, 64, 64, 32, 32];
         const OAM_HEIGHT: [u8; 16] = [8, 8, 8, 16, 16, 32, 32, 32, 16, 32, 64, 32, 64, 64, 64, 32];
         let idx = sprite_index as usize;
         let high = self.oam[0x200 | (idx >> 2)] >> ((idx << 1) & 0x06);
-        let x_raw = self.oam[idx << 2] as i16;
-        self.current_sprite.x = if high & 1 != 0 {
-            x_raw | 0xFF00u16 as i16
-        } else {
-            x_raw
-        };
+        self.current_sprite.x =
+            Self::decode_oam_x(high & 1 != 0, self.oam[idx << 2], self.frame_margin > 0);
         self.current_sprite.y = self.oam[(idx << 2) + 1];
         let mode = ((self.obsel >> 5) & 7) | ((high & 0x02) << 2);
         self.current_sprite.width = OAM_WIDTH[mode as usize];
@@ -966,8 +1036,21 @@ impl Ppu {
         if sprite_index != self.current_sprite.index {
             self.current_sprite.index = sprite_index;
             let mut col = (self.current_sprite.width / 8) as i8;
-            if self.current_sprite.x <= -8 && self.current_sprite.x != -256 {
-                col = col.wrapping_add((self.current_sprite.x / 8) as i8);
+            match self.sprite_window() {
+                SpriteWindow::Native => {
+                    // Interprétation Mesen historique (4:3), cas -256 inclus.
+                    if self.current_sprite.x <= -8 && self.current_sprite.x != -256 {
+                        col = col.wrapping_add((self.current_sprite.x / 8) as i8);
+                    }
+                }
+                SpriteWindow::Wide { .. } => {
+                    let (left, _) = self.sprite_draw_bounds();
+                    let x = i32::from(self.current_sprite.x);
+                    if x < left {
+                        // Tuiles de tête entièrement à gauche de la zone visible.
+                        col = col.wrapping_sub(((left - x) / 8) as i8);
+                    }
+                }
             }
             self.current_sprite.column_offset = col;
         }
@@ -1023,15 +1106,27 @@ impl Ppu {
             .wrapping_add(if use_second_table { oam_offset } else { 0 });
         self.current_sprite.fetch_address = tile_start.wrapping_add(y_offset) & 0x7FFF;
 
-        let x = if self.current_sprite.x == -256 {
-            0
-        } else {
-            self.current_sprite.x
+        let (x, right_bound) = match self.sprite_window() {
+            SpriteWindow::Native => (
+                if self.current_sprite.x == -256 {
+                    0
+                } else {
+                    self.current_sprite.x
+                },
+                256,
+            ),
+            SpriteWindow::Wide { mode, margin } => (
+                self.current_sprite.x,
+                match mode {
+                    WsObj::Clip => 256,
+                    WsObj::Safe | WsObj::Unsafe => 256 + margin,
+                },
+            ),
         };
         let end_tile_x = x as i32 + ((column_count - col_off_signed - 1) << 3) + 8;
         self.current_sprite.draw_x =
             self.current_sprite.x + (((column_count - col_off_signed - 1) << 3) as i16);
-        if self.current_sprite.column_offset == 0 || end_tile_x >= 256 {
+        if self.current_sprite.column_offset == 0 || end_tile_x >= right_bound {
             if self.sprite_count > 0 {
                 self.sprite_count -= 1;
             }
@@ -1052,9 +1147,10 @@ impl Ppu {
                 0,
                 0,
             ];
+            let (left, right) = self.sprite_draw_bounds();
             for x in 0..8i32 {
                 let px = x_pos + x;
-                if !(0..256).contains(&px) {
+                if px < left || px >= right {
                     continue;
                 }
                 let x_offset = if self.current_sprite.horizontal_mirror {
@@ -1064,9 +1160,10 @@ impl Ppu {
                 };
                 let color = tile_pixel_color(4, &chr_data, (7 - x_offset) as u32);
                 if color != 0 {
-                    self.sprite_colors_copy[px as usize] = color;
-                    self.sprite_priority_copy[px as usize] = self.current_sprite.priority;
-                    self.sprite_palette_copy[px as usize] = self.current_sprite.palette;
+                    let i = (px + SPRITE_X_OFFSET as i32) as usize;
+                    self.sprite_colors_copy[i] = color;
+                    self.sprite_priority_copy[i] = self.current_sprite.priority;
+                    self.sprite_palette_copy[i] = self.current_sprite.palette;
                 }
             }
         }
@@ -1089,7 +1186,21 @@ impl Ppu {
         for i in start..=end {
             if i & 1 != 0 {
                 let sp = &self.current_sprite;
-                let visible_x = sp.x == -256 || (sp.x + sp.width as i16 > 0 && sp.x <= 255);
+                let visible_x = match self.sprite_window() {
+                    SpriteWindow::Native => {
+                        sp.x == -256 || (sp.x + sp.width as i16 > 0 && sp.x <= 255)
+                    }
+                    SpriteWindow::Wide { mode, margin } => {
+                        let x = i32::from(sp.x);
+                        let w = i32::from(sp.width);
+                        match mode {
+                            // safe/clip : le sprite doit intersecter la zone native.
+                            WsObj::Safe | WsObj::Clip => x + w > 0 && x < 256,
+                            // unsafe : tout sprite intersectant la zone visible étendue.
+                            WsObj::Unsafe => x + w > -margin && x < 256 + margin,
+                        }
+                    }
+                };
                 let end_y = sp.y as u16
                     + if interlace {
                         (sp.height >> 1) as u16
@@ -1567,14 +1678,14 @@ impl Ppu {
         self.line_drawn = 0;
         self.m7_h_latch = self.m7hofs;
         self.m7_v_latch = self.m7vofs;
-        self.sprite_row[..256].fill(0);
-        for px in 0..256 {
-            let prio = self.sprite_priority[px];
+        self.sprite_row[..SPRITE_BUF_W].fill(0);
+        for i in 0..SPRITE_BUF_W {
+            let prio = self.sprite_priority[i];
             if prio < 4 {
-                let color = self.sprite_colors[px] & 0x0F;
+                let color = self.sprite_colors[i] & 0x0F;
                 if color != 0 {
-                    let palette = self.sprite_palette[px] & 7;
-                    self.sprite_row[px] =
+                    let palette = self.sprite_palette[i] & 7;
+                    self.sprite_row[i] =
                         color as u16 | ((palette as u16) << 4) | ((prio as u16) << 7);
                 }
             }
@@ -2035,16 +2146,29 @@ impl Ppu {
         self.window_mask(x, group, logic)
     }
 
+    /// Pixel OBJ du dot natif `x ∈ [0, 256)`.
     fn sprite_pixel_at(&self, x: usize) -> Option<LayerPixel> {
-        let packed = *self.sprite_row.get(x)?;
+        self.sprite_pixel_at_virtual(x as i32)
+    }
+
+    /// Pixel OBJ d'un dot virtuel widescreen (`x ∈ [-128, 384)`) :
+    /// `sprite_row` est indexé avec [`SPRITE_X_OFFSET`]. En 4:3, seuls les
+    /// indices natifs `[128, 384)` sont alimentés, ce qui reproduit
+    /// exactement l'ancien buffer de 256 px.
+    fn sprite_pixel_at_virtual(&self, x: i32) -> Option<LayerPixel> {
+        let idx = x + SPRITE_X_OFFSET as i32;
+        if idx < 0 || idx >= SPRITE_BUF_W as i32 {
+            return None;
+        }
+        let packed = self.sprite_row[idx as usize];
         if packed == 0 {
             return None;
         }
         let color = (packed & 0x0F) as u8;
         let palette = ((packed >> 4) & 7) as u8;
         let prio = ((packed >> 7) & 3) as u8;
-        let idx = 128 + palette as usize * 16 + color as usize;
-        let (r, g, b) = self.cgram_rgb(idx as u8);
+        let cidx = 128 + palette as usize * 16 + color as usize;
+        let (r, g, b) = self.cgram_rgb(cidx as u8);
         Some(LayerPixel {
             r,
             g,
@@ -2552,6 +2676,23 @@ impl Ppu {
                 }
             }
         }
+        if (self.tm | self.ts) & 0x10 != 0 {
+            if let Some(px) = self.sprite_pixel_at_virtual(x) {
+                let win = self.layer_win_mask(4, win_x);
+                if self.tm & 0x10 != 0
+                    && (self.tmw & 0x10 == 0 || !win)
+                    && main.is_none_or(|c| px.rank > c.rank)
+                {
+                    main = Some(px);
+                }
+                if self.ts & 0x10 != 0
+                    && (self.tsw & 0x10 == 0 || !win)
+                    && sub.is_none_or(|c| px.rank > c.rank)
+                {
+                    sub = Some(px);
+                }
+            }
+        }
         (main, sub)
     }
 
@@ -2563,6 +2704,11 @@ impl Ppu {
             }
             *sample = self.sample_bg_wide(layer, x, row_active);
         }
+        let sprite_sample = if (self.tm | self.ts) & 0x10 != 0 {
+            self.sprite_pixel_at_virtual(x)
+        } else {
+            None
+        };
         let win_x = Self::wide_window_x(x);
         let mut main: Option<LayerPixel> = None;
         let mut sub: Option<LayerPixel> = None;
@@ -2581,6 +2727,21 @@ impl Ppu {
                 {
                     sub = Some(px);
                 }
+            }
+        }
+        if let Some(px) = sprite_sample {
+            let win = self.layer_win_mask(4, win_x);
+            if self.tm & 0x10 != 0
+                && (self.tmw & 0x10 == 0 || !win)
+                && main.is_none_or(|m| px.rank > m.rank)
+            {
+                main = Some(px);
+            }
+            if self.ts & 0x10 != 0
+                && (self.tsw & 0x10 == 0 || !win)
+                && sub.is_none_or(|m| px.rank > m.rank)
+            {
+                sub = Some(px);
             }
         }
         let backdrop = LayerPixel {
@@ -3119,7 +3280,309 @@ fn tile_pixel_color(bpp: u8, chr_data: &[u16; 4], shift: u32) -> u8 {
 mod tests {
     use super::*;
     use crate::Region;
-    use crate::widescreen::{WidescreenConfig, WsMode};
+    use crate::widescreen::{WidescreenConfig, WsMode, WsObj};
+
+    /// Scène synthétique sprite : backdrop bleu, tuile 0 pleine couleur 1
+    /// (rouge en palette 0, vert en palette 1), OBJ seuls, luminosité max.
+    fn sprite_scene(mode: WsMode, sprites: WsObj) -> Ppu {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 1;
+        ppu.obsel = 0;
+        ppu.tm = 0x10; // OBJ seulement
+        ppu.inidisp = 0x0F;
+        ppu.cgram[0] = 0x7C00; // backdrop bleu (5 bits)
+        ppu.cgram[128 + 1] = 0x001F; // palette 0, couleur 1 : rouge
+        ppu.cgram[128 + 16 + 1] = 0x03E0; // palette 1, couleur 1 : vert
+        ppu.cgram[128 + 64 + 1] = 0x03FF; // palette 4, couleur 1 : cyan
+        ppu.vram[0] = 0x00FF; // tuile 0 : plan 0 plein sur 8 px
+        ppu.vram[8] = 0;
+        // Parquer les 128 entrées OAM hors écran (y = 240) pour que seuls les
+        // sprites placés par le test existent.
+        for i in 0..128 {
+            ppu.oam[i * 4 + 1] = 0xF0;
+        }
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode,
+            sprites,
+            ..WidescreenConfig::default()
+        });
+        ppu.set_widescreen(true);
+        ppu
+    }
+
+    /// Place un sprite 8×8 (tuile 0, priorité 3) à la position X OAM 9 bits
+    /// `x9`, palette `palette` (bits 1–3 des flags), sur la ligne y.
+    fn place_sprite(ppu: &mut Ppu, index: usize, x9: u16, palette: u8) {
+        let base = index * 4;
+        ppu.oam[base] = (x9 & 0xFF) as u8;
+        ppu.oam[base + 1] = 0;
+        ppu.oam[base + 2] = 0;
+        ppu.oam[base + 3] = (palette << 1) | 0x30;
+        if x9 & 0x100 != 0 {
+            ppu.oam[0x200 + (index >> 2)] |= 1 << ((index & 3) * 2);
+        }
+    }
+
+    /// Exécute évaluation + fetch + rendu complet de la ligne 0 et renvoie
+    /// les pixels RGB de la ligne produite (largeur = `ppu.width`).
+    fn render_sprite_line(ppu: &mut Ppu) -> Vec<(u8, u8, u8)> {
+        ppu.begin_frame(224, false);
+        ppu.cur_scanline = 0;
+        ppu.oamadd_h = 0;
+        ppu.oam_internal = 0;
+        ppu.line_tick(0, 340);
+        ppu.finish_scanline(0);
+        ppu.prepare_line(1, 0);
+        for x in 0..256 {
+            ppu.render_pixel(x, 0);
+        }
+        let row = ppu.row_offset;
+        let w = ppu.width;
+        (0..w)
+            .map(|col| {
+                let off = (row * w + col) * 3;
+                (ppu.fb[off], ppu.fb[off + 1], ppu.fb[off + 2])
+            })
+            .collect()
+    }
+
+    const RED: (u8, u8, u8) = (0xFF, 0x00, 0x00);
+    const GREEN: (u8, u8, u8) = (0x00, 0xFF, 0x00);
+    const BLUE: (u8, u8, u8) = (0x00, 0x00, 0xFF);
+
+    #[test]
+    fn decode_oam_x_widescreen_ring_and_native_signed() {
+        // Widescreen : 0..383 positifs, 384..511 -> -128..-1.
+        for ranked in [(true, 0u8, 256i16), (true, 47, 303), (false, 200, 200)] {
+            assert_eq!(super::Ppu::decode_oam_x(ranked.0, ranked.1, true), ranked.2);
+        }
+        for ranged in [(true, 128u8, -128i16), (true, 160, -96), (true, 255, -1)] {
+            assert_eq!(super::Ppu::decode_oam_x(ranged.0, ranged.1, true), ranged.2);
+        }
+        assert_eq!(super::Ppu::decode_oam_x(true, 127, true), 383);
+        // Natif : interprétation signée historique (parité Mesen).
+        assert_eq!(super::Ppu::decode_oam_x(true, 0, false), -256);
+        assert_eq!(super::Ppu::decode_oam_x(true, 128, false), -128);
+        assert_eq!(super::Ppu::decode_oam_x(true, 255, false), -1);
+        assert_eq!(super::Ppu::decode_oam_x(false, 200, false), 200);
+    }
+
+    /// Vérifie que `row[range]` vaut `expected` (indices de ligne écran).
+    fn assert_span(
+        row: &[(u8, u8, u8)],
+        range: std::ops::Range<usize>,
+        expected: (u8, u8, u8),
+        what: &str,
+    ) {
+        for (i, &px) in row.iter().enumerate().take(range.end).skip(range.start) {
+            assert_eq!(px, expected, "{what} x={i}");
+        }
+    }
+
+    /// Vérifie que toute la ligne vaut `expected`.
+    fn assert_all(row: &[(u8, u8, u8)], expected: (u8, u8, u8), what: &str) {
+        for (i, &px) in row.iter().enumerate() {
+            assert_eq!(px, expected, "{what} x={i}");
+        }
+    }
+
+    #[test]
+    fn safe_sprite_overflows_from_native_into_right_margin() {
+        // Sprite à x=252 (252..259) : safe le garde car il intersecte la
+        // zone native, et ses pixels débordent dans la marge droite (marge 48,
+        // dot virtuel 256..259 -> index 48+256.. dans la ligne de 352 px).
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Safe);
+        place_sprite(&mut ppu, 0, 252, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_eq!(row.len(), 352);
+        assert_span(&row, 48 + 252..48 + 260, RED, "safe débord");
+        assert_eq!(row[48 + 251], BLUE);
+        assert_eq!(row[48 + 260], BLUE);
+    }
+
+    #[test]
+    fn safe_sprite_entirely_in_margin_is_absent_unsafe_present() {
+        // Sprite à x=260..267 (entièrement dans la marge droite).
+        let mut safe = sprite_scene(WsMode::All, WsObj::Safe);
+        place_sprite(&mut safe, 0, 260, 0);
+        let row = render_sprite_line(&mut safe);
+        assert_all(&row, BLUE, "safe");
+
+        let mut unsafe_ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        place_sprite(&mut unsafe_ppu, 0, 260, 0);
+        let row = render_sprite_line(&mut unsafe_ppu);
+        assert_span(&row, 48 + 260..48 + 268, RED, "unsafe");
+        assert_eq!(row[48 + 259], BLUE);
+        assert_eq!(row[48 + 268], BLUE);
+    }
+
+    #[test]
+    fn unsafe_sprite_in_left_margin_and_safe_absent() {
+        // x9=384 -> x=-128 (marge gauche max) ; x9=504 -> x=-8 (8..-1).
+        let mut safe = sprite_scene(WsMode::All, WsObj::Safe);
+        place_sprite(&mut safe, 0, 504, 0);
+        let row = render_sprite_line(&mut safe);
+        assert_all(&row, BLUE, "safe");
+
+        let mut unsafe_ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        place_sprite(&mut unsafe_ppu, 0, 504, 0);
+        let row = render_sprite_line(&mut unsafe_ppu);
+        // Dot virtuel -8..-1 -> index de ligne 48-8 .. 47.
+        assert_span(&row, 40..48, RED, "unsafe gauche");
+        assert_eq!(row[39], BLUE);
+        assert_eq!(row[48], BLUE);
+
+        // Mapping gauche x9=416 -> -96 : entièrement hors zone visible (marge 48).
+        let mut far = sprite_scene(WsMode::All, WsObj::Unsafe);
+        place_sprite(&mut far, 0, 416, 0);
+        let row = render_sprite_line(&mut far);
+        assert_all(&row, BLUE, "hors zone");
+    }
+
+    #[test]
+    fn unsafe_sprite_straddling_left_native_edge() {
+        // x9=508 -> x=-4 : pixels -4..3 ; unsafe déborde à gauche, clip coupe.
+        let mut unsafe_ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        place_sprite(&mut unsafe_ppu, 0, 508, 0);
+        let row = render_sprite_line(&mut unsafe_ppu);
+        assert_span(&row, 44..52, RED, "unsafe chevauche");
+        assert_eq!(row[43], BLUE);
+        assert_eq!(row[52], BLUE);
+
+        let mut clip = sprite_scene(WsMode::All, WsObj::Clip);
+        place_sprite(&mut clip, 0, 508, 0);
+        let row = render_sprite_line(&mut clip);
+        assert_span(&row, 48..52, RED, "clip");
+        assert_span(&row, 44..48, BLUE, "clip gauche");
+    }
+
+    #[test]
+    fn clip_cuts_sprite_at_native_bounds() {
+        // Sprite 252..259 : clip ne rend que 252..255, pas la marge.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Clip);
+        place_sprite(&mut ppu, 0, 252, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_span(&row, 48 + 252..48 + 256, RED, "clip centre");
+        assert_span(&row, 48 + 256..48 + 260, BLUE, "clip marge");
+        // Sprite entièrement en marge : absent en clip.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Clip);
+        place_sprite(&mut ppu, 0, 260, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_all(&row, BLUE, "clip entièrement marge");
+    }
+
+    #[test]
+    fn mode7_default_clips_sprites_outside_mode7_scenes() {
+        // Mode par défaut (Mode 7) : une scène Mode 1 n'étend pas les sprites
+        // (clip implicite façon bsnes-hd wsOverride -> wsobj 3).
+        let mut ppu = sprite_scene(WsMode::Mode7, WsObj::Safe);
+        ppu.bgmode = 1;
+        place_sprite(&mut ppu, 0, 252, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_span(&row, 48 + 252..48 + 256, RED, "centre");
+        assert_span(
+            &row,
+            48 + 256..48 + 260,
+            BLUE,
+            "marge non étirée hors Mode 7",
+        );
+        // En scène Mode 7 (bgmode=7), safe déborde dans la marge droite.
+        let mut ppu = sprite_scene(WsMode::Mode7, WsObj::Safe);
+        ppu.bgmode = 7;
+        place_sprite(&mut ppu, 0, 252, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_span(&row, 48 + 252..48 + 260, RED, "Mode 7");
+    }
+
+    #[test]
+    fn sprite_priority_palette_and_color_math_in_margin() {
+        // Deux sprites superposés en marge droite (x=260) : l'index OAM le plus
+        // petit gagne, avec sa palette.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        place_sprite(&mut ppu, 0, 260, 0); // rouge
+        place_sprite(&mut ppu, 1, 260, 1); // vert, écrasé par le sprite 0
+        let row = render_sprite_line(&mut ppu);
+        assert_span(&row, 48 + 260..48 + 268, RED, "priorité OAM");
+        // Sprite seul en palette 1 -> vert.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        place_sprite(&mut ppu, 1, 260, 1);
+        let row = render_sprite_line(&mut ppu);
+        assert_span(&row, 48 + 260..48 + 268, GREEN, "palette");
+
+        // Color math OBJ : palette >= 4 active (0x10), ajout de COLDATA rouge 8.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        ppu.cgram[128 + 64 + 1] = 0x0010; // rouge 5 bits = 16
+        ppu.cgadsub = 0x10; // math activé pour OBJ, addition, sans halve
+        ppu.cgwsel = 0;
+        ppu.coldata = [8, 0, 0];
+        place_sprite(&mut ppu, 0, 260, 4);
+        let row = render_sprite_line(&mut ppu);
+        // (16 + 8) = 24 -> scale_channel(24, 15) = 24<<3 | 24>>2 = 198.
+        assert_span(&row, 48 + 260..48 + 268, (198, 0, 0), "color math");
+    }
+
+    #[test]
+    fn sprite_scanline_limit_is_32_including_margins() {
+        // 32 sprites en marge (rouge, x=260) + un 33e à x=290 (vert) : le 33e
+        // est ignoré (limite 32/scanline), range_over est armé.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        for i in 0..32 {
+            place_sprite(&mut ppu, i, 260, 0);
+        }
+        place_sprite(&mut ppu, 32, 290, 1);
+        assert_eq!(ppu.oam[32 * 4], 34); // low byte de 290
+        let row = render_sprite_line(&mut ppu);
+        assert_span(&row, 48 + 260..48 + 268, RED, "32 sprites");
+        assert_span(&row, 48 + 290..48 + 298, BLUE, "33e sprite ignoré");
+        assert!(ppu.range_over, "range_over doit être armé");
+    }
+
+    #[test]
+    fn hires_mode5_sprites_in_right_margin() {
+        // Mode 5 (hi-res 512 dots, 704 px en 16:9) : un sprite à x=252 déborde
+        // en marge droite (dots 256..259). Chaque dot hi-res produit deux
+        // pixels : sous-écran (pair) puis écran principal (impair) ; l'OBJ
+        // actif (tm=0x10) n'alimente que le principal.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Safe);
+        ppu.bgmode = 5;
+        place_sprite(&mut ppu, 0, 252, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_eq!(row.len(), 704);
+        let start = 252 * 2 + 96;
+        let end = 260 * 2 + 96;
+        for (i, pair) in row[start..end].chunks(2).enumerate() {
+            assert_eq!(pair[0], BLUE, "sous-écran dot {}", 252 + i);
+            assert_eq!(pair[1], RED, "principal dot {}", 252 + i);
+        }
+        assert_eq!(row[251 * 2 + 97], BLUE);
+        assert_eq!(row[260 * 2 + 97], BLUE);
+    }
+
+    #[test]
+    fn native_4_3_sprite_behaviour_is_unchanged() {
+        // Marge nulle : décodage signé historique, aucun pixel dans les buffers
+        // étendus.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        ppu.set_widescreen(false);
+        // x9=508 -> décodage signé -4 : pixels 0..3 rendus dans la zone native.
+        place_sprite(&mut ppu, 0, 508, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_eq!(row.len(), 256);
+        assert_span(&row, 0..4, RED, "natif");
+        assert_eq!(row[4], BLUE);
+        // x9=504 -> -8 : entièrement hors écran à gauche, rien de rendu.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        ppu.set_widescreen(false);
+        place_sprite(&mut ppu, 0, 504, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_all(&row, BLUE, "natif hors écran");
+        // Cas historique x9=256 (-256) : toujours traité comme avant.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        ppu.set_widescreen(false);
+        place_sprite(&mut ppu, 0, 256, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_all(&row, BLUE, "quirk -256 natif");
+    }
 
     #[test]
     fn brightness_calibration_matches_mesen() {
