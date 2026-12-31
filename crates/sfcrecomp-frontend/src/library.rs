@@ -461,7 +461,8 @@ impl Frontend {
     }
 
     fn ui_text_small(&self, s: i32, style: i32, text: &str, x: i32, y: i32, rgb: (u8, u8, u8)) {
-        let scale = if style >= 5 { s } else { (s / 2).max(1) };
+        let _ = style;
+        let scale = s.max(1);
         let x_px = (x * s) as f32;
         let y_px = (y * s) as f32;
         let clean = ascii_display(text);
@@ -579,15 +580,8 @@ impl Frontend {
         self.ui_text(s, 2, "SFCRecomp", 6, 5, gold);
         self.ui_text_small(s, 5, "BIBLIOTHEQUE", 62, 5, muted);
         let total = format!("{} ROMS", state.entries.len());
-        let tw = super::text_width(&ascii_display(&total), (s / 2).max(1));
-        let total_scale = (s / 2).max(1);
-        self.draw_text(
-            &ascii_display(&total),
-            ww - tw - 6 * s,
-            7 * s,
-            total_scale,
-            muted,
-        );
+        let tw = super::text_width(&ascii_display(&total), s);
+        self.draw_text(&ascii_display(&total), ww - tw - 6 * s, 5 * s, s, muted);
 
         if state.view == LibView::Settings {
             self.draw_settings_page(state, s, lw, lh, panel, panel2, text, muted, accent, gold);
@@ -630,13 +624,13 @@ impl Frontend {
             }
             self.ui_text_small(s, 1, label, 9, y, if selected { gold } else { text });
             let c = format!("{count}");
-            let cw = super::text_width(&c, 1);
-            let cscale = (s / 2).max(1);
-            self.draw_text(
+            let cw_virtual = c.chars().count() as i32 * 6;
+            self.ui_text_small(
+                s,
+                1,
                 &c,
-                (sb_w - 8 - cw) * s,
-                y * s,
-                cscale,
+                sb_w - 8 - cw_virtual,
+                y,
                 if selected { gold } else { muted },
             );
             state.hit_sidebar.push((4, y - 2, sb_w - 4, y + 12, i));
@@ -729,6 +723,7 @@ impl Frontend {
                 );
             }
             let meta = format!("{}  {}", entry.region, format_size(entry.size));
+            let meta: String = meta.chars().take(title_chars).collect();
             self.ui_text_small(s, 1, &meta, x + 4, cy + card_h - 12, muted);
             if state
                 .prefs
@@ -774,7 +769,7 @@ impl Frontend {
         if !state.status.is_empty() {
             let msg: String = ascii_display(&state.status)
                 .chars()
-                .take(((main_w - 16) / 3) as usize)
+                .take(((main_w - 16) / 6).max(8) as usize)
                 .collect();
             self.ui_text_small(s, 1, &msg, main_x + 4, lh - 36, (255, 130, 120));
         }
@@ -807,14 +802,14 @@ impl Frontend {
             for line in lines {
                 let short: String = line
                     .chars()
-                    .take(((det_w - 16) / 3).max(8) as usize)
+                    .take(((det_w - 16) / 6).max(8) as usize)
                     .collect();
                 self.ui_text_small(s, 1, &short, det_x + 8, ly, muted);
                 ly += 12;
             }
             if let Some(err) = &d.error {
                 self.ui_text_small(s, 1, "ERREUR ROM", det_x + 8, ly + 4, (255, 130, 120));
-                let short: String = ascii_display(err).chars().take(28).collect();
+                let short: String = ascii_display(err).chars().take(25).collect();
                 self.ui_text_small(s, 1, &short, det_x + 8, ly + 16, (255, 130, 120));
             }
             if let Some(e) = state.current_entry() {
@@ -822,7 +817,7 @@ impl Frontend {
                 let tail: String = path_str
                     .chars()
                     .rev()
-                    .take(34)
+                    .take(25)
                     .collect::<String>()
                     .chars()
                     .rev()
@@ -896,13 +891,12 @@ impl Frontend {
                 self.ui_fill(s, px + 6, y - 3, pw - 12, 15, (44, 76, 130), 220);
             }
             self.ui_text_small(s, 1, label, px + 12, y, if selected { gold } else { text });
-            let scale_meta = (s / 2).max(1);
-            let vw_px = super::text_width(&ascii_display(val), scale_meta);
+            let vw_px = super::text_width(&ascii_display(val), s);
             self.draw_text(
                 &ascii_display(val),
                 (px + pw) * s - vw_px - 12 * s,
                 y * s,
-                scale_meta,
+                s,
                 if selected { gold } else { accent },
             );
             y += 24;
