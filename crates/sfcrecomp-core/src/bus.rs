@@ -84,6 +84,7 @@ pub struct Bus {
     pub ppu: Ppu,
     pub wram: Box<[u8; WRAM_SIZE]>,
     pub sram: Vec<u8>,
+    pub sram_dirty: bool,
     pub open_bus: u8,
 
     // I/O divers.
@@ -180,6 +181,7 @@ impl Bus {
             ppu,
             wram: Box::new([0u8; WRAM_SIZE]),
             sram: vec![0u8; sram_size],
+            sram_dirty: false,
             open_bus: 0,
             apu: Apu::new(),
             dma_regs: [0; 0x80],
@@ -256,6 +258,24 @@ impl Bus {
 
     pub fn visible_lines(&self) -> u16 {
         self.frame_visible_lines
+    }
+
+    /// Charge la SRAM depuis un fichier `.srm` (les octets manquants restent à zéro).
+    pub fn load_sram(&mut self, data: &[u8]) {
+        let n = data.len().min(self.sram.len());
+        self.sram[..n].copy_from_slice(&data[..n]);
+        self.sram_dirty = false;
+    }
+
+    pub fn sram(&self) -> &[u8] {
+        &self.sram
+    }
+
+    /// Renvoie vrai si la SRAM a été modifiée depuis le dernier appel.
+    pub fn take_sram_dirty(&mut self) -> bool {
+        let dirty = self.sram_dirty;
+        self.sram_dirty = false;
+        dirty
     }
 
     /// Réinitialise l'état matériel (reset machine), hors carte/SRAM.
@@ -534,7 +554,7 @@ impl Bus {
 
     fn run_apu(&mut self) {
         let master_hz = match self.region {
-            Region::Ntsc => 21_477_272u64,
+            Region::Ntsc => 21_477_270u64,
             Region::Pal => 21_281_370u64,
         };
         // MesenCE (SpcClockSpeedAdjustment par défaut) : 32040 Hz * 32 =
@@ -1119,7 +1139,7 @@ impl Bus {
             0x2140..=0x217F => {
                 let idx = ((addr - 0x2140) & 3) as usize;
                 let master_hz = match self.region {
-                    Region::Ntsc => 21_477_272u128,
+                    Region::Ntsc => 21_477_270u128,
                     Region::Pal => 21_281_370u128,
                 };
                 let scaled = self.master_cycles as u128 * 1_025_280u128;
@@ -1292,12 +1312,18 @@ impl Bus {
                 } else if off < 0x6000 {
                     self.io_write(off, value);
                 } else if let Some(o) = self.cart.sram_offset(bank, off) {
-                    self.sram[o] = value;
+                    if self.sram[o] != value {
+                        self.sram[o] = value;
+                        self.sram_dirty = true;
+                    }
                 }
             }
             0x40..=0x7D | 0xC0..=0xFF => {
                 if let Some(o) = self.cart.sram_offset(bank, off) {
-                    self.sram[o] = value;
+                    if self.sram[o] != value {
+                        self.sram[o] = value;
+                        self.sram_dirty = true;
+                    }
                 }
             }
         }
@@ -1474,9 +1500,25 @@ mod tests {
     fn sram_read_write() {
         let mut bus = Bus::new(test_cart(Mapping::LoRom, 1), Region::Ntsc);
         assert_eq!(bus.sram.len(), 2048);
+        assert!(!bus.take_sram_dirty());
         bus.cpu_write(0x700123, 0x5A);
         assert_eq!(bus.cpu_read(0x700123), 0x5A);
         assert_eq!(bus.cpu_read(0x700923), 0x5A);
+        assert!(bus.take_sram_dirty());
+        assert!(!bus.take_sram_dirty());
+        // Réécrire la même valeur ne salit pas la SRAM.
+        bus.cpu_write(0x400123, 0x5A);
+        assert!(!bus.take_sram_dirty());
+    }
+
+    #[test]
+    fn sram_load_copies_prefix_and_clears_dirty() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 1), Region::Ntsc);
+        bus.sram_dirty = true;
+        bus.load_sram(&[0x11, 0x22, 0x33]);
+        assert_eq!(&bus.sram()[..4], &[0x11, 0x22, 0x33, 0x00]);
+        assert!(!bus.take_sram_dirty());
+        assert!(bus.cart.has_battery());
     }
 
     #[test]

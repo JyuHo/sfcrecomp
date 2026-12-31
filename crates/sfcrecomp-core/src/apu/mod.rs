@@ -1,5 +1,5 @@
 //! APU SNES : S-SMP (SPC700) + ARAM 64 Ko + ports CPU + timers + S-DSP
-//! (génération audio 32 kHz, voir `dsp`).
+//! (génération audio 32 040 Hz, voir `dsp`).
 //!
 //! Le chargement du programme SPC par le protocole IPL est émulé par une
 //! machine à états native (sans embarquer la ROM IPL propriétaire).
@@ -194,18 +194,15 @@ impl SpcTimer {
             rate,
             enabled: false,
             timers_enabled: true,
-            output: 0,
+            // Matériel/Mesen à l'allumage : TnOUT = $F (le reset logiciel
+            // SnesConsole::Reset les remet à 0, mais le power-on non).
+            output: 0x0F,
             stage0: 0,
             stage1: false,
             prev_stage1: false,
             stage2: 0,
             target: 0,
         }
-    }
-
-    fn reset(&mut self) {
-        // Spc::Reset de Mesen ne réinitialise que la sortie du timer.
-        self.output = 0;
     }
 
     fn clock_timer(&mut self) {
@@ -309,7 +306,6 @@ pub struct Apu {
     pub dsp_addr: u8,
     dsp_readonly: bool,
     pub dsp: Dsp,
-    dsp_accum: u32,
     flat_memory_for_test: bool,
     pub aux: [u8; 2],
     timers: [SpcTimer; 3],
@@ -360,7 +356,6 @@ impl Apu {
             dsp_addr: 0,
             dsp_readonly: false,
             dsp: Dsp::new(),
-            dsp_accum: 0,
             flat_memory_for_test: false,
             aux: [0; 2],
             timers: [SpcTimer::new(128), SpcTimer::new(128), SpcTimer::new(16)],
@@ -401,13 +396,9 @@ impl Apu {
         self.dsp_addr = 0;
         self.dsp_readonly = false;
         self.dsp.reset();
-        self.dsp_accum = 0;
         self.flat_memory_for_test = false;
         self.aux = [0; 2];
         self.timers = [SpcTimer::new(128), SpcTimer::new(128), SpcTimer::new(16)];
-        for t in &mut self.timers {
-            t.reset();
-        }
         self.internal_speed = 0;
         self.external_speed = 0;
         self.write_enabled = true;
@@ -535,9 +526,9 @@ impl Apu {
 
     fn mon_base_cycles(&self) -> u64 {
         match self.mon_state {
-            IplMonState::BootAA => 2399,
+            IplMonState::BootAA => 2401,
             IplMonState::BootBB => 5,
-            IplMonState::WaitCmdCmp => 5,
+            IplMonState::WaitCmdCmp => 4,
             IplMonState::WaitCmdBne => 2,
             IplMonState::CmdBra => 4,
             IplMonState::CmdReadAddr => 5,
@@ -580,6 +571,7 @@ impl Apu {
                 self.mon_z = v == 0xCC;
                 self.mon_n = ((0xCC_u8.wrapping_sub(v)) & 0x80) != 0;
                 self.mon_state = IplMonState::WaitCmdBne;
+                extra = 1; // Idle de fin de CMP dp,#imm (lecture au 4e cycle)
             }
             IplMonState::WaitCmdBne => {
                 if !self.mon_z {
@@ -734,16 +726,12 @@ impl Apu {
         self.aram[self.pc as usize]
     }
 
-    /// Avance le S-DSP d'un échantillon tous les 32 cycles SPC700 (32 kHz).
+    /// Avance le S-DSP d'une micro-étape par cycle SPC700 (32 étapes par
+    /// échantillon, soit 32 040 Hz avec l'horloge SPC de MesenCE).
     fn advance_dsp(&mut self, cycles: u32) {
-        if cycles == 0 {
-            return;
-        }
-        self.dsp_accum += cycles;
-        while self.dsp_accum >= 32 {
-            self.dsp_accum -= 32;
+        for _ in 0..cycles {
             let aram = &mut *self.aram;
-            self.dsp.sample(aram);
+            self.dsp.exec(aram);
         }
     }
 
@@ -1906,18 +1894,18 @@ mod tests {
         let mut apu = Apu::new();
         assert_eq!(apu.out_port[0], 0x00);
         assert_eq!(apu.out_port[1], 0x00);
-        apu.run_until(2398);
+        apu.run_until(2400);
         assert_eq!(apu.out_port[0], 0x00);
-        apu.run_until(2399);
+        apu.run_until(2401);
         assert_eq!(apu.out_port[0], 0xAA);
-        apu.run_until(2404);
+        apu.run_until(2406);
         assert_eq!(apu.out_port[1], 0xBB);
 
         // Commande de transfert : adresse $0200, port1 = 1, port0 = $CC.
         for (idx, val) in [(2usize, 0x00u8), (3, 0x02), (1, 0x01), (0, 0xCC)] {
             apu.cpu_write_port_timed(idx, val, 2500);
         }
-        apu.run_until(2533);
+        apu.run_until(2535);
         assert_eq!(apu.out_port[0], 0xCC);
         assert!(!apu.is_running());
 
@@ -2047,5 +2035,38 @@ mod tests {
         apu.run_until(20);
         assert_eq!(apu.out_port[0], 0x42);
         assert_eq!(apu.a, 0x42);
+    }
+
+    #[test]
+    fn spc_timer_power_on_value_and_clear_on_read() {
+        // E4 FD : MOV A,$FD ; C4 F4 : MOV $F4,A ; E4 FD ; C4 F5 ; 2F FE
+        let mut apu = Apu::new();
+        let code = [0xE4, 0xFD, 0xC4, 0xF4, 0xE4, 0xFD, 0xC4, 0xF5, 0x2F, 0xFE];
+        apu.aram[0x200..0x200 + code.len()].copy_from_slice(&code);
+        apu.start_running(0x0200);
+        apu.run_until(40);
+        // À l'allumage T0OUT vaut $0F ; la lecture le remet à zéro.
+        assert_eq!(apu.out_port[0], 0x0F);
+        assert_eq!(apu.out_port[1], 0x00);
+    }
+
+    #[test]
+    fn spc_timer0_target_generates_output() {
+        // F0=$0A (timers actifs, écriture active) ; FA=$10 (cible 16) ;
+        // F1=$01 (timer 0 actif) ; boucle d'attente sur $FD ; port F4 = valeur.
+        let mut apu = Apu::new();
+        let code = [
+            0x8F, 0x0A, 0xF0, // MOV $F0,#$0A
+            0x8F, 0x10, 0xFA, // MOV $FA,#$10
+            0x8F, 0x01, 0xF1, // MOV $F1,#$01
+            0xE4, 0xFD, // MOV A,$FD
+            0xF0, 0xFC, // BEQ -4
+            0xC4, 0xF4, // MOV $F4,A
+            0x2F, 0xFE, // BRA -2
+        ];
+        apu.aram[0x200..0x200 + code.len()].copy_from_slice(&code);
+        apu.start_running(0x0200);
+        apu.run_until(5_000);
+        assert_eq!(apu.out_port[0], 1);
     }
 }

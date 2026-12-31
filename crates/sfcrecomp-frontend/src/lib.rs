@@ -8,7 +8,7 @@
 //!
 //! Entrées : clavier (touches repérées par leur position physique compatible
 //! AZERTY et QWERTY) + manettes SDL Gamepad (DualShock 4, Xbox, etc.).
-//! Audio : flux SDL3 stéréo S16 (32000 Hz fourni par le S-DSP, rééchantillonné
+//! Audio : flux SDL3 stéréo S16 (32 040 Hz fourni par le S-DSP, rééchantillonné
 //! par SDL vers le format du périphérique de sortie).
 
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -390,7 +390,7 @@ impl Frontend {
             return;
         };
         // Ouvre le périphérique par défaut en 48 kHz S16 stéréo, puis règle
-        // l'entrée du flux sur le format natif du S-DSP (32 kHz S16 stéréo) :
+        // l'entrée du flux sur le format natif du S-DSP (32 040 Hz S16 stéréo) :
         // SDL rééchantillonne automatiquement vers le périphérique.
         let dev_spec = AudioSpec {
             format: SDL_AUDIO_S16LE,
@@ -411,7 +411,7 @@ impl Frontend {
         let src_spec = AudioSpec {
             format: SDL_AUDIO_S16LE,
             channels: 2,
-            freq: 32_000,
+            freq: 32_040,
         };
         let ok = unsafe { set_fmt(stream, &src_spec, std::ptr::null()) != 0 };
         if !ok {

@@ -4,7 +4,7 @@
 
 | Niveau | Contenu | Où ça tourne | ROMs |
 |---|---|---|---|
-| 1. Unitaire | `cargo test` : parsing, bus, 65816, PPU (mode 7, mosaic, priorité OAM), DMA/HDMA, APU/IPL | Partout, CI | Aucune |
+| 1. Unitaire | `cargo test` : parsing, bus, 65816, PPU (mode 7, mosaic, priorité OAM), DMA/HDMA, APU/IPL/timers, S-DSP, SRAM, CLI | Partout, CI | Aucune |
 | 2. ROMs libres | suites JSON 65816, ROMs de test `snes-test-roms`, homebrew | CI + local | Libres, téléchargées par script |
 | 3. ROMs locales | jeux du dossier `SFCRECOMP_ROM_DIR` (défaut : `/home/gamer/ROMs/snes`) | Machine de dev uniquement | Fournies par l'utilisateur, jamais commitées |
 | 4. Différentiel | comparaison hashes frames/audio/traces avec **Mesen2** | Local (et CI sur ROMs libres) | Libres ou locales selon le test |
@@ -93,8 +93,9 @@ en mode fenêtre. `--hash-frames` émet les hashes de frames au format du harnai
 Mesen2 ; `--dump-frame` écrit la dernière frame en RGB24 brut (256×239×3 octets,
 ou 512×478×3 en hi-res/entrelacé ; les dimensions sont aussi imprimées au
 format `DONE ... width=... height=...`).
-`--dump-audio` écrit la sortie du S-DSP en WAV PCM16 stéréo 32 kHz (utile pour
-écouter ou analyser une piste sans périphérique audio).
+`--dump-audio` écrit la sortie du S-DSP en WAV PCM16 stéréo **32 040 Hz**
+(cadence réelle du S-DSP : 32 micro-étapes par cycle SPC à 1 025 280 Hz ; utile
+pour écouter ou analyser une piste sans périphérique audio).
 
 Le mode headless n'a aucune dépendance SDL ; le frontend charge SDL3
 dynamiquement (`libloading`) et n'est donc pas requis pour compiler la CI.
@@ -160,10 +161,57 @@ Hashes de frames comparés à MesenCE 2.2.1 avec les réglages ci-dessus :
     de fin de trame, y compris les frames transitoires de changement de
     résolution).
 
-Limites M2 restantes : aucune sur le périmètre prévu. Côté M3, le S-DSP et
-l'interpréteur SPC700 sont en place (audio non silencieux vérifié sur F-Zero,
-Zelda ALttP et Aladdin) ; la comparaison hash audio avec Mesen2 et la
-persistance SRAM restent à ajouter.
+Limites M2 restantes : aucune sur le périmètre prévu.
+
+### Résultats de validation M3 (2026-12-31)
+
+- **S-DSP fidèle à MesenCE** : pipeline à 32 micro-étapes par échantillon
+  (32 040 Hz), BRR et boucles, banques de registres internes/externes, files
+  KON/KOFF/ENDX/ENVX/OUTX, interpolation gaussienne, enveloppes ADSR/GAIN,
+  modulation de pitch, bruit, écho/FIR/feedback, mixage et volumes. Sortie PCM
+  stéréo i16 brute (32 040 Hz) comparée échantillon par échantillon au PCM
+  natif de MesenCore (`MesenCore.so`, `--snes.DisableFrameSkipping=true`,
+  `--snes.RamPowerOnState=AllZeros`, SRAM Mesen vierge ou
+  `SFCRECOMP_NO_SRAM=1` côté sfcrecomp) :
+  - *Chrono Trigger FR* (300 frames NTSC) : **159 861 / 159 861** échantillons
+    identiques (max 0) ;
+  - *The Legend of Zelda: A Link to the Past FR* (300 frames PAL) :
+    **192 033 / 192 033** identiques ;
+  - *F-Zero (Europe)* (300 frames PAL) : **192 033 / 192 033** identiques ;
+  - *Aladdin* (300 frames NTSC) : **159 861 / 159 861** identiques ;
+  - jeux locaux (180 frames) : *Ys III* **95 917 / 95 917**, *Final Fantasy VI
+    FR*, *Secret of Mana FR*, *Breath of Fire FR*, *Breath of Fire II FR*
+    **95 886 / 95 886** chacun, identiques ;
+  - 17 ROMs synthétiques audio libres (60 frames, 31 912 échantillons chacune :
+    tonalités/volumes, pitch modulation, bruit, écho propre/retard, ADSR/KOFF,
+    modes GAIN, timers) : **17/17** identiques.
+- **Horloge et synchronisation** : fréquence master NTSC corrigée à
+  **21 477 270 Hz** (PAL 21 281 370 Hz), horloge SPC 1 025 280 Hz
+  (`SpcClockSpeedAdjustment` Mesen 40 inclus) et port SPC alignés au cycle ;
+  visibilité des écritures CPU→SPC (première/second demi-cycle SPC) et valeur
+  d'allumage `TnOUT=$0F` alignées. C'est cette correction d'horloge qui a
+  supprimé les dérives audio résiduelles sur les longs morceaux (Chrono).
+- **SRAM persistante** : sauvegarde `.srm` à côté de la ROM
+  (`<rom>.srm`), uniquement pour les cartouches à batterie avec SRAM > 0,
+  relecture au démarrage, écriture seulement si la SRAM a été modifiée,
+  `SFCRECOMP_NO_SRAM=1` pour désactiver lecture/écriture. Test d'intégration
+  CLI (`crates/sfcrecomp-cli/tests/sram_cli.rs`) sur ROM LoROM synthétique :
+  incrément persistant 1 → 2 → 3 à travers trois exécutions, aucun `.srm` sans
+  batterie, aucun `.srm` avec `SFCRECOMP_NO_SRAM=1`.
+- **Tests unitaires ajoutés** : SRAM (dirty/load/miroirs), DSP (BRR, echo,
+  enveloppes), timers SPC (valeur d'allumage, remise à zéro à la lecture,
+  génération sur cible), en-tête WAV 32 040 Hz.
+- **Non-régression après corrections M3** : *snes-test-roms* 120 frames
+  **29/29** identiques ; *Chrono Trigger* **300/300** frames et *F-Zero*
+  **160/160** frames vidéo identiques ; 8 jeux locaux 120 frames : 7/8 à
+  120/120, *Final Fantasy IV* 119/120 (frame 1 transitoire d'init PPU déjà
+  connue) ; SingleStepTests SPC700 **256 fichiers / 256 000 cas, 0 échec**.
+
+Limites M3 restantes : entrées avancées (multitap, souris, SuperScope,
+vérification auto-joypad), checklist complète des 16 ROMs locales
+(boot/titre/en jeu/son/sauvegarde) et vérification sur le corpus GoodSNES
+(1 864 archives) ; le harnais de comparaison audio PCM n'est pas encore
+intégré au dépôt (capture native MesenCore locale).
 
 ## ROMs locales et No-Intro
 
@@ -250,8 +298,10 @@ centrée avec 7+8 lignes noires si
 overscan off, plein cadre 239 lignes si `SETINI.2` actif), comme le framebuffer
 de sfcrecomp.
 
-Limites connues : le hash audio n'est pas encore couvert (M3, PCM 32 kHz
-natif) ; le harnais compare pour l'instant les frames vidéo.
+Limites connues : le harnais `tools/run-mesen-harness.sh` ne compare que les
+frames vidéo. La comparaison audio M3 se fait avec le PCM natif 32 040 Hz de
+MesenCore (DSP identique échantillon par échantillon, voir résultats M3
+ci-dessus) ; ce harnais audio local n'est pas encore versionné dans `tools/`.
 
 ## Critères de validation par jalon
 
@@ -262,7 +312,8 @@ natif) ; le harnais compare pour l'instant les frames vidéo.
   timers/IRQ, SPC700+IPL, frontend SDL3 ; framebuffer identique à Mesen2 sur
   F-Zero, 8 jeux locaux et 29/29 ROMs snes-test-roms ; finitions
   hi-res/interlace/modes 5-6/offset-per-tile listées ci-dessus.
-- **M3** : hashes audio + vidéo identiques sur le corpus local ; checklist
-  boot/titre/en jeu/son/sauvegarde.
+- **M3** (en cours, 2026-12-31) : S-DSP bit-exact avec MesenCE, SRAM
+  persistante et timers/ports alignés ; restent entrées avancées et checklist
+  complète boot/titre/en jeu/son/sauvegarde du corpus local + GoodSNES.
 - **M4** : pour chaque ROM testée, chemin interpréteur = chemin recompilé
   (hashes frames/audio identiques) ; tests UBSan sur ROMs libres.

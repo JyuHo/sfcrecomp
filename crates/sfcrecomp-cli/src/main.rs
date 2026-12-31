@@ -37,7 +37,7 @@ enum Command {
         /// Écrit la dernière frame en RGB24 brut (256×239×3 ou 512×478×3 octets).
         #[arg(long)]
         dump_frame: Option<PathBuf>,
-        /// Écrit la sortie audio S-DSP en WAV PCM16 stéréo 32 kHz.
+        /// Écrit la sortie audio S-DSP en WAV PCM16 stéréo 32 040 Hz.
         #[arg(long)]
         dump_audio: Option<PathBuf>,
     },
@@ -135,6 +135,50 @@ fn write_wav_s16_stereo(
     std::fs::write(path, out).map_err(|e| format!("écriture {}: {e}", path.display()))
 }
 
+fn sram_path(rom: &std::path::Path) -> PathBuf {
+    rom.with_extension("srm")
+}
+
+fn sram_enabled() -> bool {
+    std::env::var_os("SFCRECOMP_NO_SRAM").is_none()
+}
+
+fn load_sram_file(snes: &mut Snes, rom: &std::path::Path) {
+    if !sram_enabled() || !snes.has_battery_sram() {
+        return;
+    }
+    let path = sram_path(rom);
+    match std::fs::read(&path) {
+        Ok(data) => {
+            if data.len() != snes.sram_size() {
+                eprintln!(
+                    "sfcrecomp: taille SRAM inattendue dans {} ({} octets, attendu {})",
+                    path.display(),
+                    data.len(),
+                    snes.sram_size()
+                );
+            }
+            snes.load_sram(&data);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => eprintln!(
+            "sfcrecomp: impossible de lire la sauvegarde {} : {e}",
+            path.display()
+        ),
+    }
+}
+
+fn save_sram_file(snes: &mut Snes, rom: &std::path::Path) -> Result<(), String> {
+    if !sram_enabled() || !snes.has_battery_sram() {
+        return Ok(());
+    }
+    if !snes.take_sram_dirty() {
+        return Ok(());
+    }
+    let path = sram_path(rom);
+    std::fs::write(&path, snes.sram()).map_err(|e| format!("écriture SRAM {}: {e}", path.display()))
+}
+
 fn run_gui(rom: &std::path::Path, frames: Option<u64>) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
     let title = if cart.title.is_empty() {
@@ -143,11 +187,14 @@ fn run_gui(rom: &std::path::Path, frames: Option<u64>) -> Result<(), String> {
         format!("sfcrecomp - {}", cart.title)
     };
     let mut snes = Snes::new(cart, None);
+    load_sram_file(&mut snes, rom);
     let mut frontend = sfcrecomp_frontend::Frontend::new(&title)?;
     eprintln!(
         "sfcrecomp: Échap pour quitter. Clavier (AZERTY/QWERTY) : flèches = D-pad, Z/X = B/A, A/S = Y/X, C/Espace = L/R, Entrée = Start, Retour arrière = Select. Manette : Croix=B, Rond=A, Carré=Y, Triangle=X, L1/R1 ou L2/R2=L/R, Share=Select, Options=Start."
     );
-    frontend.run(&mut snes, frames)
+    let result = frontend.run(&mut snes, frames);
+    let save_result = save_sram_file(&mut snes, rom);
+    result.and(save_result)
 }
 
 fn run_headless(
@@ -186,6 +233,7 @@ fn run_headless(
 
     let mut snes = Snes::new(cart, None);
     snes.reset();
+    load_sram_file(&mut snes, rom);
     if hash_frames {
         snes.bus.record_hashes = true;
     }
@@ -225,9 +273,9 @@ fn run_headless(
         println!("Frame écrite : {} ({}×{} RGB24)", path.display(), w, h);
     }
     if let Some(path) = dump_audio {
-        write_wav_s16_stereo(path, &audio_samples, 32_000)?;
+        write_wav_s16_stereo(path, &audio_samples, 32_040)?;
         println!(
-            "Audio écrit : {} ({} échantillons stéréo, 32000 Hz)",
+            "Audio écrit : {} ({} échantillons stéréo, 32040 Hz)",
             path.display(),
             audio_samples.len() / 2
         );
@@ -258,6 +306,7 @@ fn run_headless(
         },
         snes.bus.h_dot
     );
+    save_sram_file(&mut snes, rom)?;
     let apu = &snes.bus.apu;
     println!(
         "APU : running={} PC={:04x} IN={:02x?} OUT={:02x?} A={:02x} X={:02x} Y={:02x} SP={:02x} PSW={:02x}",
@@ -351,5 +400,20 @@ mod tests {
     fn rejects_unknown_subcommand() {
         let err = Cli::try_parse_from(["sfcrecomp", "frobnicate"]).expect_err("doit échouer");
         assert_eq!(err.kind(), ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
+    fn wav_header_uses_32040_hz() {
+        let path =
+            std::env::temp_dir().join(format!("sfcrecomp_wav_test_{}.wav", std::process::id()));
+        let samples = [1i16, -1, 2, -2];
+        write_wav_s16_stereo(&path, &samples, 32_040).expect("écriture WAV");
+        let data = std::fs::read(&path).expect("lecture WAV");
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(&data[0..4], b"RIFF");
+        assert_eq!(&data[8..12], b"WAVE");
+        assert_eq!(u32::from_le_bytes(data[24..28].try_into().unwrap()), 32_040);
+        // 4 octets d'en-tête data + 4 échantillons i16 stéréo (16 octets).
+        assert_eq!(data.len(), 44 + samples.len() * 2);
     }
 }

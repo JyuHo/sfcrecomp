@@ -6,6 +6,7 @@
 *.smc
 *.fig
 *.swc
+*.srm
 *.ufo
 *.bin
 !tests/fixtures/**/*.bin

@@ -27,9 +27,13 @@ F-Zero (160 frames) et 8 jeux locaux (120 frames). Limites M2 documentées :
 hi-res 512 px, entrelacement et timing sub-dot HDMAEN/IRQ H/V.
 
 M3 en cours : S-DSP complet (BRR, ADSR/GAIN, interpolation gaussienne,
-modulation de pitch, bruit, écho/FIR, mixage stéréo 32 kHz), sortie audio
-SDL3 (rééchantillonnage automatique 32→48 kHz) et validation de l'interpréteur
-SPC700 contre SingleStepTests/spc700 (**256 000 cas, 0 échec**). Voir
+modulation de pitch, bruit, écho/FIR, mixage stéréo 32 040 Hz) **identique
+échantillon par échantillon à MesenCE** sur Chrono Trigger, Zelda ALttP,
+F-Zero, Aladdin, 5 autres jeux locaux et 17 ROMs synthétiques ; SRAM `.srm`
+persistante (`SFCRECOMP_NO_SRAM=1` pour désactiver) ; horloge master NTSC
+21 477 270 Hz / SPC 1 025 280 Hz et timers/ports alignés ; interpréteur
+SPC700 validé sur SingleStepTests/spc700 (**256 000 cas, 0 échec**) ; sortie
+audio SDL3 en 32 040 Hz rééchantillonnée vers 48 kHz. Voir
 [docs/ROADMAP.md](docs/ROADMAP.md) et [docs/TESTING.md](docs/TESTING.md).
 
 ## Structure
@@ -62,14 +66,16 @@ SFCRECOMP_RUN_CPU_TESTS=1 cargo test -p sfcrecomp-core --release \
 # Exécution fenêtrée SDL3 (libSDL3.so.0 / SDL3.dll requis à l'exécution)
 cargo run --release -p sfcrecomp-cli -- run rom.sfc
 
-# Exécution headless + hashes de frames / dump RGB24 / dump audio WAV 32 kHz
+# Exécution headless + hashes de frames / dump RGB24 / dump audio WAV 32 040 Hz
 cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
   --hash-frames --dump-frame frame.rgb --dump-audio audio.wav rom.sfc
 ```
 
 L'audio est actif par défaut en mode fenêtré (flux SDL3 S16 stéréo, S-DSP
-fourni à 32 kHz puis rééchantillonné par SDL vers le périphérique de sortie).
-`SFCRECOMP_NO_AUDIO=1` désactive la sortie audio.
+fourni à 32 040 Hz puis rééchantillonné par SDL vers le périphérique de sortie).
+`SFCRECOMP_NO_AUDIO=1` désactive la sortie audio. Les sauvegardes batterie
+sont écrites en `.srm` à côté de la ROM (désactivables avec
+`SFCRECOMP_NO_SRAM=1`).
 
 Contrôles clavier (AZERTY et QWERTY, les deux positions physiques de Z et A
 sont prises en charge) : flèches (D-pad), Z/X (B/A), A/S (Y/X), C/Espace

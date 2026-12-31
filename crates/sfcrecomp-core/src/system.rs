@@ -51,7 +51,28 @@ impl Snes {
         (self.bus.ppu.width, self.bus.ppu.height)
     }
 
-    /// Vide le tampon audio stéréo entrelacé (i16 L,R, 32 kHz) du S-DSP.
+    /// Vrai si la cartouche possède une SRAM sauvegardée par batterie.
+    pub fn has_battery_sram(&self) -> bool {
+        self.bus.cart.has_battery() && self.bus.cart.sram_size() > 0
+    }
+
+    pub fn sram_size(&self) -> usize {
+        self.bus.cart.sram_size()
+    }
+
+    pub fn load_sram(&mut self, data: &[u8]) {
+        self.bus.load_sram(data);
+    }
+
+    pub fn sram(&self) -> &[u8] {
+        self.bus.sram()
+    }
+
+    pub fn take_sram_dirty(&mut self) -> bool {
+        self.bus.take_sram_dirty()
+    }
+
+    /// Vide le tampon audio stéréo entrelacé (i16 L,R, 32 040 Hz) du S-DSP.
     pub fn drain_audio(&mut self, out: &mut Vec<i16>) {
         self.bus.apu.drain_audio(out);
     }

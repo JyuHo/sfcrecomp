@@ -34,7 +34,7 @@ impl Region {
     /// `docs/adr/0002-modele-temporel-et-synchronisation.md`).
     pub const fn master_clock_hz(self) -> u32 {
         match self {
-            Region::Ntsc => 21_477_272,
+            Region::Ntsc => 21_477_270,
             Region::Pal => 21_281_370,
         }
     }
@@ -46,7 +46,7 @@ mod tests {
 
     #[test]
     fn master_clock_values() {
-        assert_eq!(Region::Ntsc.master_clock_hz(), 21_477_272);
+        assert_eq!(Region::Ntsc.master_clock_hz(), 21_477_270);
         assert_eq!(Region::Pal.master_clock_hz(), 21_281_370);
     }
 }

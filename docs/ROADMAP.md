@@ -39,9 +39,10 @@ Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèl
 support au cas par cas.
 
 **Statut :** M0, M1 et M2 livrés, finitions M2 comprises (2026-12-31) ;
-jalon actif : **M3** (S-DSP + audio SDL3 + SPC700 validé 256 000 cas
-SingleStepTests/spc700 ; entrées complètes, sauvegardes SRAM et comparaison
-audio Mesen en cours).
+jalon actif : **M3** — S-DSP fidèle et **audio PCM identique échantillon par
+échantillon à MesenCE** sur plusieurs jeux et ROMs synthétiques, SRAM `.srm`
+persistante, horloge master/SPC et timers alignés ; restent entrées avancées
+et checklist complète du corpus.
 
 ---
 
@@ -121,8 +122,8 @@ entrelacé, et validation d'offset-per-tile (modes 2/4/6, y compris hi-res et
 entrelacé). Validation différentielle MesenCE sur scènes synthétiques couvrant
 modes 0–7, sprites, fenêtres, color math, mosaïque, brightness, PAL/NTSC,
 bascules mi-trame et intermédiaires de double tampon : toutes les frames
-identiques. Côté M3, la comparaison hash audio et les sauvegardes SRAM restent
-à ajouter.
+identiques. Côté M3, la comparaison PCM audio et les sauvegardes SRAM ont été
+livrées le 2026-12-31 (voir section M3).
 
 **Objectif :** image exacte, premier jeu jouable.
 
@@ -143,7 +144,7 @@ identiques. Côté M3, la comparaison hash audio et les sauvegardes SRAM restent
 **Sortie :** au moins un jeu commercial du corpus est jouable au clavier (sans son)
 avec un framebuffer conforme à la référence sur les scènes testées.
 
-## M3 — APU, audio, entrées, sauvegardes (4–8 semaines)
+## M3 — APU, audio, entrées, sauvegardes (4–8 semaines) — en cours
 
 **Objectif :** compléter le matériel pour que le corpus tourne de bout en bout ;
 c'est l'oracle maison qui servira de vérité en M4.
@@ -151,11 +152,36 @@ c'est l'oracle maison qui servira de vérité en M4.
 - SPC700 : interpréteur complet, 64 Ko ARAM, timers, DSP registers, ports
   `$2140–$217F` avec handshake fidèle (source classique de blocage au boot).
 - S-DSP : BRR, ADSR, écho/FIR, bruit, pitch modulation, interpolation gaussienne.
-- Audio SDL3 : 32 kHz → 48 kHz, ring buffer, synchro A/V sans dérive (rate control).
+- Audio SDL3 : 32 040 Hz → 48 kHz, ring buffer, synchro A/V sans dérive (rate control).
 - Entrées : auto-joypad read, manettes/clavier via SDL3, souris, multitap, SuperScope.
 - SRAM persistante, FastROM/SlowROM, PAL/NTSC, réinitialisation propre.
 - Validation : les 16 ROMs du corpus jouables de bout en bout (vidéo + audio +
   sauvegarde) ; comparaison audio et vidéo avec Mesen2.
+
+**Livré au 2026-12-31 :**
+- S-DSP réécrit selon le pipeline Mesen (32 micro-étapes/échantillon à
+  32 040 Hz, BRR, ADSR/GAIN, Gauss, pitch modulation, bruit, écho/FIR) ;
+  **PCM bit-exact** vs MesenCE : Chrono Trigger FR (300 frames, 159 861
+  échantillons), Zelda ALttP FR et F-Zero Europe (PAL, 192 033), Aladdin
+  (159 861), 5 jeux locaux supplémentaires (180 frames), 17/17 ROMs
+  synthétiques audio.
+- Horloge master NTSC 21 477 270 Hz (PAL 21 281 370 Hz), SPC 1 025 280 Hz,
+  timers SPC (allumage `$0F`, remise à zéro à la lecture, cibles), visibilité
+  des ports CPU→SPC et écritures SPC alignées au cycle ; correction de
+  l'horloge qui a éliminé les dérives audio résiduelles.
+- SRAM persistante `.srm` (lecture au démarrage, écriture sur modification,
+  uniquement cartouches batterie, `SFCRECOMP_NO_SRAM=1`) + tests unitaires
+  et test d'intégration CLI sur ROM synthétique (1 → 2 → 3).
+- WAV `--dump-audio` à 32 040 Hz (en-tête et libellé), flux SDL3 réglé sur
+  32 040 Hz ; SingleStepTests SPC700 256 000 cas, 0 échec.
+- Non-régression vidéo : snes-test-roms 29/29 (120 frames), Chrono 300/300,
+  F-Zero 160/160, jeux locaux 120 frames (7/8 à 120/120, FF4 119/120 frame 1
+  transitoire connue).
+
+**Reste à faire M3 :** entrées avancées (auto-joypad, souris, multitap,
+SuperScope), checklist complète boot/titre/en jeu/son/sauvegarde des 16 ROMs
+locales, vérification sur le corpus GoodSNES, et éventuellement intégrer le
+harnais PCM audio dans `tools/`.
 
 **Sortie :** émulateur/interpréteur SNES maison fiable ; checklist corpus remplie
 (boot, titre, en jeu, son, sauvegarde) ; aucun crash.

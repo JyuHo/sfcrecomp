@@ -13,15 +13,16 @@ avec l'interpréteur (M1–M3) puis avec le code C généré (M4).
 ## Décision
 
 1. **Unité de temps canonique : le cycle master.**
-   - NTSC : 21 477 272 Hz ; PAL : 21 281 370 Hz (`Region::master_clock_hz`).
+   - NTSC : 21 477 270 Hz ; PAL : 21 281 370 Hz (`Region::master_clock_hz`, valeurs
+     alignées sur MesenCE 2.2.1).
    - Le PPU avance d'une dot tous les 4 cycles master ; le CPU 65816 et l'APU
      sont exprimés en cycles master (conversion exacte depuis leurs cycles
      bus/horloge respectifs, documentée dans le code de chaque composant).
 2. **Tout le cœur est en lockstep, mono-thread et déterministe.**
    - Aucun thread séparé pour l'APU ou le PPU.
-   - Le DSP écrit ses échantillons 32 kHz dans un ring buffer ; le
-     rééchantillonnage (32 kHz → 48 kHz) et la sortie SDL3 se font dans le
-     frontend, **hors** de l'état déterministe.
+   - Le DSP produit ses échantillons à 32 040 Hz (32 micro-étapes par cycle
+     SPC à 1 025 280 Hz) ; le rééchantillonnage (32 040 → 48 000 Hz) et la
+     sortie SDL3 se font dans le frontend, **hors** de l'état déterministe.
 3. **Rattrapage paresseux (« catch-up ») avec jalons exacts.**
    - Le CPU est la source d'avancement : quand il a consommé `N` cycles, le
      runtime avance PPU/APU/timers/DMA de `N` cycles master, dans l'ordre
