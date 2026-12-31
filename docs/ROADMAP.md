@@ -406,8 +406,18 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 - Performance : profiling, regroupement de blocs, options de compilation
   (dont budget du rendu 16:9).
 - Packaging Linux/Windows et documentation utilisateur.
-- Backend graphique GPU (SDL_GPU/Vulkan, Metal via SDL_GPU sur Apple) pour
-  shaders CRT/pixel remaster, en conservant SDL_Renderer en repli.
+
+> **Backend graphique OpenGL + shaders GLSL livré (2026-12-31)** : backend
+> OpenGL 3.3 core chargé dynamiquement (`SDL_GL_*`) avec repli automatique
+> `SDL_Renderer`, chargeur de presets RetroArch `.glslp` multi-passes (FBO,
+> sRGB, LUT PNG via `libSDL3_image`, alias, `PassPrevN`, `#pragma parameter`,
+> tailles source/original/viewport/absolute), activation par `run --shader`,
+> `SFCRECOMP_SHADER` ou `shader=` dans `settings.conf`, validé localement avec
+> crt-royal externe (12 passes). Restent : sélecteur de shader dans l'overlay
+> F1/UI-2, buffers de feedback, `.slangp`.
+
+- Backend graphique SDL_GPU/Vulkan/Metal (HDR, shaders Slang) en complément
+  d'OpenGL/GLSL, en conservant `SDL_Renderer` en repli.
 
 **Sortie M5 :** parité fonctionnelle PPU/BSO avec bsnes-hd (config par
 ROM/couche, sprites/windows/largeur), pipeline BPS/IPS + base de hashs,
