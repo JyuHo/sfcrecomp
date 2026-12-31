@@ -24,6 +24,7 @@ fn library_filename() -> &'static str {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn find_unix_compiler() -> Option<String> {
     if let Some(cc) = std::env::var_os("SFCRECOMP_CC") {
         return Some(cc.to_string_lossy().into_owned());
@@ -42,6 +43,7 @@ fn find_unix_compiler() -> Option<String> {
     None
 }
 
+#[cfg(not(target_os = "windows"))]
 fn compile_unix(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<String, String> {
     let compiler = find_unix_compiler()
         .ok_or_else(|| "aucun compilateur C trouvé (cc/gcc/clang ou SFCRECOMP_CC)".to_string())?;
@@ -159,6 +161,7 @@ fn find_vcvars() -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 fn compile_msvc(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<String, String> {
+    use std::os::windows::process::CommandExt;
     let lib_name = lib_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -174,9 +177,10 @@ fn compile_msvc(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<Strin
             vcvars.display(),
             args
         );
-        let out = Command::new("cmd")
-            .current_dir(dir)
-            .args(["/C", &cmdline])
+        let mut cmd = Command::new("cmd");
+        cmd.current_dir(dir).arg("/C");
+        cmd.raw_arg(cmdline);
+        let out = cmd
             .output()
             .map_err(|e| format!("lancement de MSVC cl: {e}"))?;
         if !out.status.success() {
