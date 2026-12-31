@@ -81,6 +81,14 @@ enum Command {
         /// Ignore le patch IPS/BPS découvert automatiquement à côté de la ROM.
         #[arg(long, conflicts_with = "patch")]
         no_patch: bool,
+        /// Charge un snapshot d'état déterministe (`save_state`) avant
+        /// l'exécution (headless ou fenêtré).
+        #[arg(long)]
+        load_state: Option<PathBuf>,
+        /// Écrit un snapshot d'état déterministe (`save_state`) à la fin de
+        /// l'exécution.
+        #[arg(long)]
+        save_state: Option<PathBuf>,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -205,6 +213,8 @@ fn main() -> ExitCode {
             bso,
             patch,
             no_patch,
+            load_state,
+            save_state,
         } => {
             let result = if headless {
                 run_headless(
@@ -222,6 +232,8 @@ fn main() -> ExitCode {
                     bso.as_deref(),
                     patch.as_deref(),
                     no_patch,
+                    load_state.as_deref(),
+                    save_state.as_deref(),
                 )
             } else if hash_frames
                 || dump_frame.is_some()
@@ -243,6 +255,8 @@ fn main() -> ExitCode {
                     bso.as_deref(),
                     patch.as_deref(),
                     no_patch,
+                    load_state.as_deref(),
+                    save_state.as_deref(),
                 )
             };
             match result {
@@ -733,6 +747,8 @@ fn run_gui(
     bso: Option<&std::path::Path>,
     patch: Option<&std::path::Path>,
     no_patch: bool,
+    load_state: Option<&std::path::Path>,
+    save_state: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
     if let Some(info) = &patch_info {
@@ -768,12 +784,26 @@ fn run_gui(
         eprintln!("sfcrecomp: backend recompilé actif ({})", dir.display());
     }
     load_sram_file(&mut snes, rom);
+    let initial_state = match load_state {
+        Some(path) => {
+            Some(std::fs::read(path).map_err(|e| format!("lecture état {}: {e}", path.display()))?)
+        }
+        None => None,
+    };
     let mut frontend = sfcrecomp_frontend::Frontend::new(&title)?;
     frontend.set_port_devices(devices);
+    frontend.set_state_dir_for_rom(rom);
     eprintln!(
-        "sfcrecomp: Échap pour quitter. Clavier (AZERTY/QWERTY) : flèches = D-pad, Z/X = B/A, A/S = Y/X, C/Espace = L/R, Entrée = Start, Retour arrière = Select. Manette : Croix=B, Rond=A, Carré=Y, Triangle=X, L1/R1 ou L2/R2=L/R, Share=Select, Options=Start."
+        "sfcrecomp: Échap pour quitter. F4 rembobiner, F5/F9 sauver/charger (slots 1-5), F7 frame suivante, F8 pause. Clavier (AZERTY/QWERTY) : flèches = D-pad, Z/X = B/A, A/S = Y/X, C/Espace = L/R, Entrée = Start, Retour arrière = Select. Manette : Croix=B, Rond=A, Carré=Y, Triangle=X, L1/R1 ou L2/R2=L/R, Share=Select, Options=Start."
     );
-    let result = frontend.run(&mut snes, frames);
+    let result = frontend.run_with_state(&mut snes, frames, initial_state.as_deref());
+    if let Some(path) = save_state {
+        match snes.save_state() {
+            Ok(data) => std::fs::write(path, data)
+                .map_err(|e| format!("écriture état {}: {e}", path.display()))?,
+            Err(e) => return result.and(Err(format!("sauvegarde état: {e}"))),
+        }
+    }
     let save_result = save_sram_file(&mut snes, rom);
     result.and(save_result)
 }
@@ -794,6 +824,8 @@ fn run_headless(
     bso: Option<&std::path::Path>,
     patch: Option<&std::path::Path>,
     no_patch: bool,
+    load_state: Option<&std::path::Path>,
+    save_state: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
     println!("ROM : {}", rom.display());
@@ -848,11 +880,19 @@ fn run_headless(
     // `begin_frame`, la frame 1 doit déjà avoir la géométrie étendue.
     snes.bus.ppu.set_widescreen(widescreen);
     snes.reset();
-    load_sram_file(&mut snes, rom);
-    if hash_frames {
-        snes.bus.record_hashes = true;
+    if let Some(path) = load_state {
+        let data =
+            std::fs::read(path).map_err(|e| format!("lecture état {}: {e}", path.display()))?;
+        snes.load_state(&data)
+            .map_err(|e| format!("chargement état {}: {e}", path.display()))?;
+        println!("État chargé : {} (frame {})", path.display(), snes.frames());
+    } else {
+        load_sram_file(&mut snes, rom);
     }
-    let target = frames as u64;
+    snes.bus.record_hashes = hash_frames;
+    snes.bus.frame_hashes.clear();
+    let start_frames = snes.frames();
+    let target = start_frames + frames as u64;
     let capture_audio = dump_audio.is_some();
     let mut audio_samples: Vec<i16> = Vec::new();
     let mut last_frame = snes.bus.frames;
@@ -901,6 +941,18 @@ fn run_headless(
             break;
         }
     }
+    if let Some(path) = save_state {
+        let data = snes.save_state()?;
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("création {}: {e}", parent.display()))?;
+            }
+        }
+        std::fs::write(path, &data)
+            .map_err(|e| format!("écriture état {}: {e}", path.display()))?;
+        println!("État écrit : {} ({} octets)", path.display(), data.len());
+    }
     if capture_audio {
         snes.drain_audio(&mut audio_samples);
     }
@@ -918,7 +970,7 @@ fn run_headless(
         );
     }
     let hashes = snes.bus.frame_hashes.clone();
-    let emitted = (target as usize).min(hashes.len());
+    let emitted = (frames as usize).min(hashes.len());
     if hash_frames {
         for (i, h) in hashes.iter().take(emitted).enumerate() {
             println!("HASH {} {:016x}", i + 1, h);
@@ -1080,6 +1132,8 @@ mod tests {
                 bso,
                 patch,
                 no_patch,
+                load_state,
+                save_state,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(headless);
@@ -1096,6 +1150,36 @@ mod tests {
                 assert!(bso.is_none());
                 assert!(patch.is_none());
                 assert!(!no_patch);
+                assert!(load_state.is_none());
+                assert!(save_state.is_none());
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_state_options() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "run",
+            "--headless",
+            "--frames",
+            "4",
+            "--save-state",
+            "s.state",
+            "--load-state",
+            "l.state",
+            "rom.sfc",
+        ])
+        .expect("arguments valides");
+        match cli.command {
+            Command::Run {
+                load_state,
+                save_state,
+                ..
+            } => {
+                assert_eq!(load_state, Some(PathBuf::from("l.state")));
+                assert_eq!(save_state, Some(PathBuf::from("s.state")));
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }

@@ -99,6 +99,7 @@ docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
 docs/UI.md               Interface graphique option A (bibliothèque SDL3, UI-1)
 docs/OVERRIDES.md        Framework d'overrides/hooks par profil sur le C généré (M5-C2)
 docs/OUTILS-AUTEUR.md    Symboles WLA-DX, trace PPU par frame, captures/diffs (M5-C1)
+docs/SAVE-STATES.md      Save states déterministes (format, CLI, frontend, rewind)
 docs/adr/                Décisions d'architecture (ADR 0001–0005)
 scripts/fetch-test-roms.sh   Télécharge les ROMs de test libres (tests/roms/, ignoré)
 tools/run-mesen-harness.sh   Harnais de hashes de frames via Mesen2 headless
@@ -150,6 +151,13 @@ cargo run --release -p sfcrecomp-cli -- recompile --overrides profil.json rom.sf
 # Coupure runtime d'une fonctionnalité / marge (0 = 4:3 strict bit-identique)
 SFCRECOMP_WS_SPAWN=0 SFCRECOMP_WS_MARGIN=48 \
   cargo run --release -p sfcrecomp-cli -- run --recompiled build/game rom.sfc
+
+# Save states déterministes (headless) : sauvegarde puis reprise
+cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
+  --save-state avant_boss.state rom.sfc
+cargo run --release -p sfcrecomp-cli -- run --headless --frames 60 \
+  --load-state avant_boss.state --hash-frames rom.sfc
+# En jeu (fenêtré) : F5/F9 sauver/charger (slots 1-5), F4 rembobiner, F7 frame, F8 pause
 
 # Patch IPS/BPS appliqué en mémoire (ou découvert : <rom>.bps / <rom>.ips)
 cargo run --release -p sfcrecomp-cli -- run --patch game.bps rom.sfc

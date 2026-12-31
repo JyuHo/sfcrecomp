@@ -520,6 +520,19 @@ local lié à `MesenCore.so`.
   (badges C11/Statut AOT mis à jour), overlay F1 onglets Vidéo/Entrées/
   Raccourcis ; test unitaire aller-retour `ws_sprites`/`audio_enabled` ;
   aucune image tierce embarquée. Détails dans `docs/UI.md`.
+- **M5-D save states — intégration CLI/frontend (2026-12-31)** : `--load-state`
+  / `--save-state` en headless et fenêtré (`run`), reprise comptée depuis
+  l'état chargé (`--frames`), hashes repartant du run courant ; test CLI
+  synthétique `state_cli::save_load_state_resumes_exact_frame_hashes` (save à
+  la frame 4 → load → 2 frames = hashes exacts des frames 5–6 de la référence
+  continue, état corrompu et mauvaise ROM refusés sans exécuter de frame) ;
+  smoke fenêtré SDL `dummy` (save/load d'un état F-Zero 3,2 Mo, sortie état
+  après reprise). Frontend : slots `1-5` + `F5`/`F9`
+  (`<config>/states/<stem>-<hash>/slotN.state`, écriture atomique), rewind
+  `F4` maintenu (tampon 16 snapshots × 6 frames par défaut, réglable
+  `SFCRECOMP_REWIND_SLOTS`/`SFCRECOMP_REWIND_INTERVAL`), pause/avance frame
+  `F8`/`F7`, toasts et pastille PAUSE, overlay F1 Raccourcis mis à jour ;
+  `docs/SAVE-STATES.md` et `docs/UI.md` complétés.
 - **M5-C1 (outils d'auteur, 2026-12-31)** : import WLA-DX `.sym`
   (`recompile --sym`, `symbols.json` : blocs exacts par mode + bloc englobant
   heuristique, erreurs de format explicites) ; trace PPU JSON Lines par frame

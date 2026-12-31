@@ -13,8 +13,9 @@ snes.load_state(&snapshot)?;
 - `Snes::load_state(&[u8]) -> Result<(), String>`
 
 L'API ne dépend d'aucune bibliothèque externe et n'ajoute aucune dépendance
-au cœur. Le CLI, le frontend, l'UI de sauvegarde et le rewind sont hors
-périmètre de cette tranche (voir « Limites »).
+au cœur. Elle est intégrée au CLI (`--save-state`/`--load-state`) et au
+frontend (slots, rewind, pause/avance frame — voir « Intégration CLI et
+frontend »).
 
 ## Format binaire
 
@@ -132,20 +133,70 @@ sont jamais remplacés.
 - **Configuration externe** : résolution de fenêtre, audio de sortie, mappings
   de touches, chemins de ROM/BIOS etc. ne font pas partie du cœur.
 
+## Intégration CLI et frontend
+
+### CLI headless et fenêtré
+
+```sh
+# Sauvegarde après 120 frames
+sfcrecomp run --headless --frames 120 --save-state avant_boss.state rom.sfc
+
+# Reprise : exécute 60 frames depuis l'état sauvegardé
+sfcrecomp run --headless --frames 60 --load-state avant_boss.state --hash-frames rom.sfc
+```
+
+- `--load-state FILE` charge le snapshot après `reset()` (et court-circuite le
+  chargement du `.srm` : la copie SRAM du snapshot fait foi). Dans le mode
+  headless, `--frames N` compte les frames **exécutées depuis l'état chargé**
+  (`bus.frames` restauré + N) et `--hash-frames` repart d'une liste vide pour
+  n'émettre que les hashes du run courant.
+- `--save-state FILE` écrit un snapshot à la fin de l'exécution (les dossiers
+  parents sont créés ; le CLI headless crée le fichier de façon atomique côté
+  GUI pour les slots).
+- En mode fenêtré, `--load-state` est chargé après le reset par
+  `Frontend::run_with_state` et `--save-state` est écrit à la sortie.
+- Un fichier corrompu, tronqué, d'une autre ROM ou d'une autre région est
+  refusé avec `sfcrecomp: chargement état …` et un code de sortie non nul,
+  sans exécuter de frame.
+
+### Frontend : slots, rewind, pause et avance frame
+
+- **Slots** : touches `1` à `5` pour choisir le slot courant (affiché par un
+  toast), `F5` pour sauvegarder, `F9` pour charger. Fichiers :
+  `<config>/states/<stem_rom>-<hash>/slot1.state` … `slot5.state` (dossier
+  config utilisateur, à côté de `settings.conf`). Écriture atomique
+  (`.slotN.tmp` + rename), erreurs affichées en toast sans quitter le jeu.
+- **Rewind** : maintenir `F4` rembobine dans un tampon circulaire de
+  snapshots (par défaut 16 snapshots toutes les 6 frames ≈ 96 frames /
+  1,6 s de jeu, ~50 Mo ; réglable via `SFCRECOMP_REWIND_SLOTS` et
+  `SFCRECOMP_REWIND_INTERVAL`, `SFCRECOMP_REWIND_SLOTS=0` désactive). Chaque
+  pas restaure un snapshot et vide la file audio du frontend pour éviter un
+  mélange avec l'audio d'avant le rembobinage. Le tampon est vidé au
+  chargement d'un slot.
+- **Pause / avance frame** : `F8` met en pause/reprend ; `F7` met en pause et
+  avance d'exactement une frame (pression suivante = frame suivante). Une
+  pastille `PAUSE — F7 : frame suivante, F8 : reprendre` est affichée en haut
+  de l'image. `Échap` quitte toujours.
+- Les raccourcis sont rappelés dans l'overlay `F1`, onglet `Raccourcis`.
+- Le snapshot contient l'état du cœur mais pas la configuration frontend
+  (filtre, aspect, audio) : celle-ci reste pilotée par `settings.conf`.
+
 ## Limites et points ouverts
 
 - Pas de compression ni de déduplication : chaque slot occupe ~3,2 Mo.
-- Compatibilité stricte par version : toute modification du layout doit
+  Compatibilité stricte par version : toute modification du layout doit
   incrémenter `STATE_VERSION` ; aucun migrateur de versions n'existe.
-- Aucun câblage CLI/frontend dans cette tranche : sauvegarde/chargement de
-  slots, raccourcis, UI, rewind et avance frame par frame restent à intégrer
-  côté session dev au-dessus de `Snes::save_state`/`Snes::load_state`.
+- La validation avec un vrai backend recompilé attaché en CLI/frontend
+  (`run --recompiled`) reste à faire au-delà du backend factice testé dans
+  `state::tests` ; le câblage snapshot/backend est identique (backend conservé
+  après `load_state`).
 - La SRAM reste également gérée séparément par l'API existante
   (`load_sram`/`sram`/`take_sram_dirty`) ; le snapshot en contient une copie
   complète et restaure le drapeau `sram_dirty`.
 - Les échantillons audio déjà produits mais non vidés (`Dsp::audio`) sont
   restaurés tels quels : un consommateur qui vide le tampon après chargement
-  recevra donc le report exact de l'état sauvegardé.
+  recevra donc le report exact de l'état sauvegardé ; le frontend vide en
+  plus sa propre file SDL (`audio_pending`) au chargement/rembobinage.
 
 ## Tests
 

@@ -61,7 +61,7 @@ panneau centré avec en-tête `Réglages (F1)`, fermeture `X` et 5 onglets :
 | **Entrées** | Entrée Port 1 et Port 2 : Manette Standard (XInput), Souris SNES, Multitap (4 manettes), SuperScope, Aucun — appliqué immédiatement en jeu (`set_port_device`) |
 | **Audio** | Sortie audio (interrupteur, mute immédiat), fréquence S-DSP 32 040 Hz, tampon audio ~64 ms (SDL3) |
 | **Recompilateur** | Backend (Interpréteur + C11), ABI cible v3, optimisation C11 -O2 |
-| **Raccourcis** | Liste F1/F2/F3/F11/Échap/boutons SNES |
+| **Raccourcis** | F1, F2/F3, F4 (rewind), F5/F9 (sauver/charger slot 1-5), F7/F8 (frame suivante/pause), F11/Échap, boutons SNES |
 
 Navigation : `Tab` change d'onglet, `↑/↓` choisit une ligne, `←/→` modifie la
 valeur, `Entrée` applique et ferme, `Échap`/`F1` ferme ; souris : clic sur les
@@ -121,6 +121,11 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   `fav=<chemin>`.
 - `settings.conf` : réglages vidéo globaux + `ws_sprites` (0 safe, 1 unsafe,
   2 clip) et `audio_enabled` (0/1).
+- Save states en jeu : `<config>/states/<stem>-<hash>/slot1..5.state`
+  (`1`..`5` sélectionne le slot, `F5` sauvegarde, `F9` charge, `F4` maintenu
+  rembobine, `F7` avance d'une frame en pause, `F8` pause/reprend) ; voir
+  [SAVE-STATES.md](SAVE-STATES.md). `SFCRECOMP_REWIND_SLOTS` (défaut 16) et
+  `SFCRECOMP_REWIND_INTERVAL` (défaut 6 frames) règlent le tampon de rewind.
 - Projets recompilés UI : `<config>/recompiled/<stem>-<hash>/` ; ils peuvent
   être passés à `run --recompiled`.
 - Variables de développement/test :
@@ -180,5 +185,9 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   `frame_dimensions()`).
 - Overlay F1 : navigation clavier/souris (pas encore de navigation manette
   dédiée dans l'overlay).
+- Save states/rewind : pas de sélection de slot graphique dans l'overlay
+  (raccourcis clavier + toasts) ; tampon de rewind en RAM non compressé
+  (~3,2 Mo par snapshot) ; validation avec un vrai backend recompilé en
+  CLI/frontend restant à faire.
 - HiDPI : mise à l'échelle globale par facteur `hauteur/734` (coordonnées
   logiques) ; finitions en UI-4.

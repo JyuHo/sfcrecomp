@@ -390,6 +390,14 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 
 ### M5-D — Reste des outils et confort (existant, ~4–6 sem.)
 
+> **M5-D save states livré (2026-12-31)** : cœur (`5f33ec9`, `docs/SAVE-STATES.md`)
+> + intégration CLI/frontend : `--save-state`/`--load-state`, slots `1-5`
+> `F5`/`F9`, rewind `F4` (tampon circulaire réglable), pause/avance frame
+> `F8`/`F7`, toasts et overlay Raccourcis ; tests cœur (rejeu déterministe
+> hashes+audio), CLI (`state_cli`) et smoke fenêtré. Restent : replay
+> déterministe outillé, viewers debug, cheats, quirks, performance,
+> packaging/GPU, validation recompiled+save state en CLI/frontend.
+
 - Save states, rewind, frame advance, replay déterministe.
 - Debug : viewers VRAM/OAM/CGRAM, désassemblage autour du PC, breakpoints
   (mutualisés avec C1).

@@ -4007,7 +4007,7 @@ impl Frontend {
             1 => 2,
             2 => 3,
             3 => 3,
-            4 => 6,
+            4 => 7,
             _ => 0,
         }
     }
@@ -4228,10 +4228,18 @@ impl Frontend {
                 1 => vec!["Entrée Port 1", "Entrée Port 2"],
                 2 => vec!["Sortie audio", "Fréquence S-DSP", "Tampon audio"],
                 3 => vec!["Backend", "ABI cible", "Optimisation"],
-                _ => vec!["F1", "F2", "F3", "F11", "Echap", "Z/X/A/S/C/Espace"],
+                _ => vec![
+                    "F1",
+                    "F2 / F3",
+                    "F4",
+                    "F5 / F9",
+                    "F7 / F8",
+                    "F11 / Echap",
+                    "Z/X/A/S/C/Espace",
+                ],
             };
             let rows_top = py + 112.0;
-            let row_h = 42.0;
+            let row_h = if menu_tab == 4 { 34.0 } else { 42.0 };
             let left = px + 26.0;
             let right = px + panel_w - 26.0;
             for (row, label) in labels.iter().enumerate() {
@@ -4385,10 +4393,11 @@ impl Frontend {
                     (4, _) => {
                         let desc = match row {
                             0 => "Ouvrir / fermer ce menu",
-                            1 => "Télémétrie IPS",
-                            2 => "Filtre image",
-                            3 => "Plein écran",
-                            4 => "Quitter le jeu",
+                            1 => "Télémétrie IPS / filtre image",
+                            2 => "Rembobiner (maintenir)",
+                            3 => "Sauver / charger le slot (1-5)",
+                            4 => "Frame suivante / pause",
+                            5 => "Plein écran / quitter",
                             _ => "Boutons SNES (AZERTY/QWERTY)",
                         };
                         ui.text_right(right - 8.0, text_y, desc, STYLE_SMALL, (150, 164, 186));
@@ -4461,6 +4470,53 @@ impl Frontend {
         rom.with_extension("srm")
     }
 
+    pub(super) fn draw_game_toast_overlay(&self, win_w: i32, win_h: i32) {
+        let toast = self
+            .game_toast
+            .as_ref()
+            .filter(|(_, t)| t.elapsed() < Duration::from_millis(2200));
+        if !self.paused && toast.is_none() {
+            return;
+        }
+        let k = (win_h as f32 / 734.0).max(0.35);
+        let lw = win_w as f32 / k;
+        let lh = win_h as f32 / k;
+        let ui = Ui::new(self, k);
+        if self.paused {
+            let text = "PAUSE — F7 : frame suivante, F8 : reprendre";
+            let clean = display_text(text);
+            let tw = text_width(&clean, STYLE_SMALL);
+            let w = tw + 32.0;
+            let x = (lw - w) * 0.5;
+            let y = 18.0;
+            ui.rounded_alpha(x + 1.0, y + 2.0, w, 30.0, [9.0; 4], (0, 0, 0), 90);
+            ui.rounded_border(x, y, w, 30.0, [9.0; 4], 1.2, (108, 138, 255), (22, 28, 42));
+            ui.text_center(
+                lw * 0.5,
+                y + (30.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                &clean,
+                STYLE_SMALL,
+                (235, 240, 250),
+            );
+        }
+        if let Some((msg, _)) = toast {
+            let fit = Ui::fit_text(msg, STYLE_SMALL, (lw - 80.0).max(120.0));
+            let tw = text_width(&fit, STYLE_SMALL);
+            let w = (tw + 32.0).min(lw - 40.0);
+            let x = (lw - w) * 0.5;
+            let y = lh - 64.0;
+            ui.rounded_alpha(x + 1.0, y + 2.0, w, 30.0, [9.0; 4], (0, 0, 0), 90);
+            ui.rounded_border(x, y, w, 30.0, [9.0; 4], 1.2, (76, 104, 180), (22, 28, 42));
+            ui.text_center(
+                lw * 0.5,
+                y + (30.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                &fit,
+                STYLE_SMALL,
+                (232, 238, 248),
+            );
+        }
+    }
+
     fn launch_library_game(&mut self, rom: &Path) -> Result<(), String> {
         let cart = self.load_cartridge_for_rom(rom)?;
         let mut snes = Snes::new(cart, None);
@@ -4482,6 +4538,7 @@ impl Frontend {
                 }
             }
         }
+        self.set_state_dir_for_rom(rom);
         self.ui_stop_text();
         self.menu_open = false;
         self.prev_hotkeys = 0;

@@ -16,7 +16,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 mod library;
@@ -66,6 +66,16 @@ const SC_F2: c_int = 59;
 const SC_F3: c_int = 60;
 const SC_F11: c_int = 68;
 const SC_TAB: c_int = 43;
+const SC_1: c_int = 30;
+const SC_2: c_int = 31;
+const SC_3: c_int = 32;
+const SC_4: c_int = 33;
+const SC_5: c_int = 34;
+const SC_F4: c_int = 61;
+const SC_F5: c_int = 62;
+const SC_F7: c_int = 64;
+const SC_F8: c_int = 65;
+const SC_F9: c_int = 66;
 
 // Masques de boutons souris SDL3 (SDL_GetMouseState / GetRelativeMouseState).
 const SDL_BUTTON_LMASK: u32 = 0x01;
@@ -802,6 +812,10 @@ pub struct Frontend {
     audio_buf: Vec<i16>,
     audio_pending: VecDeque<i16>,
     ui_frame_count: u64,
+    paused: bool,
+    game_toast: Option<(String, Instant)>,
+    state_dir: Option<PathBuf>,
+    state_slot: usize,
 }
 
 impl Frontend {
@@ -902,6 +916,10 @@ impl Frontend {
             audio_buf: Vec::new(),
             audio_pending: VecDeque::new(),
             ui_frame_count: 0,
+            paused: false,
+            game_toast: None,
+            state_dir: None,
+            state_slot: 0,
         };
         frontend.try_open_gamepads();
         frontend.try_open_audio();
@@ -917,6 +935,49 @@ impl Frontend {
     /// Configure les périphériques des deux ports (0 et 1).
     pub fn set_port_devices(&mut self, devices: [InputDevice; 2]) {
         self.port_devices = devices;
+    }
+
+    /// Définit le répertoire des slots de save states pour cette ROM
+    /// (`<config>/states/<stem>-<hash>/slotN.state`).
+    pub fn set_state_dir_for_rom(&mut self, rom: &Path) {
+        let Some(cfg) = crate::config_path() else {
+            return;
+        };
+        let Some(parent) = cfg.parent() else {
+            return;
+        };
+        let raw = rom.file_stem().and_then(|s| s.to_str()).unwrap_or("rom");
+        let stem: String = raw
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .take(40)
+            .collect();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for b in rom.to_string_lossy().as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.state_dir = Some(
+            parent
+                .join("states")
+                .join(format!("{stem}-{:08x}", h as u32)),
+        );
+    }
+
+    fn state_slot_path(&self, slot: usize) -> Option<PathBuf> {
+        self.state_dir
+            .as_ref()
+            .map(|d| d.join(format!("slot{}.state", slot + 1)))
+    }
+
+    fn show_game_toast(&mut self, msg: impl Into<String>) {
+        self.game_toast = Some((msg.into(), Instant::now()));
     }
 
     fn apply_window_size(&self) {
@@ -1469,6 +1530,8 @@ impl Frontend {
         }
         if self.menu_open {
             self.draw_game_menu_overlay(win_w, win_h);
+        } else {
+            self.draw_game_toast_overlay(win_w, win_h);
         }
     }
 
@@ -1662,11 +1725,26 @@ impl Frontend {
     /// Boucle principale : exécute la SNES frame par frame et affiche. Si
     /// `max_frames` est `Some(n)`, s'arrête après n frames.
     pub fn run(&mut self, snes: &mut Snes, max_frames: Option<u64>) -> Result<(), String> {
+        self.run_with_state(snes, max_frames, None)
+    }
+
+    /// Variante de [`Frontend::run`] chargeant un snapshot d'état optionnel
+    /// après le reset (état restauré avant la première frame affichée).
+    pub fn run_with_state(
+        &mut self,
+        snes: &mut Snes,
+        max_frames: Option<u64>,
+        initial_state: Option<&[u8]>,
+    ) -> Result<(), String> {
         // Activer le widescreen avant le reset (la frame 1 est étendue).
         snes.bus
             .ppu
             .set_widescreen(self.settings.aspect == AspectMode::Widescreen16x9);
         snes.reset();
+        if let Some(data) = initial_state {
+            snes.load_state(data)
+                .map_err(|e| format!("chargement état: {e}"))?;
+        }
         let start_frame = snes.frames();
         let mut done = 0u64;
         // Période moyenne d'une frame : NTSC 60,0988 Hz (357 366 clocks
@@ -1690,6 +1768,21 @@ impl Frontend {
         let mut next_frame = Instant::now() + frame_period;
         let mut applied_devices = self.port_devices;
         let mut applied_ws_sprites = self.settings.ws_sprites;
+        let mut paused = false;
+        self.paused = false;
+        let mut prev_state_keys = 0u16;
+        let mut rewind_buf: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+        let rewind_slots = std::env::var("SFCRECOMP_REWIND_SLOTS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(16);
+        let rewind_interval = std::env::var("SFCRECOMP_REWIND_INTERVAL")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(6)
+            .max(1);
+        let mut last_snap_frame = u64::MAX;
+        let mut last_rewind: Option<Instant> = None;
         while !self.quit {
             self.poll_events();
             self.handle_hotkeys();
@@ -1712,6 +1805,154 @@ impl Frontend {
                 snes.bus.ppu.set_widescreen_config(cfg);
                 applied_ws_sprites = self.settings.ws_sprites;
             }
+
+            // Raccourcis d'état : F4 rembobiner, F5/F9 sauver/charger le slot
+            // courant, F7 frame suivante, F8 pause, chiffres 1-5 = slot.
+            const SB_F4: u16 = 1 << 0;
+            const SB_F5: u16 = 1 << 1;
+            const SB_F7: u16 = 1 << 2;
+            const SB_F8: u16 = 1 << 3;
+            const SB_F9: u16 = 1 << 4;
+            const SB_D1: u16 = 1 << 5;
+            let mut state_mask = 0u16;
+            if !self.menu_open {
+                for (sc, bit) in [
+                    (SC_F4, SB_F4),
+                    (SC_F5, SB_F5),
+                    (SC_F7, SB_F7),
+                    (SC_F8, SB_F8),
+                    (SC_F9, SB_F9),
+                    (SC_1, SB_D1),
+                    (SC_2, SB_D1 << 1),
+                    (SC_3, SB_D1 << 2),
+                    (SC_4, SB_D1 << 3),
+                    (SC_5, SB_D1 << 4),
+                ] {
+                    if self.key_down(sc) {
+                        state_mask |= bit;
+                    }
+                }
+            }
+            let state_edges = state_mask & !prev_state_keys;
+            prev_state_keys = state_mask;
+            for (bit, slot) in [
+                (SB_D1, 0usize),
+                (SB_D1 << 1, 1),
+                (SB_D1 << 2, 2),
+                (SB_D1 << 3, 3),
+                (SB_D1 << 4, 4),
+            ] {
+                if state_edges & bit != 0 {
+                    self.state_slot = slot;
+                    self.show_game_toast(format!("Slot {} sélectionné", slot + 1));
+                }
+            }
+            if state_edges & SB_F5 != 0 {
+                let slot = self.state_slot.min(4);
+                match self.state_slot_path(slot) {
+                    Some(path) => match snes.save_state() {
+                        Ok(data) => {
+                            let write = (|| -> std::io::Result<()> {
+                                if let Some(parent) = path.parent() {
+                                    std::fs::create_dir_all(parent)?;
+                                }
+                                let tmp = path.with_file_name(format!(".slot{}.tmp", slot + 1));
+                                std::fs::write(&tmp, &data)?;
+                                std::fs::rename(&tmp, &path)
+                            })();
+                            match write {
+                                Ok(()) => self.show_game_toast(format!(
+                                    "État sauvegardé : slot {} (frame {})",
+                                    slot + 1,
+                                    snes.frames()
+                                )),
+                                Err(e) => {
+                                    self.show_game_toast(format!("Sauvegarde impossible : {e}"))
+                                }
+                            }
+                        }
+                        Err(e) => self.show_game_toast(format!("Sauvegarde impossible : {e}")),
+                    },
+                    None => self
+                        .show_game_toast("Sauvegarde impossible : répertoire d'états indisponible"),
+                }
+            }
+            let mut loaded_state = false;
+            if state_edges & SB_F9 != 0 {
+                let slot = self.state_slot.min(4);
+                match self.state_slot_path(slot).map(std::fs::read) {
+                    Some(Ok(data)) => match snes.load_state(&data) {
+                        Ok(()) => {
+                            self.audio_pending.clear();
+                            rewind_buf.clear();
+                            last_snap_frame = snes.frames();
+                            loaded_state = true;
+                            self.show_game_toast(format!(
+                                "État chargé : slot {} (frame {})",
+                                slot + 1,
+                                snes.frames()
+                            ));
+                        }
+                        Err(e) => self.show_game_toast(format!("Chargement impossible : {e}")),
+                    },
+                    Some(Err(e)) => self
+                        .show_game_toast(format!("Aucun état lisible (slot {}) : {e}", slot + 1)),
+                    None => self
+                        .show_game_toast("Chargement impossible : répertoire d'états indisponible"),
+                }
+            }
+            if state_edges & SB_F8 != 0 {
+                paused = !paused;
+                self.paused = paused;
+                if paused {
+                    self.show_game_toast("Pause — F7 : frame suivante, F8 : reprendre");
+                } else {
+                    self.show_game_toast("Reprise");
+                    next_frame = Instant::now() + frame_period;
+                }
+            }
+            let rewind_down = state_mask & SB_F4 != 0;
+            if rewind_down {
+                let repeat = last_rewind
+                    .map(|t| t.elapsed() >= Duration::from_millis(140))
+                    .unwrap_or(true);
+                if repeat {
+                    last_rewind = Some(Instant::now());
+                    if let Some((frame, snap)) = rewind_buf.pop_back() {
+                        match snes.load_state(&snap) {
+                            Ok(()) => {
+                                self.audio_pending.clear();
+                                last_snap_frame = snes.frames();
+                                self.show_game_toast(format!("Rembobinage : frame {frame}"));
+                            }
+                            Err(e) => self.show_game_toast(format!("Rembobinage impossible : {e}")),
+                        }
+                    } else {
+                        self.show_game_toast("Début du tampon de rembobinage");
+                    }
+                }
+            } else {
+                last_rewind = None;
+            }
+            let frame_advance = state_edges & SB_F7 != 0;
+            if frame_advance && !paused {
+                paused = true;
+                self.paused = true;
+            }
+            let advance = if rewind_down || loaded_state {
+                false
+            } else if paused {
+                frame_advance
+            } else {
+                true
+            };
+            if !advance {
+                self.present(snes);
+                next_frame = Instant::now() + frame_period;
+                std::thread::sleep(Duration::from_millis(6));
+                continue;
+            }
+
             let kb = if self.menu_open { 0 } else { self.read_keys() };
             let pads = self.poll_gamepads();
             let mut mouse_rel: Option<(i16, i16, u32)> = None;
@@ -1803,9 +2044,24 @@ impl Frontend {
                 snes.step();
                 guard += 1;
             }
+            if paused && frame_advance {
+                self.show_game_toast(format!("Frame avancée : {}", snes.frames()));
+            }
             self.present(snes);
             self.pump_audio(snes);
             done += 1;
+            if rewind_slots > 0
+                && snes.frames() % rewind_interval == 0
+                && snes.frames() != last_snap_frame
+            {
+                if let Ok(snap) = snes.save_state() {
+                    if rewind_buf.len() >= rewind_slots {
+                        rewind_buf.pop_front();
+                    }
+                    rewind_buf.push_back((snes.frames(), snap));
+                    last_snap_frame = snes.frames();
+                }
+            }
             if let Some(m) = max_frames {
                 if snes.frames().saturating_sub(start_frame) >= m || done >= m {
                     break;
@@ -1833,6 +2089,7 @@ impl Frontend {
             }
             next_frame += frame_period;
         }
+        self.paused = false;
         Ok(())
     }
 }
