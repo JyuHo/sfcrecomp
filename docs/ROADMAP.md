@@ -32,7 +32,7 @@
 | **M2** | PPU Rust + synchro + frontend SDL3 | 6–10 sem. | Premiers jeux du corpus jouables (image exacte, sans son) |
 | **M3** | APU (SPC700 + S-DSP), audio, entrées, sauvegardes | 4–8 sem. | Les 16 ROMs du corpus jouables de bout en bout ; oracle maison fiable — ✅ 2026-12-31 |
 | **M4** | Recompilateur 65816 → C11 v1 (hybride) | 6–10 sem. | Corpus identique interpréteur vs recompilé ; gain mesuré ; build MSVC |
-| **M5** | Outils, robustesse, confort | 4–6 sem. (continu) | Save states, debug, base de cartouches, patches, packaging |
+| **M5** | Outils, robustesse, confort | 8–12 sem. (continu) | Widescreen bsnes-hd/BSO, pipeline BPS/IPS + hashs, overrides par jeu, save states, debug, packaging |
 | **M6** | Extension ludothèque (mappings, coprocesseurs) | long terme | Matrice de compatibilité mesurée sur DAT |
 
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
@@ -255,30 +255,62 @@ repli interpréteur transparent.
 **Sortie :** les 16 ROMs tournent via le chemin recompilé avec des résultats
 identiques à l'interpréteur ; gain de perf mesuré et documenté ; build Windows OK.
 
-## M5 — Outils, robustesse, confort (4–6 semaines, puis continu)
+## M5 — Outils, robustesse, confort (8–12 semaines, puis continu)
+
+> Découpage issu de `docs/RECHERCHE-WIDESCREEN-16-9.md` : pas de patch ASM
+> universel ; le 16:9 complet combine (1) PPU/BSO à parité bsnes-hd,
+> (2) pipeline ROM BPS/IPS + identité/hashs, (3) overrides/hooks par jeu sur
+> le C généré, avec repli 4:3 fail-closed. La priorité est donnée à ces trois
+> blocs ; les autres outils M5 s'y greffent.
+
+### M5-A — Parité PPU widescreen / bsnes-hd (P0–P1, ~11–17 j)
+
+| ID | Tâche | Prio | Effort | Critère de sortie |
+|----|-------|------|--------|-------------------|
+| A1 | `WidescreenConfig` par ROM/profil + parseur/sérialiseur `.bso` (découverte `<rom>.bso`, réglages F1, CLI, valeurs `w`, `s`, `W`, `b/B/c/C`, `m`, `i`, `I`, `S`, `p`, `o`) | P0 | 1–2 j | clés documentées, défauts Mode 7 + 4:3 sans config, tests parse/round-trip/fixtures |
+| A2 | Géométrie variable : largeur/ratio (`W` 48/64/96/112/128 ou 16:9/2:1/21:9/24:9), PAR/overscan, framebuffer max 512×224 (hi-res 1024×448), marqueurs de debug des marges | P0 | 2–3 j | 4:3 bit-identique à marge 0 ; tests dimensions/bornes/overscan |
+| A3 | Sprites dans les marges : modes `safe` (débord partiel), `unsafe` (entièrement en marge), `clip`, `none` ; OAM X 9 bits ; option budget scanline étendu ; priorité OAM/color math | P0 | 2–3 j | tests synthétiques safe/unsafe/clip/none + non-régression 4:3 |
+| A4 | Configuration par couche BG : `on`/`off`/`autoHor`/`autoHor&Ver`/`crop`/`cropAuto`/`disable`, seuils par ligne (`<N`/`>N`), modes 0–6 + Mode 7, mode `all` expérimental | P1 | 3–4 j | tests par mode/couche/ligne/crop ; plus de rebouclage non demandé ; fallback backdrop |
+| A5 | Fenêtres/color math : `ignore window` (`none`/`outside`/`outside&always`/`all`), x de repli `I` réglable, stretch windowing `S2` (`f(x)=2x−128`) | P1 | 2–3 j | tests fenêtres/HDMA/color math ; F-Zero/FF VI scenarios synthétiques |
+| A6 | Validation widescreen : captures/diffs par frame, comparaison locale bsnes-hd (pas MesenCE), tests synthétiques couche par couche, budget de performance | P1 | 2 j | suite unitaire + captures de référence ; 4:3 bit-identique ; pas de régression audio/IPS |
+
+### M5-B — Pipeline ROM BPS/IPS + base de hashs (P0–P1, ~5–7 j)
+
+| ID | Tâche | Prio | Effort | Critère de sortie |
+|----|-------|------|--------|-------------------|
+| B1 | Applicateurs IPS/BPS (en mémoire et CLI `--patch`/auto-découverte `.ips`/`.bps`), vérification tailles/CRC32/SHA-256 BPS, écriture atomique, refus propres | P0 | 2 j | fixtures libres IPS/BPS valides, corrompues, mauvaises sources rejetées |
+| B2 | Base d'identité/hashs ROM : CRC32/SHA-1/SHA-256/taille, lookup DAT local fourni par l'utilisateur (No-Intro/Redump, jamais embarqué sans licence), titre/région/révision/profil, heuristiques de secours | P1 | 2 j | lookup + fallback testés sans ROM commerciale dans le dépôt |
+| B3 | Intégration `recompile`/runtime/BSO : manifeste sur ROM patchée, erreur explicite de hash si `--recompiled` ne correspond plus, profil + BSO associés au ROM patché | P1 | 1–2 j | patch → recompile → run OK ; mismatch de hash clair |
+| B4 | Tests CLI/CI et règle zéro ROM/patch tiers dans le dépôt | P1 | 1 j | CI verte sur fixtures synthétiques/libres |
+
+### M5-C — Outils d'auteur + overrides/hooks par jeu (P1–P2, ~12–20 j + profils)
+
+| ID | Tâche | Prio | Effort | Critère de sortie |
+|----|-------|------|--------|-------------------|
+| C1 | Outils d'auteur : import symboles `.sym` (WLA-DX), mapping ROM→C généré, trace PPU (`BGMODE/BGSC/HOFS/VOFS/OAM/HDMAEN`), captures/diffs par frame, recherche variables caméra, gates de scène | P1 | 4–6 j | un profil de scène peut être capturé/diagnostiqué sans debugger externe |
+| C2 | Framework d'overrides/hooks : règles déclaratives par hash ROM/profil appliquées au C généré (idempotent, fail-loud, versionné avec le codegen/ABI), ancrages motifs/symboles, kill-switches runtime, `marge=0` bit-identique | P1 | 4–6 j | réapplication idempotente, échec si ancre absente, tests 4:3 bit-identique |
+| C3 | Guide/checklist des patterns P1–P16 (culling/spawn symétriques, OAM bit 9, staging, HUD, fenêtres HDMA, 4:3 fail-closed) et profil pilote Mode 7 (*F-Zero* déjà présent) | P2 | 2–3 j | checklist relue + profil F-Zero BSO/override validé |
+| C4 | Premier profil 2D (BG 64 tuiles, jeu hors traductions FR ou overrides par motifs) : caméra/culling/spawn/OAM/HUD/fenêtres, budget sprites | P2 | 5–10 j | scène étendue sans pop/rebouclage, repli 4:3 hors scènes prouvées |
+| C5 | R&D shadow tilemap monde (BG streamés 32 tuiles, style DKC1Recomp) : prototype isolé, sans engagement de couverture | P3 (M6 si non concluant) | 3–5 j | prototype documenté, critères perf/fail-closed |
+
+### M5-D — Reste des outils et confort (existant, ~4–6 sem.)
 
 - Save states, rewind, frame advance, replay déterministe.
-- Confort vidéo (déjà amorcé en fin M3) : overlay de réglages `F1`
-  (canvas 16:9 progressif, cible interne jusqu'à 4K UHD 3840×2160, aspects
-  16:9 actif/4:3/natif, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`, fenêtres
-  16:9, plein écran, IPS, bandes noires automatiques), fenêtre redimensionnable
-  et persistance des réglages. Extension PPU 16:9 générique livrée (352×224,
-  48 colonnes de chaque côté, scènes Mode 7 par défaut comme bsnes-hd,
-  sprites limités à la zone native ; réglages/patchs widescreen par jeu pour
-  les BG modes 0–6 et la caméra à prévoir plus tard). Backend graphique GPU à
-  prévoir (SDL_GPU/Vulkan multiplateforme) pour les shaders avancés type CRT,
-  pixel remaster et éclairage dynamique.
-- Debug : mapping ROM → fonction C générée, import de symboles `.sym` (WLA-DX),
-  trace CPU, breakpoints, viewers VRAM/OAM/CGRAM, désassemblage autour du PC.
-- Base de cartouches (No-Intro/Redump, tables de boards type ares/bsnes) avec
-  heuristiques en secours ; support IPS/BPS ; détection CRC32/SHA-256 ;
-  tolérance aux checksums invalides (romhacks).
+- Debug : viewers VRAM/OAM/CGRAM, désassemblage autour du PC, breakpoints
+  (mutualisés avec C1).
 - Cheats Game Genie / Pro Action Replay.
-- Quirks de précision : open bus, latches, comportements de révision PPU1/PPU2.
-- Performance : profiling, regroupement de blocs, options de compilation.
-- Packaging Linux et Windows (archive + SDL3), documentation utilisateur.
+- Quirks de précision : open bus, latches, révisions PPU1/PPU2.
+- Performance : profiling, regroupement de blocs, options de compilation
+  (dont budget du rendu 16:9).
+- Packaging Linux/Windows et documentation utilisateur.
+- Backend graphique GPU (SDL_GPU/Vulkan, Metal via SDL_GPU sur Apple) pour
+  shaders CRT/pixel remaster, en conservant SDL_Renderer en repli.
 
-**Sortie :** outil utilisable au quotidien par quelqu'un d'autre que le développeur.
+**Sortie M5 :** parité fonctionnelle PPU/BSO avec bsnes-hd (config par
+ROM/couche, sprites/windows/largeur), pipeline BPS/IPS + base de hashs,
+framework d'overrides idempotent/fail-loud avec au moins un profil Mode 7
+(*F-Zero*) et un profil 2D BG 64 tuiles validés, 4:3 bit-identique garanti,
+outil utilisable au quotidien.
 
 ## M6 — Extension de la ludothèque (long terme)
 
