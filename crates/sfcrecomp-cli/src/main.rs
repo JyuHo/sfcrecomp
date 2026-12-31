@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::rom_patch::{PatchFormat, apply_patch, discover_patch};
 use sfcrecomp_core::widescreen::{WidescreenConfig, WsMode, discover_bso, parse_bso};
 use sfcrecomp_core::{InputDevice, Snes};
 
@@ -61,6 +62,13 @@ enum Command {
         /// `<rom>.bso` découvert automatiquement à côté de la ROM).
         #[arg(long)]
         bso: Option<PathBuf>,
+        /// Patch IPS/BPS à appliquer en mémoire avant exécution (défaut :
+        /// `<rom>.bps` ou `<rom>.ips` découvert automatiquement).
+        #[arg(long)]
+        patch: Option<PathBuf>,
+        /// Ignore le patch IPS/BPS découvert automatiquement à côté de la ROM.
+        #[arg(long, conflicts_with = "patch")]
+        no_patch: bool,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -69,6 +77,13 @@ enum Command {
         /// Répertoire de sortie du projet C généré.
         #[arg(short, long)]
         output: PathBuf,
+        /// Patch IPS/BPS à appliquer avant analyse/recompilation (défaut :
+        /// `<rom>.bps` ou `<rom>.ips` découvert automatiquement).
+        #[arg(long)]
+        patch: Option<PathBuf>,
+        /// Ignore le patch IPS/BPS découvert automatiquement.
+        #[arg(long, conflicts_with = "patch")]
+        no_patch: bool,
     },
     /// Lance les tests de validation disponibles (M1+).
     Test {
@@ -114,6 +129,8 @@ fn main() -> ExitCode {
             recompiled,
             widescreen,
             bso,
+            patch,
+            no_patch,
         } => {
             let result = if headless {
                 run_headless(
@@ -127,6 +144,8 @@ fn main() -> ExitCode {
                     recompiled.as_deref(),
                     widescreen,
                     bso.as_deref(),
+                    patch.as_deref(),
+                    no_patch,
                 )
             } else if hash_frames || dump_frame.is_some() || dump_audio.is_some() {
                 Err(
@@ -141,6 +160,8 @@ fn main() -> ExitCode {
                     port2,
                     recompiled.as_deref(),
                     bso.as_deref(),
+                    patch.as_deref(),
+                    no_patch,
                 )
             };
             match result {
@@ -151,9 +172,23 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Command::Recompile { rom, output } => match sfcrecomp_recomp::recompile_file(&rom, &output)
-        {
-            Ok(report) => {
+        Command::Recompile {
+            rom,
+            output,
+            patch,
+            no_patch,
+        } => {
+            let result = (|| -> Result<(), String> {
+                let (cart, patch_info) =
+                    load_cartridge_with_patch(&rom, patch.as_deref(), no_patch)?;
+                if let Some(info) = &patch_info {
+                    println!(
+                        "Patch : {} ({}) appliqué avant recompilation",
+                        info.path.display(),
+                        info.format
+                    );
+                }
+                let report = sfcrecomp_recomp::recompile_cart(&cart, &output)?;
                 let total_instr: u32 = report.manifest.blocks.iter().map(|b| b.instructions).sum();
                 println!("ROM : {}", rom.display());
                 println!(
@@ -169,13 +204,16 @@ fn main() -> ExitCode {
                     report.library_path.display(),
                     report.compiler
                 );
-                ExitCode::SUCCESS
+                Ok(())
+            })();
+            match result {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    eprintln!("sfcrecomp: {msg}");
+                    ExitCode::from(1)
+                }
             }
-            Err(msg) => {
-                eprintln!("sfcrecomp: {msg}");
-                ExitCode::from(1)
-            }
-        },
+        }
         Command::Test { filter } => not_yet_implemented(
             "test",
             "M1",
@@ -184,8 +222,44 @@ fn main() -> ExitCode {
     }
 }
 
-fn load_cartridge(rom: &std::path::Path) -> Result<Cartridge, String> {
-    Cartridge::from_file(rom).map_err(|e| format!("{}: {e}", rom.display()))
+struct PatchInfo {
+    path: PathBuf,
+    format: PatchFormat,
+}
+
+/// Charge une ROM et applique un patch IPS/BPS explicite ou découvert
+/// (`<rom>.bps` puis `<rom>.ips`). Le patch est appliqué au ROM headerless,
+/// avant `Cartridge` (donc avant `recompile` et la vérification de manifeste).
+fn load_cartridge_with_patch(
+    rom: &std::path::Path,
+    patch: Option<&std::path::Path>,
+    no_patch: bool,
+) -> Result<(Cartridge, Option<PatchInfo>), String> {
+    let data = std::fs::read(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
+    let patch_path = if no_patch {
+        None
+    } else if let Some(p) = patch {
+        Some(p.to_path_buf())
+    } else {
+        discover_patch(rom).map(|m| m.path)
+    };
+    let Some(patch_path) = patch_path else {
+        let cart = Cartridge::from_bytes(data).map_err(|e| format!("{}: {e}", rom.display()))?;
+        return Ok((cart, None));
+    };
+    let patch_data = std::fs::read(&patch_path)
+        .map_err(|e| format!("lecture patch {}: {e}", patch_path.display()))?;
+    let patched = apply_patch(&data, &patch_data)
+        .map_err(|e| format!("{} (patch {}) : {e}", rom.display(), patch_path.display()))?;
+    let cart = Cartridge::from_bytes(patched.rom)
+        .map_err(|e| format!("{} (après patch): {e}", rom.display()))?;
+    Ok((
+        cart,
+        Some(PatchInfo {
+            path: patch_path,
+            format: patched.format,
+        }),
+    ))
 }
 
 /// Résout la configuration widescreen : `--bso` explicite, sinon découverte
@@ -313,8 +387,17 @@ fn run_gui(
     port2: PortDeviceArg,
     recompiled: Option<&std::path::Path>,
     bso: Option<&std::path::Path>,
+    patch: Option<&std::path::Path>,
+    no_patch: bool,
 ) -> Result<(), String> {
-    let cart = load_cartridge(rom)?;
+    let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
+    if let Some(info) = &patch_info {
+        eprintln!(
+            "sfcrecomp: patch {} ({}) appliqué",
+            info.path.display(),
+            info.format
+        );
+    }
     let title = if cart.title.is_empty() {
         "sfcrecomp".to_string()
     } else {
@@ -363,9 +446,14 @@ fn run_headless(
     recompiled: Option<&std::path::Path>,
     widescreen: bool,
     bso: Option<&std::path::Path>,
+    patch: Option<&std::path::Path>,
+    no_patch: bool,
 ) -> Result<(), String> {
-    let cart = load_cartridge(rom)?;
+    let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
     println!("ROM : {}", rom.display());
+    if let Some(info) = &patch_info {
+        println!("Patch : {} ({}) appliqué", info.path.display(), info.format);
+    }
     println!(
         "Titre : {}",
         if cart.title.is_empty() {
@@ -545,6 +633,8 @@ mod tests {
                 recompiled,
                 widescreen,
                 bso,
+                patch,
+                no_patch,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(headless);
@@ -557,6 +647,8 @@ mod tests {
                 assert!(recompiled.is_none());
                 assert!(!widescreen);
                 assert!(bso.is_none());
+                assert!(patch.is_none());
+                assert!(!no_patch);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
@@ -577,9 +669,16 @@ mod tests {
         let cli = Cli::try_parse_from(["sfcrecomp", "recompile", "rom.sfc", "-o", "out"])
             .expect("arguments valides");
         match cli.command {
-            Command::Recompile { rom, output } => {
+            Command::Recompile {
+                rom,
+                output,
+                patch,
+                no_patch,
+            } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert_eq!(output, PathBuf::from("out"));
+                assert!(patch.is_none());
+                assert!(!no_patch);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
