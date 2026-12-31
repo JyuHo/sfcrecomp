@@ -3347,16 +3347,16 @@ mod tests {
         ppu.set_widescreen(true);
         ppu.begin_frame(224, false);
         ppu.prepare_line(1, 0);
-        let px = |col: usize| {
+        let px = |p: &Ppu, col: usize| {
             let off = col * 3;
-            (ppu.fb[off], ppu.fb[off + 1], ppu.fb[off + 2])
+            (p.fb[off], p.fb[off + 1], p.fb[off + 2])
         };
-        assert_eq!(px(0), (255, 0, 0));
-        assert_eq!(px(351), (255, 0, 0));
+        assert_eq!(px(&ppu, 0), (255, 0, 0));
+        assert_eq!(px(&ppu, 351), (255, 0, 0));
         ppu.render_pixel(0, 0);
-        assert_eq!(px(WIDESCREEN_MARGIN), (255, 0, 0));
+        assert_eq!(px(&ppu, WIDESCREEN_MARGIN), (255, 0, 0));
         ppu.send_frame();
-        assert_eq!(px(0), (255, 0, 0));
+        assert_eq!(px(&ppu, 0), (255, 0, 0));
     }
 
     #[test]
