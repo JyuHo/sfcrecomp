@@ -236,3 +236,50 @@ fn cli_recompile_uses_patched_rom_hash() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_identify_prints_hashes_and_matches_local_dat() {
+    use sfcrecomp_core::hash_db::RomIdentity;
+
+    let dir = setup("identify");
+    let (rom, rom_bytes) = write_rom(&dir, "game.sfc");
+    let rom_s = rom.to_str().unwrap();
+    let id = RomIdentity::from_bytes(&rom_bytes);
+
+    let out = run_cli(&["identify", "--no-patch", rom_s]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&id.crc32_hex()), "{stdout}");
+    assert!(stdout.contains(&id.sha1_hex()), "{stdout}");
+    assert!(stdout.contains(&id.sha256_hex()), "{stdout}");
+
+    let dat = dir.join("db.dat");
+    let xml = format!(
+        "<datafile><game name=\"Jeu Synthétique (USA)\"><rom name=\"game.sfc\" size=\"{}\" crc=\"{}\" sha1=\"{}\" sha256=\"{}\"/></game></datafile>",
+        id.size,
+        id.crc32_hex(),
+        id.sha1_hex(),
+        id.sha256_hex()
+    );
+    fs::write(&dat, xml).unwrap();
+    let out = run_cli(&[
+        "identify",
+        "--no-patch",
+        "--dat",
+        dat.to_str().unwrap(),
+        rom_s,
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Jeu Synthétique (USA)"), "{stdout}");
+
+    let _ = fs::remove_dir_all(&dir);
+}

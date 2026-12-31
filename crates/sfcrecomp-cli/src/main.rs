@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::hash_db::{RomDatabase, RomIdentity};
 use sfcrecomp_core::rom_patch::{PatchFormat, apply_patch, discover_patch};
 use sfcrecomp_core::widescreen::{WidescreenConfig, WsMode, discover_bso, parse_bso};
 use sfcrecomp_core::{InputDevice, Snes};
@@ -84,6 +85,21 @@ enum Command {
         /// Ignore le patch IPS/BPS découvert automatiquement.
         #[arg(long, conflicts_with = "patch")]
         no_patch: bool,
+    },
+    /// Affiche l'identité d'une ROM (CRC32/SHA-1/SHA-256) et l'éventuelle
+    /// correspondance dans un DAT No-Intro/Redump local.
+    Identify {
+        /// Chemin de la ROM (.sfc / .smc).
+        rom: PathBuf,
+        /// Patch IPS/BPS à appliquer avant identification (défaut : découverte).
+        #[arg(long)]
+        patch: Option<PathBuf>,
+        /// Ignore le patch IPS/BPS découvert automatiquement.
+        #[arg(long, conflicts_with = "patch")]
+        no_patch: bool,
+        /// Fichier DAT XML No-Intro/Redump local (jamais embarqué).
+        #[arg(long)]
+        dat: Option<PathBuf>,
     },
     /// Lance les tests de validation disponibles (M1+).
     Test {
@@ -214,6 +230,18 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Identify {
+            rom,
+            patch,
+            no_patch,
+            dat,
+        } => match run_identify(&rom, patch.as_deref(), no_patch, dat.as_deref()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("sfcrecomp: {msg}");
+                ExitCode::from(1)
+            }
+        },
         Command::Test { filter } => not_yet_implemented(
             "test",
             "M1",
@@ -260,6 +288,61 @@ fn load_cartridge_with_patch(
             format: patched.format,
         }),
     ))
+}
+
+fn run_identify(
+    rom: &std::path::Path,
+    patch: Option<&std::path::Path>,
+    no_patch: bool,
+    dat: Option<&std::path::Path>,
+) -> Result<(), String> {
+    let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
+    println!("ROM : {}", rom.display());
+    if let Some(info) = &patch_info {
+        println!("Patch : {} ({}) appliqué", info.path.display(), info.format);
+    }
+    println!(
+        "Titre : {}",
+        if cart.title.is_empty() {
+            "<sans titre>"
+        } else {
+            &cart.title
+        }
+    );
+    println!(
+        "Mapping : {} | région : {:?} | SRAM : {} octets | checksum {}",
+        cart.mapping,
+        cart.region,
+        cart.sram_size(),
+        if cart.checksum_valid {
+            "valide"
+        } else {
+            "invalide"
+        }
+    );
+    let identity = RomIdentity::from_bytes(&cart.rom);
+    println!(
+        "Identité : taille={} crc32={} sha1={} sha256={}",
+        identity.size,
+        identity.crc32_hex(),
+        identity.sha1_hex(),
+        identity.sha256_hex()
+    );
+    if let Some(dat_path) = dat {
+        let db = RomDatabase::from_file(dat_path)?;
+        match db.lookup(&identity) {
+            Some(entry) => {
+                println!(
+                    "DAT : {} | {} (entrées={})",
+                    entry.game,
+                    entry.rom_name,
+                    db.len()
+                );
+            }
+            None => println!("DAT : aucune correspondance ({})", dat_path.display()),
+        }
+    }
+    Ok(())
 }
 
 /// Résout la configuration widescreen : `--bso` explicite, sinon découverte
@@ -380,6 +463,7 @@ fn save_sram_file(snes: &mut Snes, rom: &std::path::Path) -> Result<(), String> 
     std::fs::write(&path, snes.sram()).map_err(|e| format!("écriture SRAM {}: {e}", path.display()))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gui(
     rom: &std::path::Path,
     frames: Option<u64>,
@@ -721,6 +805,26 @@ mod tests {
         match cli.command {
             Command::Run { recompiled, .. } => {
                 assert_eq!(recompiled, Some(PathBuf::from("build/game")));
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_identify_command() {
+        let cli = Cli::try_parse_from(["sfcrecomp", "identify", "--dat", "db.dat", "rom.sfc"])
+            .expect("arguments valides");
+        match cli.command {
+            Command::Identify {
+                rom,
+                dat,
+                patch,
+                no_patch,
+            } => {
+                assert_eq!(rom, PathBuf::from("rom.sfc"));
+                assert_eq!(dat, Some(PathBuf::from("db.dat")));
+                assert!(patch.is_none());
+                assert!(!no_patch);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
