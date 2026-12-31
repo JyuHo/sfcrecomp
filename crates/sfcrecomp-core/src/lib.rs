@@ -13,7 +13,9 @@ pub mod apu;
 pub mod bus;
 pub mod cartridge;
 pub mod cpu;
+pub mod hash_db;
 pub mod ppu;
+pub mod rom_patch;
 pub mod system;
 pub mod widescreen;
 
