@@ -38,10 +38,10 @@
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
 support au cas par cas.
 
-**Statut :** M0, M1 et M2 livrés (M2 : 2026-12-31, limites de finition
-documentées ci-dessous) ; jalon actif : **M3** (S-DSP + audio SDL3 + SPC700
-validé 256 000 cas SingleStepTests/spc700 ; entrées complètes et sauvegardes
-en cours).
+**Statut :** M0, M1 et M2 livrés, finitions M2 comprises (2026-12-31) ;
+jalon actif : **M3** (S-DSP + audio SDL3 + SPC700 validé 256 000 cas
+SingleStepTests/spc700 ; entrées complètes, sauvegardes SRAM et comparaison
+audio Mesen en cours).
 
 ---
 
@@ -108,10 +108,21 @@ NTSC/PAL, vsync). Validation : F-Zero 160/160 frames identiques à Mesen2,
 snes-test-roms à 120 frames ; SingleStepTests 65816 (5 080 400 cas) et SPC700
 (256 000 cas) 0 échec.
 
-**Limites restantes (finitions M2, non bloquantes pour M3) :** hi-res/pseudo-
-hi-res 512 px, entrelacement, échantillonnage des modes 5/6 via le cache de
-prélecture et validation d'offset-per-tile ; la comparaison hash audio et les
-sauvegardes SRAM restent en M3.
+**Finitions M2 livrées (2026-12-31) :** sortie **512×478** en hi-res
+(`SETINI.8`), modes 5/6 et entrelacement (sinon 256×239), échantillonnage des
+deux demi-pixels des modes 5/6 via le cache de prélecture (mosaïque, h-scroll,
+tuiles 16 px), pseudo-hi-res en mode 1–4, color math hi-res fidèle à Mesen
+(écran principal/secondaire, couleur fixe si subscreen absent, halve, clip et
+prevent par fenêtre, brillance), double tampon et `SendFrame` de Mesen
+(préservation du champ entrelacé, bandes noires effacées après le hash de fin
+de trame), bascules hi-res/interlace en cours de trame (`ConvertToHiRes`),
+priorités OBJ du mode 6, lignes 263/313 en entrelacement NTSC/PAL, overscan
+entrelacé, et validation d'offset-per-tile (modes 2/4/6, y compris hi-res et
+entrelacé). Validation différentielle MesenCE sur scènes synthétiques couvrant
+modes 0–7, sprites, fenêtres, color math, mosaïque, brightness, PAL/NTSC,
+bascules mi-trame et intermédiaires de double tampon : toutes les frames
+identiques. Côté M3, la comparaison hash audio et les sauvegardes SRAM restent
+à ajouter.
 
 **Objectif :** image exacte, premier jeu jouable.
 
@@ -261,6 +272,6 @@ et sa validation contre la référence.
 - [x] PPU Rust dot-level : BG 0–7, Mode 7 et EXTBG, sprites (limites 32/34 slivers, priorité OAM, rotation), CGRAM/VRAM/OAM, fenêtres, color math, mosaic, brightness, overscan, latchs et buffer de lecture.
 - [x] Synchro CPU/PPU master clock, DRAM refresh, ligne 240 raccourcie, alignement power-on ; DMA/HDMA 8 canaux avec coûts/alignements Mesen ; NMI/VBlank/RDNMI et timers IRQ H/V ; WAI.
 - [x] APU S-SMP/SPC700 (ARAM 64 Ko, table 256 opcodes validée cycles compris, timers à deux étages, ports) + moniteur IPL natif sans ROM propriétaire cadencé au cycle SPC ; S-DSP de base en place (M3 en cours).
-- [x] Frontend SDL3 chargé dynamiquement (`libSDL3.so.0`/`SDL3.dll`) : fenêtre 256×239×3, vsync, clavier, frame pacing NTSC/PAL ; mode headless partageant le même cœur.
+- [x] Frontend SDL3 chargé dynamiquement (`libSDL3.so.0`/`SDL3.dll`) : fenêtre 256×239×3 (texture recréée dynamiquement en 512×478 hi-res/entrelacé), vsync, clavier, frame pacing NTSC/PAL ; mode headless partageant le même cœur.
 - [x] Harnais Mesen2 fiabilisé (`--snes.DisableFrameSkipping=true`, `RamPowerOnState=AllZeros`) et validé : F-Zero 160/160, 8 jeux locaux 120/120 (Chrono Trigger, FF6 et Aladdin 300/300), snes-test-roms 29/29 identiques sur 120 frames ; SingleStepTests 65816 (5 080 400 cas) et SPC700 (256 000 cas) OK.
-- [ ] Finitions M2 : hi-res/pseudo-hi-res 512 px, interlace, échantillonnage des modes 5/6 via le cache de prélecture et validation d'offset-per-tile.
+- [x] Finitions M2 : hi-res/pseudo-hi-res 512×478, entrelacement NTSC/PAL et overscan (263/313 lignes), échantillonnage des modes 5/6 via le cache de prélecture, color math hi-res et bascules mi-trame, double tampon Mesen, priorités OBJ mode 6, offset-per-tile modes 2/4/6 validé (scènes synthétiques différentielles MesenCE toutes identiques).

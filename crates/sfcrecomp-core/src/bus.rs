@@ -615,7 +615,11 @@ impl Bus {
     fn begin_new_frame(&mut self) {
         self.odd_frame = !self.odd_frame;
         let overscan = self.ppu.setini & 0x04 != 0;
-        let (visible, vbstart, total) = geometry(self.region, overscan);
+        let (visible, vbstart, mut total) = geometry(self.region, overscan);
+        if self.ppu.setini & 0x01 != 0 && !self.odd_frame {
+            // Entrelacement : trames de 263/313 lignes pour $213f.7=0.
+            total = total.saturating_add(1);
+        }
         self.frame_visible_lines = visible;
         self.frame_vblank_start = vbstart;
         self.total_lines = total;
@@ -636,6 +640,8 @@ impl Bus {
             let h = self.ppu.frame_hash();
             self.frame_hashes.push(h);
         }
+        // SendFrame de Mesen intervient après l'événement EndFrame (hash).
+        self.ppu.send_frame();
         if self.joypad_enable {
             self.latch_joypads();
         }

@@ -90,7 +90,9 @@ cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
 
 `--frames` est obligatoire pour borner le mode headless (défaut 60) et optionnel
 en mode fenêtre. `--hash-frames` émet les hashes de frames au format du harnais
-Mesen2 ; `--dump-frame` écrit la dernière frame en RGB24 brut (256×239×3 octets).
+Mesen2 ; `--dump-frame` écrit la dernière frame en RGB24 brut (256×239×3 octets,
+ou 512×478×3 en hi-res/entrelacé ; les dimensions sont aussi imprimées au
+format `DONE ... width=... height=...`).
 `--dump-audio` écrit la sortie du S-DSP en WAV PCM16 stéréo 32 kHz (utile pour
 écouter ou analyser une piste sans périphérique audio).
 
@@ -140,12 +142,28 @@ Hashes de frames comparés à MesenCE 2.2.1 avec les réglages ci-dessus :
   embarquée), horloge SPC 1 025 280 Hz alignée sur MesenCE, timers à deux
   étages, visibilité des ports CPU et écritures de ports SPC au cycle d'accès
   réel ; handshakes de boot identiques à MesenCE sur F-Zero et Chrono Trigger.
+- **Finitions PPU M2 (scènes synthétiques libres, 1–5 frames)** : sorties
+  dynamiques 256×239 / 512×478 identiques à MesenCE sur :
+  - hi-res modes 5/6, pseudo-hi-res `SETINI.8` en modes 1–4, entrelacement
+    NTSC/PAL avec et sans overscan (2 trames entrelacées conservées, lignes
+    263/313), sprites (dont bit OBJ interlace), bascule hi-res/interlace en
+    cours de trame (`ConvertToHiRes`) et changement de mode mi-trame ;
+  - échantillonnage des modes 5/6 via le cache de prélecture (h-scroll fin,
+    tuiles larges, flips, palettes, trous transparents), mosaïque horizontale
+    et verticale en modes 0/1/5/6 ;
+  - color math hi-res et standard : addition/soustraction, halve, couleur fixe,
+    subscreen absent, clip/prevent Outside/Inside/Always, fenêtres couleur,
+    brightness, color math sur sprites/backdrop, mode direct color 3/4 ;
+  - offset-per-tile modes 2/4/6 (BG1/BG2, offsets horizontaux/verticaux,
+    priorité d'écriture BG3/BG2, combinaisons avec color math et entrelacement) ;
+  - priorités OBJ/BG du mode 6 et double tampon Mesen (`SendFrame` après le hash
+    de fin de trame, y compris les frames transitoires de changement de
+    résolution).
 
-Limites M2 connues : pas de sortie hi-res/pseudo-hi-res 512 px, entrelacement
-partiel, échantillonnage des modes 5/6 encore routé par le rendu historique et
-offset-per-tile à valider. Côté M3, le S-DSP et l'interpréteur SPC700 sont en
-place (audio non silencieux vérifié sur F-Zero, Zelda ALttP et Aladdin) ; la
-comparaison hash audio avec Mesen2 et la persistance SRAM restent à ajouter.
+Limites M2 restantes : aucune sur le périmètre prévu. Côté M3, le S-DSP et
+l'interpréteur SPC700 sont en place (audio non silencieux vérifié sur F-Zero,
+Zelda ALttP et Aladdin) ; la comparaison hash audio avec Mesen2 et la
+persistance SRAM restent à ajouter.
 
 ## ROMs locales et No-Intro
 
@@ -227,7 +245,8 @@ sfcrecomp) : FNV-1a 64 bits (offset `0xcbf29ce484222325`, prime
 
 Le hash inclut les dimensions : une différence de résolution/overscan est donc
 détectée explicitement. Mesen2 avec ses réglages par défaut produit ici des
-frames `256×239` (zone active 224 lignes centrée avec 7+8 lignes noires si
+frames `256×239`, ou `512×478` en hi-res/entrelacé (zone active 224 lignes
+centrée avec 7+8 lignes noires si
 overscan off, plein cadre 239 lignes si `SETINI.2` actif), comme le framebuffer
 de sfcrecomp.
 

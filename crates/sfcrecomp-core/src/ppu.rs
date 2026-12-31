@@ -149,8 +149,19 @@ pub struct Ppu {
     pub visible_lines: usize,
     pub row_offset: usize,
     pub hires: bool,
+    pub high_res_output: bool,
+    pub screen_interlace: bool,
+    interlaced_frame: bool,
+    hires_mosaic_color: [u16; 4],
+    hires_mosaic_priority: [u8; 4],
+    hires_prev_main: [u8; 3],
+    hires_prev_allow: bool,
+    hires_prev_sub_present: bool,
+    fb_backup: Vec<u8>,
+    overscan_frame: bool,
     sprite_row: Vec<u16>,
     line_prepared: bool,
+    line_drawn: usize,
     mosaic_counter: u8,
     line_v: u16,
 }
@@ -246,14 +257,25 @@ impl Ppu {
             sprite_priority: [0xFF; 256],
             sprite_colors: [0; 256],
             sprite_palette: [0; 256],
-            fb: vec![0u8; 256 * 239 * 3],
+            fb: vec![0u8; 512 * 478 * 3],
+            fb_backup: vec![0u8; 512 * 478 * 3],
             width: 256,
             height: 239,
             visible_lines: height,
             row_offset: 7,
             hires: false,
+            high_res_output: false,
+            screen_interlace: false,
+            interlaced_frame: false,
+            hires_mosaic_color: [0; 4],
+            hires_mosaic_priority: [0; 4],
+            hires_prev_main: [0; 3],
+            hires_prev_allow: false,
+            hires_prev_sub_present: false,
+            overscan_frame: false,
             sprite_row: vec![0u16; 512],
             line_prepared: false,
+            line_drawn: 0,
             mosaic_counter: 0,
             line_v: 0,
         }
@@ -344,31 +366,148 @@ impl Ppu {
         self.sprite_colors = [0; 256];
         self.sprite_palette = [0; 256];
         self.fb.fill(0);
+        self.fb_backup.fill(0);
+        self.overscan_frame = false;
+        self.high_res_output = false;
+        self.screen_interlace = false;
+        self.interlaced_frame = false;
+        self.hires_mosaic_color = [0; 4];
+        self.hires_mosaic_priority = [0; 4];
+        self.hires_prev_main = [0; 3];
+        self.hires_prev_allow = false;
+        self.hires_prev_sub_present = false;
+        self.width = 256;
+        self.height = 239;
         self.line_prepared = false;
+        self.line_drawn = 0;
     }
 
     // ------------------------------------------------------- framebuffer
 
+    fn live_double_width(&self) -> bool {
+        (self.setini & 0x08) != 0 || matches!(self.bgmode & 7, 5 | 6)
+    }
+
+    fn live_screen_interlace(&self) -> bool {
+        (self.setini & 0x01) != 0
+    }
+
+    /// ConvertToHiRes de Mesen : si le mode hi-res/entrelacé est activé en
+    /// cours de trame active, convertit le buffer 256×239 déjà dessiné vers
+    /// la disposition 512×478 et bascule immédiatement la sortie.
+    fn maybe_convert_to_hires(&mut self) {
+        let live_dw = self.live_double_width();
+        let live_int = self.live_screen_interlace();
+        if self.high_res_output
+            || !(live_dw || live_int)
+            || self.cur_scanline == 0
+            || self.vblank
+            || self.width != 256
+            || self.height != 239
+        {
+            return;
+        }
+        let old = self.fb[..256 * 239 * 3].to_vec();
+        let mut newfb = vec![0u8; 512 * 478 * 3];
+        let scanline = (self.cur_scanline as usize).saturating_sub(1) + self.row_offset;
+        if scanline < 239 {
+            let mut copy_row = |i: usize, prefix: usize| {
+                if i >= 239 {
+                    return;
+                }
+                let src_base = i * 256 * 3;
+                let dst_even = (i * 2) * 512 * 3;
+                let dst_odd = (i * 2 + 1) * 512 * 3;
+                for x in 0..prefix.min(256) {
+                    let s = src_base + x * 3;
+                    let r = old[s];
+                    let g = old[s + 1];
+                    let b = old[s + 2];
+                    let d0 = dst_even + (x * 2) * 3;
+                    newfb[d0] = r;
+                    newfb[d0 + 1] = g;
+                    newfb[d0 + 2] = b;
+                    newfb[d0 + 3] = r;
+                    newfb[d0 + 4] = g;
+                    newfb[d0 + 5] = b;
+                    let d1 = dst_odd + (x * 2) * 3;
+                    newfb[d1] = r;
+                    newfb[d1 + 1] = g;
+                    newfb[d1 + 2] = b;
+                    newfb[d1 + 3] = r;
+                    newfb[d1 + 4] = g;
+                    newfb[d1 + 5] = b;
+                }
+            };
+            for i in 0..scanline {
+                copy_row(i, 256);
+            }
+            if scanline < 239 && self.line_drawn > 0 {
+                copy_row(scanline, self.line_drawn);
+            }
+        }
+        self.fb = newfb;
+        self.width = 512;
+        self.height = 478;
+        self.high_res_output = true;
+        self.hires = live_dw;
+        self.screen_interlace = live_int;
+    }
+
     /// Prépare une frame : sortie 256×239 comme Mesen (zone active centrée
     /// avec 7 lignes noires en haut et 8 en bas si l'overscan est désactivé ;
     /// plein cadre 239 lignes si overscan activé).
+    ///
+    /// Reproduit le double tampon de Mesen : la trame est dessinée dans le
+    /// tampon courant après échange avec le tampon précédent ; si la trame
+    /// précédente était entrelacée, le contenu précédent est recopié pour
+    /// conserver l'autre champ. Le nettoyage des bandes noires est différé à
+    /// `send_frame` (après le hash de trame), comme `SendFrame` de Mesen.
     pub fn begin_frame(&mut self, visible_lines: usize, overscan: bool) {
+        std::mem::swap(&mut self.fb, &mut self.fb_backup);
+        if self.interlaced_frame {
+            let bytes = 512 * 478 * 3;
+            self.fb[..bytes].copy_from_slice(&self.fb_backup[..bytes]);
+        }
         let mode = self.bgmode & 7;
-        let hires = (self.setini & 0x08) != 0 || mode == 5 || mode == 6;
-        self.hires = hires;
-        // Baseline M2 : rendu 256 px (hi-res à compléter si nécessaire).
-        self.width = 256;
-        self.height = 239;
+        let double_width = (self.setini & 0x08) != 0 || mode == 5 || mode == 6;
+        let screen_interlace = self.setini & 0x01 != 0;
+        let high_res_output = double_width || screen_interlace;
+        self.hires = double_width;
+        self.high_res_output = high_res_output;
+        self.screen_interlace = screen_interlace;
+        self.width = if high_res_output { 512 } else { 256 };
+        self.height = if high_res_output { 478 } else { 239 };
         self.visible_lines = visible_lines.min(239);
         self.row_offset = if overscan { 0 } else { 7 };
+        self.overscan_frame = overscan;
         self.time_over = false;
         self.range_over = false;
         self.line_prepared = false;
-        let bytes = self.width * self.height * 3;
-        if self.fb.len() < bytes {
-            self.fb.resize(256 * 239 * 3, 0);
+        self.line_drawn = 0;
+        self.interlaced_frame = screen_interlace;
+        self.hires_prev_main = [0; 3];
+        self.hires_prev_allow = false;
+        self.hires_prev_sub_present = false;
+    }
+
+    /// Fin de trame côté affichage (`SendFrame` de Mesen) : efface les bandes
+    /// noires haute/basse si la trame n'est pas en overscan. Appelé après le
+    /// hash de fin de trame (Mesen émet EndFrame avant SendFrame).
+    pub fn send_frame(&mut self) {
+        if self.overscan_frame {
+            return;
         }
-        self.fb[..bytes].fill(0);
+        let top = if self.high_res_output { 14 } else { 7 };
+        let bottom = if self.high_res_output { 16 } else { 8 };
+        let bytes = self.width * self.height * 3;
+        if bytes > self.fb.len() {
+            return;
+        }
+        let top_bytes = (self.width * top * 3).min(bytes);
+        let bottom_bytes = (self.width * bottom * 3).min(bytes);
+        self.fb[..top_bytes].fill(0);
+        self.fb[bytes - bottom_bytes..bytes].fill(0);
     }
 
     pub fn frame_rgb(&self) -> &[u8] {
@@ -982,7 +1121,10 @@ impl Ppu {
                 self.oam_internal = (self.oam_word_addr() & 0x1FF) << 1;
             }
             0x04 => self.write_oamdata(val),
-            0x05 => self.bgmode = val,
+            0x05 => {
+                self.bgmode = val;
+                self.maybe_convert_to_hires();
+            }
             0x06 => {
                 let old_enabled = self.mosaic & 0x0F != 0;
                 self.mosaic = val;
@@ -1079,11 +1221,8 @@ impl Ppu {
                 }
             }
             0x33 => {
-                let old_interlace = self.setini & 1;
                 self.setini = val;
-                if (val & 1) != 0 && old_interlace == 0 {
-                    self.field = false;
-                }
+                self.maybe_convert_to_hires();
             }
             _ => {}
         }
@@ -1344,10 +1483,11 @@ impl Ppu {
     pub fn prepare_line(&mut self, v_line: u16, _row: usize) {
         self.line_prepared = true;
         self.line_v = v_line;
+        self.line_drawn = 0;
         self.m7_h_latch = self.m7hofs;
         self.m7_v_latch = self.m7vofs;
-        self.sprite_row[..self.width].fill(0);
-        for px in 0..self.width {
+        self.sprite_row[..256].fill(0);
+        for px in 0..256 {
             let prio = self.sprite_priority[px];
             if prio < 4 {
                 let color = self.sprite_colors[px] & 0x0F;
@@ -1358,6 +1498,9 @@ impl Ppu {
                 }
             }
         }
+        self.hires_prev_main = [0; 3];
+        self.hires_prev_allow = false;
+        self.hires_prev_sub_present = false;
     }
 
     fn cgram_rgb(&self, idx: u8) -> (u8, u8, u8) {
@@ -1466,6 +1609,13 @@ impl Ppu {
                 1 => 90,
                 _ => 75,
             },
+            6 => match prio {
+                // Mode 6 : BG1 priorité normale 1, OBJ 2/3/4, BG1 haute 5, OBJ 6.
+                3 => 118,
+                2 => 110,
+                1 => 103,
+                _ => 97,
+            },
             7 => match prio {
                 3 => 120,
                 2 => 110,
@@ -1487,7 +1637,7 @@ impl Ppu {
             return self.sample_mode7(layer, x, row);
         }
         if mode == 5 || mode == 6 {
-            return self.sample_bg_legacy(layer, x, row);
+            return None;
         }
         let bpp = match (mode, layer) {
             (0, 0..=3) => 2,
@@ -1526,219 +1676,6 @@ impl Ppu {
         self.bg_pixel_to_layer(mode, layer, color, palette, prio)
     }
 
-    fn sample_bg_legacy(&self, layer: usize, x: u16, row: usize) -> Option<LayerPixel> {
-        let mode = self.bgmode & 7;
-        if mode == 7 {
-            return self.sample_mode7(layer, x, row);
-        }
-        let bpp = match (mode, layer) {
-            (0, 0..=3) => 2,
-            (1, 0 | 1) => 4,
-            (1, 2) => 2,
-            (2, 0 | 1) => 4,
-            (3, 0) => 8,
-            (3, 1) => 4,
-            (4, 0) => 8,
-            (4, 1) => 2,
-            (5, 0) => 4,
-            (5, 1) => 2,
-            (6, 0) => 4,
-            _ => return None,
-        };
-        // Modes 5/6 : largeur de tuile 16 px forcée.
-        let mut tile16 = self.bgmode & (0x10 << layer) != 0;
-        if mode == 5 || mode == 6 {
-            tile16 = true; // 16x8 ou 16x16
-        }
-        // Hi-res : en modes 5/6, la largeur de sortie est doublée.
-        // x est l'indice de pixel basse résolution 0..255 ; on projette en
-        // haute résolution (512) en doublant l'échantillon horizontal.
-        let (sample_x, _is_hires) = if self.hires && (mode == 5 || mode == 6) {
-            (x as u32 * 2, true)
-        } else if self.hires {
-            // Pseudo-hi-res : main sur colonnes paires, sub sur impaires ;
-            // géré au niveau compositeur via screen pair. Ici on rend la
-            // résolution native.
-            (x as u32, false)
-        } else {
-            (x as u32, false)
-        };
-
-        let hofs = self.bg_hofs[layer] as u32;
-        let vofs = self.bg_vofs[layer] as u32;
-        let mosaic_en = (self.mosaic & (1 << layer)) != 0;
-        let mosaic_size = self.mosaic_size() as u32;
-        let sx_screen = if mosaic_en && self.hires && (mode == 5 || mode == 6) {
-            let hs = sample_x / 2;
-            let m = (hs / mosaic_size) * mosaic_size;
-            m * 2 + (sample_x & 1)
-        } else if mosaic_en {
-            (sample_x / mosaic_size) * mosaic_size
-        } else {
-            sample_x
-        };
-        // Ligne source verticale : Mesen conserve la scanline du début du
-        // bloc de mosaic (compteur global `mosaic_counter`).
-        let sy = if mosaic_en {
-            let real_y = self.line_v as i32 - (mosaic_size as i32 - self.mosaic_counter as i32);
-            real_y.max(0) as u32
-        } else {
-            row as u32 + 1 // ligne 0 cachée
-        };
-
-        let tile_px: u32 = if tile16 { 16 } else { 8 };
-        let bgsc = self.bgsc[layer];
-        let h_screens = if bgsc & 1 != 0 { 2 } else { 1 };
-        let v_screens = if bgsc & 2 != 0 { 2 } else { 1 };
-        let map_w_px = h_screens * 32 * tile_px;
-        let map_h_px = v_screens * 32 * tile_px;
-
-        let scroll_x = (hofs + sx_screen) & (map_w_px - 1);
-        let scroll_y = (vofs + sy) & (map_h_px - 1);
-        let mut map_x = scroll_x;
-        let mut map_y = scroll_y;
-
-        // Offset-per-tile (modes 2, 4, 6) : approximation fidèle pour BG1/BG2.
-        if (mode == 2 || mode == 4 || mode == 6) && layer < 2 {
-            let tile_col = (hofs + sx_screen) / 8;
-            let first_col = hofs / 8;
-            if tile_col > first_col && tile_col - first_col <= 32 {
-                let entry_idx = tile_col - first_col - 1;
-                let opt_sel = bgsc & 3;
-                let _ = opt_sel;
-                let bg3_sc = self.bgsc[2];
-                let bg3_h_screens = if bg3_sc & 1 != 0 { 2 } else { 1 };
-                let bg3_v_screens = if bg3_sc & 2 != 0 { 2 } else { 1 };
-                let bg3_hofs = self.bg_hofs[2] as u32;
-                let bg3_vofs = self.bg_vofs[2] as u32;
-                let col3 = ((bg3_hofs / 8) + entry_idx) & (bg3_h_screens * 32 - 1);
-                let base3 = ((bg3_sc >> 2) as u16) << 10;
-                let opt_tile16 = mode == 6 || (mode != 4 && mode != 6 && (self.bgmode & 0x40) != 0);
-                let row3 = bg3_vofs / 8;
-                let entry_h =
-                    self.fetch_tilemap_entry(base3, col3, row3, bg3_h_screens, bg3_v_screens)?;
-                let row3_v = if mode == 4 {
-                    row3 + 1
-                } else {
-                    (bg3_vofs + 8) / 8
-                };
-                let entry_v =
-                    self.fetch_tilemap_entry(base3, col3, row3_v, bg3_h_screens, bg3_v_screens)?;
-                let _ = opt_tile16;
-                let override_layer = if layer == 0 { 0x2000 } else { 0x4000 };
-                if entry_h & override_layer != 0 {
-                    let new_h = (entry_h & 0x3FF) as u32;
-                    // Seuls les bits >= 3 remplacent HOFS.
-                    map_x = (new_h & !7) | ((hofs + sx_screen) & 7);
-                }
-                if mode == 4 {
-                    if entry_v & 0x8000 == 0 && entry_v & override_layer != 0 {
-                        map_y = (entry_v & 0x3FF) as u32;
-                    } else if entry_v & 0x8000 != 0 && entry_v & override_layer != 0 {
-                        map_x = ((entry_v & 0x3FF) as u32 & !7) | ((hofs + sx_screen) & 7);
-                    }
-                } else if entry_v & override_layer != 0 {
-                    map_y = (entry_v & 0x3FF) as u32;
-                }
-                let _ = (bg3_h_screens, bg3_v_screens);
-            }
-        }
-
-        let tx = (map_x / tile_px) & (h_screens * 32 - 1);
-        let ty = (map_y / tile_px) & (v_screens * 32 - 1);
-        let mut in_x = map_x % tile_px;
-        let mut in_y = map_y % tile_px;
-
-        let base_words = ((bgsc >> 2) as u16) << 10;
-        let screen = ((tx >= 32) as u16) | (((ty >= 32) as u16) << 1);
-        let local_tx = tx & 31;
-        let local_ty = ty & 31;
-        let entry_addr = base_words
-            .wrapping_add(screen * 0x400)
-            .wrapping_add(local_ty as u16 * 32)
-            .wrapping_add(local_tx as u16);
-        let entry = self.vram_read_word(entry_addr);
-        let mut tile = entry & 0x3FF;
-        let palette = ((entry >> 10) & 7) as u8;
-        let prio = ((entry >> 13) & 1) as u8;
-        let hflip = entry & 0x4000 != 0;
-        let vflip = entry & 0x8000 != 0;
-
-        if tile16 {
-            if hflip {
-                in_x = 15 - in_x;
-            }
-            if vflip {
-                in_y = 15 - in_y;
-            }
-            let sub_x = in_x / 8;
-            let sub_y = in_y / 8;
-            tile = (tile + sub_x as u16 + sub_y as u16 * 16) & 0x3FF;
-            in_x &= 7;
-            in_y &= 7;
-            let bit = 7 - in_x;
-            let row_w = in_y as u16;
-            let chr_base = (self.bg_nba[layer] as u16) << 12;
-            let color = self.fetch_tile_pixel(chr_base, tile, bpp, row_w, bit)?;
-            return self.bg_pixel_to_layer(mode, layer, color, palette, prio);
-        }
-        let row_w = if vflip { 7 - in_y } else { in_y } as u16;
-        let bit = if hflip { in_x } else { 7 - in_x };
-        let chr_base = (self.bg_nba[layer] as u16) << 12;
-        let color = self.fetch_tile_pixel(chr_base, tile, bpp, row_w, bit)?;
-        self.bg_pixel_to_layer(mode, layer, color, palette, prio)
-    }
-
-    fn fetch_tilemap_entry(
-        &self,
-        base_words: u16,
-        col: u32,
-        row: u32,
-        h_screens: u32,
-        v_screens: u32,
-    ) -> Option<u16> {
-        let tx = col & (h_screens * 32 - 1);
-        let ty = row & (v_screens * 32 - 1);
-        let screen = ((tx >= 32) as u16) | (((ty >= 32) as u16) << 1);
-        let addr = base_words
-            .wrapping_add(screen * 0x400)
-            .wrapping_add((ty & 31) as u16 * 32)
-            .wrapping_add((tx & 31) as u16);
-        Some(self.vram_read_word(addr))
-    }
-
-    /// Lit un pixel 2/4/8 bpp dans une tuile. Retourne None si transparent.
-    fn fetch_tile_pixel(
-        &self,
-        chr_base: u16,
-        tile: u16,
-        bpp: u8,
-        row: u16,
-        bit: u32,
-    ) -> Option<u8> {
-        let words_per_tile: u16 = match bpp {
-            2 => 8,
-            4 => 16,
-            _ => 32,
-        };
-        let base = chr_base.wrapping_add(tile.wrapping_mul(words_per_tile));
-        let rowoff = row & 7;
-        let mut color = 0u8;
-        let groups = match bpp {
-            2 => 1,
-            4 => 2,
-            _ => 4,
-        };
-        for g in 0..groups {
-            let w = self.vram_read_word(base.wrapping_add(g * 8 + rowoff));
-            let p0 = ((w as u32 >> bit) & 1) as u8;
-            let p1 = (((w >> 8) as u32 >> bit) & 1) as u8;
-            color |= (p0 | (p1 << 1)) << (g * 2);
-        }
-        if color == 0 { None } else { Some(color) }
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn bg_pixel_to_layer(
         &self,
         mode: u8,
@@ -1988,6 +1925,325 @@ impl Ppu {
         })
     }
 
+    fn sample_bg_halves(
+        &mut self,
+        layer: usize,
+        x: u16,
+        row_active: usize,
+    ) -> (Option<LayerPixel>, Option<LayerPixel>) {
+        let mode = self.bgmode & 7;
+        if mode == 5 || mode == 6 {
+            return self.sample_bg_hires_halves(layer, x, row_active);
+        }
+        let px = self.sample_bg(layer, x, row_active);
+        (px, px)
+    }
+
+    /// Échantillonne les deux demi-pixels d'un dot pour les modes 5/6 à partir
+    /// du cache de prélecture (`layer_data`), comme RenderTilemap<hiResMode> de
+    /// Mesen : le demi-pixel droit (impair) alimente l'écran principal et le
+    /// demi-pixel gauche (pair) l'écran secondaire.
+    fn sample_bg_hires_halves(
+        &mut self,
+        layer: usize,
+        x: u16,
+        _row_active: usize,
+    ) -> (Option<LayerPixel>, Option<LayerPixel>) {
+        let mode = self.bgmode & 7;
+        let bpp = match (mode, layer) {
+            (5, 0) => 4,
+            (5, 1) => 2,
+            (6, 0) => 4,
+            _ => return (None, None),
+        };
+        let xd = x as u32;
+        let hscroll_orig = self.bg_hofs[layer] as u32;
+        let lookup = ((xd + (hscroll_orig & 0x07)) >> 2) as usize;
+        let chr_offset = (lookup & 1) * (bpp as usize) / 2;
+        let lookup_idx = lookup >> 1;
+        if lookup_idx >= 33 {
+            return (None, None);
+        }
+        let td = self.layer_data[layer][lookup_idx];
+        let tilemap_data = td.tilemap_data;
+        let hmirror = tilemap_data & 0x4000 != 0;
+        let hscroll = hscroll_orig << 1;
+        let main_shift = {
+            let xo = ((xd << 1) + 1 + hscroll) & 0x07;
+            if hmirror { xo } else { 7 - xo }
+        };
+        let sub_shift = {
+            let xo = ((xd << 1) + hscroll) & 0x07;
+            if hmirror { xo } else { 7 - xo }
+        };
+        let mut main_color = tile_pixel_color_off(bpp, &td.chr_data, chr_offset, main_shift);
+        let mut sub_color = tile_pixel_color_off(bpp, &td.chr_data, chr_offset, sub_shift);
+        let mut palette = ((tilemap_data >> 10) & 7) as u8;
+        let mut prio = ((tilemap_data >> 13) & 1) as u8;
+
+        let apply_mosaic = ((self.mosaic & (1 << layer)) != 0)
+            && (self.mosaic_size() > 1 || mode == 5 || mode == 6);
+        if apply_mosaic {
+            let size = self.mosaic_size() as u32;
+            let counter = xd % size;
+            if counter == 0 {
+                main_color = sub_color;
+                self.hires_mosaic_color[layer] = ((palette as u16) << 8) | main_color as u16;
+                self.hires_mosaic_priority[layer] = prio;
+            } else {
+                let saved = self.hires_mosaic_color[layer];
+                main_color = (saved & 0xFF) as u8;
+                palette = (saved >> 8) as u8;
+                prio = self.hires_mosaic_priority[layer];
+                sub_color = main_color;
+            }
+        }
+        let main_px = if main_color == 0 {
+            None
+        } else {
+            self.bg_pixel_to_layer(mode, layer, main_color, palette, prio)
+        };
+        let sub_px = if sub_color == 0 {
+            None
+        } else {
+            self.bg_pixel_to_layer(mode, layer, sub_color, palette, prio)
+        };
+        (main_px, sub_px)
+    }
+
+    fn sample_screens_hires(
+        &mut self,
+        x: u16,
+        row_active: usize,
+    ) -> (Option<LayerPixel>, Option<LayerPixel>) {
+        let mut main: Option<LayerPixel> = None;
+        let mut sub: Option<LayerPixel> = None;
+        for layer in 0..4 {
+            let bit = 1u8 << layer;
+            if (self.tm | self.ts) & bit == 0 {
+                continue;
+            }
+            let (m, s) = self.sample_bg_halves(layer, x, row_active);
+            let win = self.layer_win_mask(layer, x);
+            if let Some(px) = m {
+                if self.tm & bit != 0
+                    && (self.tmw & bit == 0 || !win)
+                    && main.is_none_or(|c| px.rank > c.rank)
+                {
+                    main = Some(px);
+                }
+            }
+            if let Some(px) = s {
+                if self.ts & bit != 0
+                    && (self.tsw & bit == 0 || !win)
+                    && sub.is_none_or(|c| px.rank > c.rank)
+                {
+                    sub = Some(px);
+                }
+            }
+        }
+        if (self.tm | self.ts) & 0x10 != 0 {
+            if let Some(px) = self.sprite_pixel_at(x as usize) {
+                let win = self.layer_win_mask(4, x);
+                if self.tm & 0x10 != 0
+                    && (self.tmw & 0x10 == 0 || !win)
+                    && main.is_none_or(|c| px.rank > c.rank)
+                {
+                    main = Some(px);
+                }
+                if self.ts & 0x10 != 0
+                    && (self.tsw & 0x10 == 0 || !win)
+                    && sub.is_none_or(|c| px.rank > c.rank)
+                {
+                    sub = Some(px);
+                }
+            }
+        }
+        (main, sub)
+    }
+
+    fn apply_color_math_pixel(
+        &self,
+        pixel: &mut [u8; 3],
+        other: [u8; 3],
+        allow: bool,
+        is_inside: bool,
+        other_present: bool,
+    ) {
+        let mut half = self.cgadsub & 0x40 != 0;
+        let clip_mode = (self.cgwsel >> 6) & 3;
+        // Mesen : Outside/Inside annulent aussi la division par 2 ; Always
+        // met seulement le pixel à zéro et conserve halfShift.
+        match clip_mode {
+            1 if !is_inside => {
+                *pixel = [0, 0, 0];
+                half = false;
+            }
+            2 if is_inside => {
+                *pixel = [0, 0, 0];
+                half = false;
+            }
+            3 => {
+                *pixel = [0, 0, 0];
+            }
+            _ => {}
+        }
+        if !allow {
+            return;
+        }
+        let prevent_mode = (self.cgwsel >> 4) & 3;
+        let prevented = match prevent_mode {
+            1 => !is_inside,
+            2 => is_inside,
+            3 => true,
+            _ => false,
+        };
+        if prevented {
+            return;
+        }
+        let mut other = other;
+        if self.cgwsel & 0x02 != 0 {
+            if !other_present {
+                other = self.coldata;
+                half = false;
+            }
+        } else {
+            other = self.coldata;
+        }
+        let subtract = self.cgadsub & 0x80 != 0;
+        for i in 0..3 {
+            let a = pixel[i] as i32;
+            let b = other[i] as i32;
+            let v = if subtract {
+                let mut d = (a - b).max(0);
+                if half {
+                    d >>= 1;
+                }
+                d
+            } else {
+                let mut s = a + b;
+                if half {
+                    s >>= 1;
+                }
+                s.min(31)
+            };
+            pixel[i] = v as u8;
+        }
+    }
+
+    fn write_pixel(&mut self, row: usize, col: usize, rgb: (u8, u8, u8)) {
+        if row >= self.height || col >= self.width {
+            return;
+        }
+        let off = (row * self.width + col) * 3;
+        if off + 2 < self.fb.len() {
+            self.fb[off] = rgb.0;
+            self.fb[off + 1] = rgb.1;
+            self.fb[off + 2] = rgb.2;
+        }
+    }
+
+    fn expand_channel(c5: u8) -> u8 {
+        (c5 << 3) | (c5 >> 2)
+    }
+
+    fn rgb_from_5(c: [u8; 3]) -> (u8, u8, u8) {
+        (
+            Self::expand_channel(c[0]),
+            Self::expand_channel(c[1]),
+            Self::expand_channel(c[2]),
+        )
+    }
+
+    fn write_highres_pair(
+        &mut self,
+        x: usize,
+        row_active: usize,
+        sub_rgb: (u8, u8, u8),
+        main_rgb: (u8, u8, u8),
+    ) {
+        let scanline = row_active + self.row_offset;
+        let y0 = scanline * 2;
+        if self.live_screen_interlace() {
+            let y = y0 + if self.field { 1 } else { 0 };
+            self.write_pixel(y, x * 2, sub_rgb);
+            self.write_pixel(y, x * 2 + 1, main_rgb);
+        } else {
+            for y in [y0, y0 + 1] {
+                self.write_pixel(y, x * 2, sub_rgb);
+                self.write_pixel(y, x * 2 + 1, main_rgb);
+            }
+        }
+    }
+
+    fn render_hires_dot(&mut self, x: usize, row_active: usize) {
+        let x16 = x as u16;
+        if self.inidisp & 0x80 != 0 {
+            self.hires_prev_main = [0; 3];
+            self.hires_prev_allow = false;
+            self.hires_prev_sub_present = false;
+            self.write_highres_pair(x, row_active, (0, 0, 0), (0, 0, 0));
+            return;
+        }
+        let backdrop = LayerPixel {
+            r: self.cgram[0] as u8 & 0x1F,
+            g: ((self.cgram[0] >> 5) & 0x1F) as u8,
+            b: ((self.cgram[0] >> 10) & 0x1F) as u8,
+            layer: 5,
+            rank: 0,
+            obj_palette: 0,
+        };
+        let (main_opt, sub_opt) = self.sample_screens_hires(x16, row_active);
+        let main_allow = match main_opt {
+            Some(px) => match px.layer {
+                0..=3 => (self.cgadsub & (1 << px.layer)) != 0,
+                4 => (self.cgadsub & 0x10) != 0 && px.obj_palette >= 4,
+                _ => false,
+            },
+            None => (self.cgadsub & 0x20) != 0,
+        };
+        let sub_present = sub_opt.is_some();
+        let main_px = main_opt.unwrap_or(backdrop);
+        let sub_px = sub_opt.unwrap_or(backdrop);
+        let main_orig = [main_px.r, main_px.g, main_px.b];
+        let mut main_c = main_orig;
+        let sub_orig = [sub_px.r, sub_px.g, sub_px.b];
+        let mut sub_c = sub_orig;
+
+        let color_group = self.wobjsel >> 4;
+        let color_logic = (self.wobjlog >> 2) & 3;
+        let is_inside = self.window_mask(x16, color_group, color_logic);
+
+        if x == 0 {
+            self.apply_color_math_pixel(&mut sub_c, [0; 3], main_allow, is_inside, sub_present);
+        } else {
+            let prev_main = self.hires_prev_main;
+            let prev_allow = self.hires_prev_allow;
+            let prev_sub = self.hires_prev_sub_present;
+            self.apply_color_math_pixel(&mut sub_c, prev_main, prev_allow, is_inside, prev_sub);
+        }
+        self.apply_color_math_pixel(&mut main_c, sub_orig, main_allow, is_inside, sub_present);
+
+        let brightness = self.inidisp & 0x0F;
+        let scale5 = |v: u8| -> u8 { ((v as u32 * brightness as u32) / 15).min(31) as u8 };
+        let main5 = [scale5(main_c[0]), scale5(main_c[1]), scale5(main_c[2])];
+        let sub5 = [scale5(sub_c[0]), scale5(sub_c[1]), scale5(sub_c[2])];
+        // MesenCE utilise la couleur principale brute du dot précédent
+        // (avant color math et brillance) pour le color math du sous-écran.
+        self.hires_prev_main = main_orig;
+        self.hires_prev_allow = main_allow;
+        self.hires_prev_sub_present = sub_present;
+        if self.ts == 0 {
+            self.internal_cgram_address = 0;
+        }
+        self.write_highres_pair(
+            x,
+            row_active,
+            Self::rgb_from_5(sub5),
+            Self::rgb_from_5(main5),
+        );
+    }
+
     fn scale_channel(c5: u8, brightness: u8) -> u8 {
         // Calibré sur Mesen : out5 = (c5 * brightness) / 15, puis expansion
         // 5 bits -> 8 bits (c << 3) | (c >> 2).
@@ -1996,17 +2252,8 @@ impl Ppu {
         (b5 << 3) | (b5 >> 2)
     }
 
-    /// Calcule un pixel de la ligne visible et l'écrit dans le framebuffer.
-    pub fn render_pixel(&mut self, x: usize, row_active: usize) {
-        if row_active >= self.visible_lines || x >= self.width {
-            return;
-        }
-        let row = row_active + self.row_offset;
-        if row >= self.height {
-            return;
-        }
+    fn compute_standard_rgb(&self, x: usize, row_active: usize) -> (u8, u8, u8) {
         let x16 = x as u16;
-        let mode = self.bgmode & 7;
 
         let mut bg_samples: [Option<LayerPixel>; 4] = [None; 4];
         for (layer, sample) in bg_samples.iter_mut().enumerate() {
@@ -2065,92 +2312,105 @@ impl Ppu {
             rank: 0,
             obj_palette: 0,
         };
+        let sub_present = sub.is_some();
         let main = main.unwrap_or(backdrop);
         let sub = sub.unwrap_or(backdrop);
-        let _ = mode;
 
         // Fenêtre couleur.
         let color_group = self.wobjsel >> 4;
         let color_logic = (self.wobjlog >> 2) & 3;
         let inside_color = self.window_mask(x16, color_group, color_logic);
-        let region = |r: u8| -> bool {
-            match r {
-                0 => false,
-                1 => !inside_color,
-                2 => inside_color,
-                _ => true,
-            }
-        };
-        let mm_region = (self.cgwsel >> 6) & 3;
-        let ss_region = (self.cgwsel >> 4) & 3;
-        let mut mr = main.r;
-        let mut mg = main.g;
-        let mut mb = main.b;
-        if region(mm_region) {
-            mr = 0;
-            mg = 0;
-            mb = 0;
-        }
-        let mut sr = sub.r;
-        let mut sg = sub.g;
-        let mut sb = sub.b;
-        if region(ss_region) {
-            sr = 0;
-            sg = 0;
-            sb = 0;
-        }
 
-        // Color math.
         let math_layer_enabled = match main.layer {
             0..=3 => (self.cgadsub & (1 << main.layer)) != 0,
             4 => (self.cgadsub & 0x10) != 0 && main.obj_palette >= 4,
             5 => (self.cgadsub & 0x20) != 0,
             _ => false,
         };
-        if math_layer_enabled {
-            let (ar, ag, ab) = if self.cgwsel & 0x02 != 0 {
-                (sr, sg, sb)
-            } else {
-                (self.coldata[0], self.coldata[1], self.coldata[2])
-            };
-            let subtract = self.cgadsub & 0x80 != 0;
-            let half = self.cgadsub & 0x40 != 0;
-            let blend = |m: u8, a: u8| -> u8 {
-                let mut v = if subtract {
-                    m as i32 - a as i32
-                } else {
-                    m as i32 + a as i32
-                };
-                if half {
-                    v >>= 1;
-                }
-                v.clamp(0, 31) as u8
-            };
-            mr = blend(mr, ar);
-            mg = blend(mg, ag);
-            mb = blend(mb, ab);
-        }
+        let mut main_c = [main.r, main.g, main.b];
+        let sub_c = [sub.r, sub.g, sub.b];
+        self.apply_color_math_pixel(
+            &mut main_c,
+            sub_c,
+            math_layer_enabled,
+            inside_color,
+            sub_present,
+        );
 
-        if self.ts == 0 && self.inidisp & 0x80 == 0 {
-            self.internal_cgram_address = 0;
-        }
         let brightness = self.inidisp & 0x0F;
         let (or, og, ob) = if self.inidisp & 0x80 != 0 || brightness == 0 {
             (0u8, 0u8, 0u8)
         } else {
             (
-                Self::scale_channel(mr, brightness),
-                Self::scale_channel(mg, brightness),
-                Self::scale_channel(mb, brightness),
+                Self::scale_channel(main_c[0], brightness),
+                Self::scale_channel(main_c[1], brightness),
+                Self::scale_channel(main_c[2], brightness),
             )
         };
-        let off = (row * self.width + x) * 3;
-        if off + 2 < self.fb.len() {
-            self.fb[off] = or;
-            self.fb[off + 1] = og;
-            self.fb[off + 2] = ob;
-        }
+        (or, og, ob)
     }
+
+    /// Calcule le(s) pixel(s) d'un dot actif de la ligne visible et l'écrit
+    /// dans le framebuffer (256×239 ou 512×478 selon le mode hi-res/interlace).
+    pub fn render_pixel(&mut self, x: usize, row_active: usize) {
+        if row_active >= self.visible_lines || x >= 256 {
+            return;
+        }
+        if self.live_screen_interlace() {
+            self.interlaced_frame = true;
+        }
+        if !self.high_res_output {
+            let rgb = self.compute_standard_rgb(x, row_active);
+            if self.ts == 0 && self.inidisp & 0x80 == 0 {
+                self.internal_cgram_address = 0;
+            }
+            let row = row_active + self.row_offset;
+            self.write_pixel(row, x, rgb);
+            self.line_drawn = self.line_drawn.max(x + 1);
+            return;
+        }
+        let double_width = self.live_double_width();
+        let interlace = self.live_screen_interlace();
+        if double_width {
+            self.render_hires_dot(x, row_active);
+        } else {
+            // Entrelacement ou pseudo hi-res sans double largeur : image
+            // standard dupliquée horizontalement (et verticalement si non
+            // entrelacé, comme ApplyHiResMode de Mesen).
+            let rgb = self.compute_standard_rgb(x, row_active);
+            if self.ts == 0 && self.inidisp & 0x80 == 0 {
+                self.internal_cgram_address = 0;
+            }
+            let scanline = row_active + self.row_offset;
+            let y0 = scanline * 2;
+            if interlace {
+                let y = y0 + if self.field { 1 } else { 0 };
+                self.write_pixel(y, x * 2, rgb);
+                self.write_pixel(y, x * 2 + 1, rgb);
+            } else {
+                for y in [y0, y0 + 1] {
+                    self.write_pixel(y, x * 2, rgb);
+                    self.write_pixel(y, x * 2 + 1, rgb);
+                }
+            }
+        }
+        self.line_drawn = self.line_drawn.max(x + 1);
+    }
+}
+
+fn tile_pixel_color_off(bpp: u8, chr_data: &[u16; 4], offset: usize, shift: u32) -> u8 {
+    let mut color = 0u8;
+    let groups = match bpp {
+        2 => 1,
+        4 => 2,
+        _ => 4,
+    };
+    for g in 0..groups {
+        let w = chr_data.get(offset + g).copied().unwrap_or(0);
+        color |= (((w >> shift) & 1) as u8) << (g * 2);
+        color |= (((w >> (shift + 8)) & 1) as u8) << (g * 2 + 1);
+    }
+    color
 }
 
 fn tile_pixel_color(bpp: u8, chr_data: &[u16; 4], shift: u32) -> u8 {
@@ -2250,5 +2510,86 @@ mod tests {
         ppu.prepare_line(1, 0);
         ppu.render_pixel(0, 0);
         assert_eq!(&ppu.fb[off..off + 3], &[0x00, 0xFF, 0x00]);
+    }
+
+    #[test]
+    fn mode6_sprite_priority_order_matches_mesen() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 6;
+        let bg_lo = ppu.mode_rank(0, 0);
+        let bg_hi = ppu.mode_rank(0, 1);
+        let s0 = ppu.obj_rank(0);
+        let s1 = ppu.obj_rank(1);
+        let s2 = ppu.obj_rank(2);
+        let s3 = ppu.obj_rank(3);
+        // Ordre Mesen : BG1 basse < OBJ0 < OBJ1 < OBJ2 < BG1 haute < OBJ3.
+        assert!(bg_lo < s0 && s0 < s1 && s1 < s2 && s2 < bg_hi && bg_hi < s3);
+    }
+
+    #[test]
+    fn color_math_hi_res_and_subscreen_rules_match_mesen() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        // Clip Always + AddSubscreen + halve : pixel remis à zéro mais la
+        // division par 2 est conservée (particularité Mesen).
+        ppu.cgwsel = 0xC2;
+        ppu.cgadsub = 0x41;
+        let mut px = [11, 21, 31];
+        ppu.apply_color_math_pixel(&mut px, [10, 20, 30], true, false, true);
+        assert_eq!(px, [5, 10, 15]);
+
+        // AddSubscreen sans pixel subscreen : couleur fixe et halve désactivé.
+        ppu.cgwsel = 0x02;
+        ppu.cgadsub = 0x41;
+        ppu.coldata = [7, 19, 25];
+        let mut px = [10, 10, 10];
+        ppu.apply_color_math_pixel(&mut px, [1, 2, 3], true, false, false);
+        assert_eq!(px, [17, 29, 31]);
+
+        // Prevent InsideWindow : color math ignoré.
+        ppu.cgwsel = 0x22;
+        let mut px = [10, 10, 10];
+        ppu.apply_color_math_pixel(&mut px, [5, 5, 5], true, true, true);
+        assert_eq!(px, [10, 10, 10]);
+    }
+
+    #[test]
+    fn hires_double_buffer_preserve_and_border_clear() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.setini = 1; // entrelacement -> sortie 512×478
+        ppu.begin_frame(224, false);
+        assert_eq!((ppu.width, ppu.height), (512, 478));
+        ppu.write_pixel(13, 4, (1, 2, 3));
+        ppu.write_pixel(20, 4, (255, 0, 0));
+        ppu.write_pixel(470, 4, (0, 255, 0));
+        // La trame suivante échange les tampons et recopie la précédente
+        // quand elle était entrelacée.
+        ppu.begin_frame(224, false);
+        let off = (20 * 512 + 4) * 3;
+        assert_eq!(&ppu.fb[off..off + 3], &[255, 0, 0]);
+        // SendFrame efface les 14 lignes hautes et 16 lignes basses.
+        ppu.send_frame();
+        for row in [13usize, 470usize] {
+            let off = (row * 512 + 4) * 3;
+            assert_eq!(&ppu.fb[off..off + 3], &[0, 0, 0]);
+        }
+        let off = (20 * 512 + 4) * 3;
+        assert_eq!(&ppu.fb[off..off + 3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn mid_frame_hires_conversion_expands_drawn_prefix() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 1;
+        ppu.begin_frame(224, false);
+        assert_eq!((ppu.width, ppu.height), (256, 239));
+        ppu.cur_scanline = 3;
+        ppu.write_pixel(9, 3, (10, 20, 30));
+        ppu.line_drawn = 4;
+        ppu.write_reg(0x33, 0x08); // pseudo hi-res en cours de scanline
+        assert_eq!((ppu.width, ppu.height), (512, 478));
+        for (row, col) in [(18, 6), (18, 7), (19, 6), (19, 7)] {
+            let off = (row * 512 + col) * 3;
+            assert_eq!(&ppu.fb[off..off + 3], &[10, 20, 30]);
+        }
     }
 }

@@ -34,7 +34,7 @@ enum Command {
         /// (`HASH <frame> <hex>` puis `DONE ...`).
         #[arg(long)]
         hash_frames: bool,
-        /// Écrit la dernière frame en RGB24 brut (256×239×3 octets).
+        /// Écrit la dernière frame en RGB24 brut (256×239×3 ou 512×478×3 octets).
         #[arg(long)]
         dump_frame: Option<PathBuf>,
         /// Écrit la sortie audio S-DSP en WAV PCM16 stéréo 32 kHz.

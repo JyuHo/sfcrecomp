@@ -2,8 +2,9 @@
 //!
 //! SDL3 est chargé dynamiquement (`libSDL3.so.0` / `SDL3.dll`) via `libloading`
 //! afin que le dépôt et la CI compilent sans dépendre des bibliothèques de
-//! développement SDL. Le rendu utilise une texture XRGB8888 256×239 mise à
-//! l'échelle ×3 dans une fenêtre 768×717, avec vsync.
+//! développement SDL. Le rendu utilise une texture XRGB8888 dynamique
+//! (256×239 ou 512×478 en hi-res/entrelacé), mise à l'échelle ×3 en 256×239
+//! dans une fenêtre 768×717 (×1 en 512×478), avec vsync.
 //!
 //! Entrées : clavier (touches repérées par leur position physique compatible
 //! AZERTY et QWERTY) + manettes SDL Gamepad (DualShock 4, Xbox, etc.).
@@ -603,8 +604,24 @@ impl Frontend {
     pub fn present(&mut self, snes: &Snes) {
         let (w, h) = snes.frame_dimensions();
         if w != self.width as usize || h != self.height as usize {
-            self.width = w as i32;
-            self.height = h as i32;
+            let nw = w as i32;
+            let nh = h as i32;
+            unsafe {
+                let new_texture = (self.sdl.create_texture)(
+                    self.renderer,
+                    SDL_PIXELFORMAT_XRGB8888,
+                    SDL_TEXTUREACCESS_STREAMING,
+                    nw,
+                    nh,
+                );
+                if !new_texture.is_null() {
+                    (self.sdl.destroy_texture)(self.texture);
+                    self.texture = new_texture;
+                }
+            }
+            self.width = nw;
+            self.height = nh;
+            self.scale = if w > 256 { 1 } else { 3 };
             self.pixels.resize(w * h, 0);
         }
         let rgb = snes.frame_rgb();
