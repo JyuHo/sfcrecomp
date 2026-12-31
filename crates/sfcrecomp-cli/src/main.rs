@@ -85,6 +85,13 @@ enum Command {
         /// Ignore le patch IPS/BPS découvert automatiquement.
         #[arg(long, conflicts_with = "patch")]
         no_patch: bool,
+        /// Profil d'overrides/hooks JSON à appliquer au C généré (défaut :
+        /// `<rom>.overrides.json` découvert automatiquement à côté de la ROM).
+        #[arg(long)]
+        overrides: Option<PathBuf>,
+        /// Ignore le profil d'overrides découvert automatiquement.
+        #[arg(long, conflicts_with = "overrides")]
+        no_overrides: bool,
     },
     /// Interface graphique : bibliothèque de ROMs, réglages et lancement de jeux
     /// (UI maison SDL3 ; option A).
@@ -200,6 +207,8 @@ fn main() -> ExitCode {
             output,
             patch,
             no_patch,
+            overrides,
+            no_overrides,
         } => {
             let result = (|| -> Result<(), String> {
                 let (cart, patch_info) =
@@ -211,9 +220,28 @@ fn main() -> ExitCode {
                         info.format
                     );
                 }
-                let report = sfcrecomp_recomp::recompile_cart(&cart, &output)?;
+                let profile_path = if no_overrides {
+                    None
+                } else if let Some(path) = overrides {
+                    Some(path)
+                } else {
+                    sfcrecomp_recomp::discover_override_profile(&rom)
+                };
+                let report = sfcrecomp_recomp::recompile_cart_with_overrides(
+                    &cart,
+                    &output,
+                    profile_path.as_deref(),
+                )?;
                 let total_instr: u32 = report.manifest.blocks.iter().map(|b| b.instructions).sum();
                 println!("ROM : {}", rom.display());
+                if let Some(ov) = &report.manifest.overrides {
+                    println!(
+                        "Overrides : profil {} ({} règle(s), {} fonctionnalité(s))",
+                        ov.profile_id,
+                        ov.rules.len(),
+                        ov.features.len(),
+                    );
+                }
                 println!(
                     "Projet C généré : {} ({} blocs, {} instructions, ABI v{}, ROM fnv1a64={})",
                     report.output_dir.display(),
@@ -777,14 +805,76 @@ mod tests {
                 output,
                 patch,
                 no_patch,
+                overrides,
+                no_overrides,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert_eq!(output, PathBuf::from("out"));
                 assert!(patch.is_none());
                 assert!(!no_patch);
+                assert!(overrides.is_none());
+                assert!(!no_overrides);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
+    }
+
+    #[test]
+    fn parses_overrides_options() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "recompile",
+            "rom.sfc",
+            "-o",
+            "out",
+            "--overrides",
+            "profil.json",
+        ])
+        .expect("arguments valides");
+        match cli.command {
+            Command::Recompile {
+                overrides,
+                no_overrides,
+                ..
+            } => {
+                assert_eq!(overrides, Some(PathBuf::from("profil.json")));
+                assert!(!no_overrides);
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "recompile",
+            "rom.sfc",
+            "-o",
+            "out",
+            "--no-overrides",
+        ])
+        .expect("arguments valides");
+        match cli.command {
+            Command::Recompile {
+                overrides,
+                no_overrides,
+                ..
+            } => {
+                assert!(overrides.is_none());
+                assert!(no_overrides);
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+        assert!(
+            Cli::try_parse_from([
+                "sfcrecomp",
+                "recompile",
+                "rom.sfc",
+                "-o",
+                "out",
+                "--overrides",
+                "p.json",
+                "--no-overrides",
+            ])
+            .is_err()
+        );
     }
 
     #[test]

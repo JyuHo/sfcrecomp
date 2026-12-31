@@ -325,6 +325,15 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 
 ### M5-C — Outils d'auteur + overrides/hooks par jeu (P1–P2, ~12–20 j + profils)
 
+> **M5-C2 livré (2026-12-31)** : framework d'overrides/hooks déclaratif
+> (`overrides.rs`, `docs/OVERRIDES.md`) — profil JSON par hash ROM/versions
+> codegen/ABI, règles `insert_before`/`insert_after`/`replace` ancrées sur le
+> C généré, marqueurs idempotents, fail-loud transactionnel, kill-switches
+> runtime par fonctionnalité, marge 0 = 4:3 bit-identique, tests synthétiques
+> CI Linux/Windows. C1 (outils d'auteur), C3–C5 (profils/checklist/shadow
+> tilemap) restent à faire ; le branchement de la marge sur la géométrie PPU
+> A2/UI-2 suivra A2.
+
 | ID | Tâche | Prio | Effort | Critère de sortie |
 |----|-------|------|--------|-------------------|
 | C1 | Outils d'auteur : import symboles `.sym` (WLA-DX), mapping ROM→C généré, trace PPU (`BGMODE/BGSC/HOFS/VOFS/OAM/HDMAEN`), captures/diffs par frame, recherche variables caméra, gates de scène | P1 | 4–6 j | un profil de scène peut être capturé/diagnostiqué sans debugger externe |

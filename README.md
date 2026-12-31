@@ -83,6 +83,7 @@ crates/sfcrecomp-recomp/ Recompilateur AOT 65816 → C11 (analyse CFG, générat
 docs/ROADMAP.md          Jalons M0–M6, critères de sortie, risques
 docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
 docs/UI.md               Interface graphique option A (bibliothèque SDL3, UI-1)
+docs/OVERRIDES.md        Framework d'overrides/hooks par profil sur le C généré (M5-C2)
 docs/adr/                Décisions d'architecture (ADR 0001–0005)
 scripts/fetch-test-roms.sh   Télécharge les ROMs de test libres (tests/roms/, ignoré)
 tools/run-mesen-harness.sh   Harnais de hashes de frames via Mesen2 headless
@@ -119,6 +120,12 @@ cargo run --release -p sfcrecomp-cli -- run --port1 mouse --port2 superscope rom
 # Recompilation hybride M4 puis exécution via le backend recompilé
 cargo run --release -p sfcrecomp-cli -- recompile rom.sfc -o build/game
 cargo run --release -p sfcrecomp-cli -- run --recompiled build/game rom.sfc
+
+# Overrides/hooks par profil JSON (ou découvert : <rom>.overrides.json)
+cargo run --release -p sfcrecomp-cli -- recompile --overrides profil.json rom.sfc -o build/game
+# Coupure runtime d'une fonctionnalité / marge (0 = 4:3 strict bit-identique)
+SFCRECOMP_WS_SPAWN=0 SFCRECOMP_WS_MARGIN=48 \
+  cargo run --release -p sfcrecomp-cli -- run --recompiled build/game rom.sfc
 
 # Patch IPS/BPS appliqué en mémoire (ou découvert : <rom>.bps / <rom>.ips)
 cargo run --release -p sfcrecomp-cli -- run --patch game.bps rom.sfc

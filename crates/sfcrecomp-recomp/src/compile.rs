@@ -6,6 +6,7 @@ use std::process::Command;
 use sfcrecomp_core::cartridge::Cartridge;
 
 use crate::codegen::{Manifest, generate_c};
+use crate::overrides::{OverrideProfile, apply_overrides_to_project};
 
 pub struct RecompileReport {
     pub manifest: Manifest,
@@ -208,8 +209,21 @@ fn compile_msvc(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<Strin
 }
 
 pub fn recompile_cart(cart: &Cartridge, out_dir: &Path) -> Result<RecompileReport, String> {
+    recompile_cart_with_profile(cart, out_dir, None)
+}
+
+/// Recompile avec un profil d'overrides déjà chargé (ou aucun).
+pub fn recompile_cart_with_profile(
+    cart: &Cartridge,
+    out_dir: &Path,
+    profile: Option<&OverrideProfile>,
+) -> Result<RecompileReport, String> {
     let lib_name = library_filename();
-    let manifest = generate_c(cart, out_dir, lib_name)?;
+    let mut manifest = generate_c(cart, out_dir, lib_name)?;
+    if let Some(profile) = profile {
+        let report = apply_overrides_to_project(out_dir, cart, profile)?;
+        manifest.overrides = Some(report.summary);
+    }
     let lib_path = out_dir.join(lib_name);
     let mut sources = Vec::new();
     sources.push("dispatch.c".to_string());
@@ -233,4 +247,17 @@ pub fn recompile_cart(cart: &Cartridge, out_dir: &Path) -> Result<RecompileRepor
         library_path: lib_path,
         compiler,
     })
+}
+
+/// Recompile avec un fichier de profil d'overrides optionnel (chemin disque).
+pub fn recompile_cart_with_overrides(
+    cart: &Cartridge,
+    out_dir: &Path,
+    overrides_path: Option<&Path>,
+) -> Result<RecompileReport, String> {
+    let profile = match overrides_path {
+        Some(path) => Some(OverrideProfile::load(path)?),
+        None => None,
+    };
+    recompile_cart_with_profile(cart, out_dir, profile.as_ref())
 }

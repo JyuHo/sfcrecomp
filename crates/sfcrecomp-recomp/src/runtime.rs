@@ -13,7 +13,10 @@ use sfcrecomp_core::cpu::{
 };
 use sfcrecomp_core::{RecompiledBackend, Snes};
 
-use crate::codegen::{Manifest, fnv1a64};
+use crate::codegen::{ABI_VERSION, CODEGEN_VERSION, FORMAT_VERSION, Manifest, fnv1a64};
+use crate::overrides::{
+    ENV_OVERRIDES_ALIAS, ENV_OVERRIDES_GLOBAL, ENV_WIDE_MARGIN, feature_env_var,
+};
 
 #[repr(C)]
 struct SfcRuntimeApi {
@@ -94,6 +97,49 @@ unsafe extern "C" fn cb_boundary(ctx: *mut c_void, state_ptr: *mut CpuState) -> 
 type TryRunFn =
     unsafe extern "C" fn(u32, u32, *mut sfcrecomp_core::cpu::CpuState, *mut SfcRuntimeApi) -> u32;
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
+type SetFlagsFn = unsafe extern "C" fn(u32);
+type SetMarginFn = unsafe extern "C" fn(u32);
+
+fn env_is_off(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no" | "disabled"
+            )
+        })
+        .unwrap_or(false)
+}
+
+fn override_flags_from_env(features: &[String]) -> u32 {
+    let global_on = !(env_is_off(ENV_OVERRIDES_GLOBAL) || env_is_off(ENV_OVERRIDES_ALIAS));
+    let mut mask = if global_on { u32::MAX } else { 0u32 };
+    if global_on {
+        for (i, feature) in features.iter().enumerate().take(32) {
+            if env_is_off(&feature_env_var(feature)) {
+                mask &= !(1u32 << i);
+            }
+        }
+    }
+    mask
+}
+
+fn wide_margin_from_env() -> Result<u32, String> {
+    match std::env::var(ENV_WIDE_MARGIN) {
+        Ok(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                return Ok(0);
+            }
+            let parsed = trimmed.parse::<u32>().map_err(|_| {
+                format!("{ENV_WIDE_MARGIN} invalide `{trimmed}` (entier 0..=128 attendu)")
+            })?;
+            Ok(parsed.min(crate::overrides::MAX_WIDE_MARGIN))
+        }
+        Err(_) => Ok(0),
+    }
+}
 
 pub struct RecompiledProgram {
     _lib: Library,
@@ -116,10 +162,16 @@ impl RecompiledProgram {
             .map_err(|e| format!("lecture {}: {e}", manifest_path.display()))?;
         let manifest: Manifest = serde_json::from_str(&json)
             .map_err(|e| format!("manifeste invalide {}: {e}", manifest_path.display()))?;
-        if manifest.format_version != 1 || manifest.abi_version != 3 {
+        if manifest.format_version != FORMAT_VERSION || manifest.abi_version != ABI_VERSION {
             return Err(format!(
                 "version de manifeste/ABI non supportée ({}/{})",
                 manifest.format_version, manifest.abi_version
+            ));
+        }
+        if manifest.codegen_version != 0 && manifest.codegen_version != CODEGEN_VERSION {
+            return Err(format!(
+                "codegen du projet recompilé non supporté : {} (attendu {CODEGEN_VERSION})",
+                manifest.codegen_version
             ));
         }
         let expected_hash = format!("{:016x}", fnv1a64(&cart.rom));
@@ -140,7 +192,7 @@ impl RecompiledProgram {
                 .map_err(|e| format!("symbole sfc_abi_version: {e}"))?
         };
         let version = unsafe { abi() };
-        if version != 3 {
+        if version != ABI_VERSION {
             return Err(format!(
                 "ABI de la bibliothèque générée non supportée : {version}"
             ));
@@ -149,6 +201,49 @@ impl RecompiledProgram {
             *lib.get(b"sfc_try_run\0")
                 .map_err(|e| format!("symbole sfc_try_run: {e}"))?
         };
+        let set_flags: Option<SetFlagsFn> = unsafe {
+            lib.get::<SetFlagsFn>(b"sfc_set_override_flags\0")
+                .ok()
+                .map(|s| *s)
+        };
+        let set_margin: Option<SetMarginFn> = unsafe {
+            lib.get::<SetMarginFn>(b"sfc_set_wide_margin\0")
+                .ok()
+                .map(|s| *s)
+        };
+        if manifest.overrides.is_some() && set_flags.is_none() {
+            return Err(
+                "le manifeste déclare un profil d'overrides mais la bibliothèque générée \
+                 n'exporte pas sfc_set_override_flags (projet incohérent, recompilez-le)"
+                    .to_string(),
+            );
+        }
+        let features: &[String] = manifest
+            .overrides
+            .as_ref()
+            .map(|o| o.features.as_slice())
+            .unwrap_or(&[]);
+        let flags = override_flags_from_env(features);
+        if let Some(set_flags) = set_flags {
+            unsafe { set_flags(flags) };
+        }
+        let margin = wide_margin_from_env()?;
+        if let Some(set_margin) = set_margin {
+            unsafe { set_margin(margin) };
+        }
+        if std::env::var_os("SFCRECOMP_RECOMP_STATS").is_some() {
+            if let Some(ov) = &manifest.overrides {
+                eprintln!(
+                    "sfcrecomp: overrides: profil={} regles={} flags=0x{:08X} marge={}",
+                    ov.profile_id,
+                    ov.rules.len(),
+                    flags,
+                    margin
+                );
+            } else if margin != 0 {
+                eprintln!("sfcrecomp: overrides: marge={margin} (aucun profil)");
+            }
+        }
         let mut bank_modes = [0u8; 256];
         for block in &manifest.blocks {
             bank_modes[block.bank as usize] |= 1u8 << (block.mode & 7);

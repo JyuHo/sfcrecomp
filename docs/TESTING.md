@@ -450,6 +450,19 @@ local lié à `MesenCore.so`.
   identique à MesenCE, entrées complètes (dont souris/multitap/SuperScope
   cœur + frontend SDL), horloge/timers/ports alignés, ExHiROM/ExLoROM,
   checklist des 16 ROMs (vidéo/audio/sauvegarde) et GoodSNES 1 859/1 861.
+- **M5-C2 (overrides/hooks, 2026-12-31)** : profil JSON déclaratif lié à la
+  ROM (FNV-1a 64, taille/SHA-256 optionnels), au format, au codegen et à
+  l'ABI ; règles `insert_before`/`insert_after`/`replace` ancrées sur le C
+  généré, marqueurs `SFC_OVERRIDE_*` (réapplication idempotente), écritures
+  atomiques après validation complète (fail-loud : ancre absente/ambiguë,
+  hash/version, profil étranger), helpers C injectés dans `sfc_overrides.h` ;
+  kill-switches runtime `SFCRECOMP_WS=0` / `SFCRECOMP_WS_<FEATURE>=0` et marge
+  `SFCRECOMP_WS_MARGIN` (défaut 0 = 4:3 strict) ; CLI `recompile --overrides`
+  / `--no-overrides` + découverte `<rom>.overrides.json` ; tests unitaires
+  (validation, idempotence, échecs sans écriture partielle, branche `else`
+  native) et test CLI synthétique (marge 0 et kill-switches = hashes
+  interpréteur, marge 48 avec hook = rendu modifié, mauvais hash/ancre
+  rejetés) ; détails dans `docs/OVERRIDES.md`.
 - **UI-1 (bibliothèque SDL3, 2026-12-31)** : sous-commande `library`,
   scan récursif virtualisé `.sfc`/`.smc` (dossiers persistés `library.conf`),
   recherche texte SDL3, filtres région/favoris, tri, panneau détails

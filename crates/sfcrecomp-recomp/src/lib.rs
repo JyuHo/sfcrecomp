@@ -8,9 +8,15 @@
 
 pub mod codegen;
 pub mod compile;
+pub mod overrides;
 pub mod runtime;
 
-pub use compile::{RecompileReport, recompile_cart};
+pub use compile::{
+    RecompileReport, recompile_cart, recompile_cart_with_overrides, recompile_cart_with_profile,
+};
+pub use overrides::{
+    OverrideProfile, OverrideReport, apply_overrides_to_project, discover_override_profile,
+};
 pub use runtime::{RecompiledProgram, attach_recompiled};
 
 use sfcrecomp_core::cartridge::Cartridge;

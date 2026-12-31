@@ -10,6 +10,12 @@ use sfcrecomp_core::cpu::{AddrMode, Op, decode};
 const FLAG_M: u8 = 0x20;
 const FLAG_X: u8 = 0x10;
 
+/// Versions du format de manifeste, de l'ABI C et du codegen C. Les profils
+/// d'overrides vérifient `CODEGEN_VERSION`/`ABI_VERSION` avant application.
+pub const FORMAT_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 3;
+pub const CODEGEN_VERSION: u32 = 1;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Mode {
     pub e: bool,
@@ -62,15 +68,31 @@ pub struct BlockEntry {
     pub instructions: u32,
 }
 
+/// Résumé du profil d'overrides appliqué au projet C (M5-C2).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct OverrideSummary {
+    pub profile_id: String,
+    pub profile_sha256: String,
+    pub format_version: u32,
+    pub codegen_version: u32,
+    pub abi_version: u32,
+    pub features: Vec<String>,
+    pub rules: Vec<String>,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Manifest {
     pub format_version: u32,
     pub abi_version: u32,
+    #[serde(default)]
+    pub codegen_version: u32,
     pub rom_fnv1a64: String,
     pub rom_len: u64,
     pub title: String,
     pub library: String,
     pub blocks: Vec<BlockEntry>,
+    #[serde(default)]
+    pub overrides: Option<OverrideSummary>,
 }
 
 pub fn fnv1a64(data: &[u8]) -> u64 {
@@ -937,6 +959,9 @@ pub fn generate_c(
         .map_err(|e| format!("écriture sfc_abi.h: {e}"))?;
     std::fs::write(out_dir.join("sfc_cpu_helpers.h"), helpers_h)
         .map_err(|e| format!("écriture sfc_cpu_helpers.h: {e}"))?;
+    let overrides_h = include_str!("../assets/sfc_overrides.h");
+    std::fs::write(out_dir.join("sfc_overrides.h"), overrides_h)
+        .map_err(|e| format!("écriture sfc_overrides.h: {e}"))?;
 
     let mut by_bank: BTreeMap<u8, Vec<&Block>> = BTreeMap::new();
     for b in &blocks {
@@ -945,8 +970,10 @@ pub fn generate_c(
     }
     let mut manifest_blocks = Vec::new();
 
-    let mut gen_h =
-        String::from("#ifndef SFC_GENERATED_H\n#define SFC_GENERATED_H\n#include \"sfc_abi.h\"\n");
+    let mut gen_h = format!(
+        "#ifndef SFC_GENERATED_H\n#define SFC_GENERATED_H\n#include \"sfc_abi.h\"\n#include \"sfc_overrides.h\"\n#define SFC_CODEGEN_VERSION {}u\n",
+        CODEGEN_VERSION
+    );
     for b in &blocks {
         writeln!(
             gen_h,
@@ -1075,6 +1102,16 @@ pub fn generate_c(
     dispatch.push_str("};\n\n");
     writeln!(dispatch, "#define SFC_BLOCKS_SIZE {}u", table_size).unwrap();
     dispatch.push_str("SFC_EXPORT uint32_t sfc_abi_version(void) { return SFC_ABI_VERSION; }\n\n");
+    dispatch.push_str("static uint32_t sfc_override_flags_state = 0xFFFFFFFFu;\n");
+    dispatch.push_str("static uint32_t sfc_wide_margin_state = 0u;\n");
+    dispatch.push_str("SFC_EXPORT void sfc_set_override_flags(uint32_t mask) { sfc_override_flags_state = mask; }\n");
+    dispatch.push_str(
+        "SFC_EXPORT uint32_t sfc_get_override_flags(void) { return sfc_override_flags_state; }\n",
+    );
+    dispatch.push_str("SFC_EXPORT void sfc_set_wide_margin(uint32_t margin) { sfc_wide_margin_state = margin > 128u ? 128u : margin; }\n");
+    dispatch.push_str(
+        "SFC_EXPORT uint32_t sfc_get_wide_margin(void) { return sfc_wide_margin_state; }\n\n",
+    );
     dispatch.push_str(
         "SFC_EXPORT uint32_t sfc_try_run(uint32_t pc24, uint32_t mode_bits, SfcCpuState *cpu, SfcRuntimeApi *rt) {\n",
     );
@@ -1090,13 +1127,15 @@ pub fn generate_c(
         .map_err(|e| format!("écriture dispatch.c: {e}"))?;
 
     let manifest = Manifest {
-        format_version: 1,
-        abi_version: 3,
+        format_version: FORMAT_VERSION,
+        abi_version: ABI_VERSION,
+        codegen_version: CODEGEN_VERSION,
         rom_fnv1a64: format!("{:016x}", fnv1a64(&cart.rom)),
         rom_len: cart.rom.len() as u64,
         title: cart.title.clone(),
         library: library_name.to_string(),
         blocks: manifest_blocks,
+        overrides: None,
     };
     let manifest_json = serde_json::to_string_pretty(&manifest)
         .map_err(|e| format!("sérialisation manifeste: {e}"))?;
