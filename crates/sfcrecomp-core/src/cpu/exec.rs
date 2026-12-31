@@ -510,12 +510,25 @@ pub(super) fn interrupt<B: CpuBus>(
         lock: false,
         wrap16: false,
     };
+    if !_is_brk {
+        // IRQ/NMI matériels : 2 cycles perdus (lecture code + idle) avant
+        // l'empilement, comme Mesen/65816.
+        let pc_addr = ((ex.pbr as u32) << 16) | ex.pc as u32;
+        ex.bus.cpu_read(pc_addr);
+        ex.cycles = ex.cycles.wrapping_add(1);
+        ex.bus.cpu_cycle(1);
+        ex.cycles = ex.cycles.wrapping_add(1);
+        ex.bus.cpu_cycle(1);
+    }
     if !ex.e {
         ex.push8_stack(ex.pbr);
     }
     ex.push8_stack((ex.pc >> 8) as u8);
     ex.push8_stack(ex.pc as u8);
     ex.push8_stack(ex.p);
+    ex.p |= FLAG_I;
+    ex.p &= !FLAG_D;
+    ex.bus.cpu_set_i_flag(true);
     let vector = if ex.e {
         vector_emulation
     } else {
@@ -525,8 +538,6 @@ pub(super) fn interrupt<B: CpuBus>(
     let hi = ex.vector_read(vector.wrapping_add(1)) as u16;
     ex.pc = lo | (hi << 8);
     ex.pbr = 0;
-    ex.p |= FLAG_I;
-    ex.p &= !FLAG_D;
     let (st, _, cycles) = ex.finish();
     (st, cycles)
 }
@@ -627,18 +638,6 @@ impl<B: CpuBus> Exec<'_, B> {
     /// Adresse de la dernière instruction/opérande lue dans la banque programme.
     fn op_addr(&self) -> u32 {
         ((self.pbr as u32) << 16) | self.pc.wrapping_sub(1) as u32
-    }
-
-    fn halted_cycle(&mut self) {
-        self.cycles = self.cycles.wrapping_add(1);
-        self.bus.cpu_cycle(1);
-        if let Some(trace) = self.trace.as_deref_mut() {
-            trace.push(Cycle {
-                addr: None,
-                value: None,
-                flags: 0,
-            });
-        }
     }
 
     fn read_width(&mut self, addr: u32, width: u8) -> u16 {
@@ -1096,6 +1095,7 @@ impl<B: CpuBus> Exec<'_, B> {
             self.x &= 0x00FF;
             self.y &= 0x00FF;
         }
+        self.bus.cpu_set_i_flag(self.p & FLAG_I != 0);
         let state = CpuState {
             pc: self.pc,
             s: self.s,
@@ -1880,12 +1880,13 @@ impl<B: CpuBus> Exec<'_, B> {
             (Cop, true) => 0xFFF4,
             _ => unreachable!(),
         };
+        self.p |= FLAG_I;
+        self.p &= !FLAG_D;
+        self.bus.cpu_set_i_flag(true);
         let lo = self.vector_read(vector) as u16;
         let hi = self.vector_read(vector.wrapping_add(1)) as u16;
         self.pc = lo | (hi << 8);
         self.pbr = 0;
-        self.p |= FLAG_I;
-        self.p &= !FLAG_D;
     }
 
     fn exec_wdm(&mut self) {
@@ -1895,15 +1896,16 @@ impl<B: CpuBus> Exec<'_, B> {
     }
 
     fn exec_wai_stp(&mut self, op: Op) {
-        let addr = self.pc_addr();
-        self.internal(addr);
-        self.internal(addr);
-        self.halted_cycle();
-        self.halt = if op == Wai {
-            HaltState::WaitingInterrupt
+        if op == Wai {
+            // Mesen : WAI n'ajoute aucun cycle après la lecture de l'opcode ;
+            // l'attente consomme des cycles Idle (6 clocks) via PutHaltedState.
+            self.halt = HaltState::WaitingInterrupt;
         } else {
-            HaltState::Stopped
-        };
+            // STP : AddrMode_Imp (un cycle Idle) puis arrêt.
+            let addr = self.pc_addr();
+            self.internal(addr);
+            self.halt = HaltState::Stopped;
+        }
     }
 
     fn exec_block_move(&mut self, op: Op) {

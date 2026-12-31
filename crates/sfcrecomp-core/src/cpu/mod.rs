@@ -212,6 +212,12 @@ pub trait CpuBus {
     fn cpu_write(&mut self, addr: u32, value: u8);
     /// Appelé une fois par cycle 65816, après l'accès bus éventuel du cycle.
     fn cpu_cycle(&mut self, _cycles: u32) {}
+    /// Synchronise l'état du masque IRQ (flag I) vu par le matériel.
+    fn cpu_set_i_flag(&mut self, _masked: bool) {}
+    /// Lecture sans effet de bord ni avance d'horloge (vecteur de reset).
+    fn cpu_peek(&mut self, addr: u32) -> u8 {
+        self.cpu_read(addr)
+    }
 }
 
 /// État de veille du CPU.
@@ -286,8 +292,8 @@ impl Cpu {
     /// Réinitialise le CPU : vecteur reset en `$00FFFC`, mode émulation,
     /// `S = $01FF`, `P = $34`, `D = $00`, `DBR = $00`, `PBR = $00`, `A/X/Y = 0`.
     pub fn reset<B: CpuBus>(&mut self, bus: &mut B) {
-        let lo = bus.cpu_read(0x00FFFC) as u16;
-        let hi = bus.cpu_read(0x00FFFD) as u16;
+        let lo = bus.cpu_peek(0x00FFFC) as u16;
+        let hi = bus.cpu_peek(0x00FFFD) as u16;
         self.state = CpuState {
             pc: lo | (hi << 8),
             s: 0x01FF,

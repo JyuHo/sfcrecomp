@@ -61,26 +61,18 @@ impl Snes {
             return 0;
         }
         let mut total = 0u32;
-        if self.bus.take_pending_nmi() {
+        if self.bus.take_need_nmi() {
             total = total.wrapping_add(self.cpu.interrupt(
                 &mut self.bus,
                 VECTOR_NMI_NATIVE,
                 VECTOR_NMI_EMULATION,
             ));
-        }
-        if self.bus.irq_line {
-            let masked = self.cpu.state.p & FLAG_I != 0;
-            if !masked {
-                total = total.wrapping_add(self.cpu.interrupt(
-                    &mut self.bus,
-                    VECTOR_IRQ_NATIVE,
-                    VECTOR_IRQ_EMULATION,
-                ));
-            } else if self.cpu.halt == HaltState::WaitingInterrupt {
-                // WAI est réveillé par IRQ même si I=1 : reprise à l'instruction
-                // suivante sans vecteur.
-                self.cpu.halt = HaltState::Running;
-            }
+        } else if self.bus.prev_irq() {
+            total = total.wrapping_add(self.cpu.interrupt(
+                &mut self.bus,
+                VECTOR_IRQ_NATIVE,
+                VECTOR_IRQ_EMULATION,
+            ));
         }
         total
     }
@@ -91,20 +83,29 @@ impl Snes {
         if self.cpu.halt == HaltState::Stopped {
             return 0;
         }
-        let mut total = self.deliver_interrupts();
-
         if self.cpu.halt == HaltState::WaitingInterrupt {
-            // WAI : le CPU est en veille, le temps matériel continue
-            // d'avancer par petits pas ; la NMI/IRQ est délivrée au début du
-            // prochain `step` (ou reste en attente si les interruptions sont
-            // masquées).
-            self.bus.idle_cpu_cycles(4);
-            return total.wrapping_add(4);
+            // WAI (modèle Mesen ProcessHaltedState) : un cycle Idle
+            // échantillonne IRQ/NMI (ProcessCpuCycle), le cycle suivant
+            // termine l'attente puis CheckForInterrupts.
+            let over = self.bus.wai_over;
+            self.bus.cpu_i_flag = self.cpu.state.p & FLAG_I != 0;
+            self.bus.idle_cpu_cycles(1);
+            let mut total = 1u32;
+            if over {
+                self.cpu.halt = HaltState::Running;
+                total = total.wrapping_add(self.deliver_interrupts());
+            }
+            return total;
         }
 
         self.bus.cpu_pbr = self.cpu.state.pbr;
-        total = total.wrapping_add(self.cpu.step(&mut self.bus));
+        self.bus.cpu_i_flag = self.cpu.state.p & FLAG_I != 0;
+        let mut total = self.cpu.step(&mut self.bus);
         self.bus.apu.service_ipl();
+        if self.cpu.halt == HaltState::WaitingInterrupt {
+            self.bus.wai_over = false;
+        }
+        total = total.wrapping_add(self.deliver_interrupts());
         total
     }
 

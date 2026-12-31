@@ -15,14 +15,14 @@ const WRAM_SIZE: usize = 0x20000;
 
 #[derive(Debug, Clone, Copy, Default)]
 struct HdmaChannel {
-    active: bool,
-    write_this_line: bool,
-    repeat: bool,
-    line_counter: u16,
+    do_transfer: bool,
+    finished: bool,
+    /// Octet compteur/répétition ($43xA) : bit7 = repeat, bits 6..0 = compteur.
+    line_counter_and_repeat: u8,
     table_addr: u16,
     table_bank: u8,
+    transfer_size: u16,
     indirect: bool,
-    indirect_addr: u16,
     indirect_bank: u8,
 }
 
@@ -89,7 +89,7 @@ pub struct Bus {
     // I/O divers.
     pub apu: Apu,
     pub dma_regs: [u8; 0x80],
-    pub dma_enable: u8,
+    pub dma_active: u8,
     pub hdma_enable: u8,
     pub memsel: bool,
     pub wrio: u8,
@@ -111,14 +111,24 @@ pub struct Bus {
     pub joypad_enable: bool,
     auto_joy: [u8; 8],
 
-    // Interruptions.
+    // Interruptions (modèle Mesen : source IRQ CPU, compteur NMI, échantillon
+    // PrevIrqSource/NmiFlagCounter au début de chaque cycle CPU).
     pub nmi_enable: bool,
     pub nmi_flag: bool,
-    pending_nmi: bool,
+    need_nmi: bool,
+    nmi_flag_counter: u8,
     pub irq_flag: bool,
-    pub irq_line: bool,
-    irq_mode: u8,
-    irq_match_prev: bool,
+    irq_source: bool,
+    irq_h_enable: bool,
+    irq_v_enable: bool,
+    irq_enabled: bool,
+    hcounter: u16,
+    vcounter: u16,
+    need_irq: u8,
+    irq_level: bool,
+    prev_irq: bool,
+    irq_lock: bool,
+    pub wai_over: bool,
 
     // Timing vidéo / master clock.
     pub region: Region,
@@ -128,6 +138,7 @@ pub struct Bus {
     pub h_dot: u16,
     dot_phase: u8,
     refresh_done: bool,
+    refresh_position: u16,
     odd_frame: bool,
     pub vblank: bool,
     total_lines: u16,
@@ -136,11 +147,22 @@ pub struct Bus {
 
     // CPU access timing.
     cycle_cost: u32,
+    access_advanced: bool,
+    cpu_speed: u8,
+    pub cpu_i_flag: bool,
 
-    // DMA/HDMA.
+    // Événements de scanline (modèle SnesMemoryManager::ProcessEvent).
+    hdma_init_due: bool,
+    hdma_init_position: u16,
+
+    // DMA/HDMA (modèle SnesDmaController).
     hdma: [HdmaChannel; 8],
-    dma_in_progress: bool,
-    /// Banque programme courante du CPU (pour le coût de synchro DMA).
+    hdma_pending: bool,
+    hdma_init_pending: bool,
+    dma_pending: bool,
+    dma_start_delay: bool,
+    dma_clock_counter: u32,
+    /// Banque programme courante du CPU.
     pub cpu_pbr: u8,
 
     // Enregistrement optionnel des hashes de frames (harnais de comparaison).
@@ -161,7 +183,7 @@ impl Bus {
             open_bus: 0,
             apu: Apu::new(),
             dma_regs: [0; 0x80],
-            dma_enable: 0,
+            dma_active: 0,
             hdma_enable: 0,
             memsel: false,
             wrio: 0,
@@ -181,11 +203,20 @@ impl Bus {
             auto_joy: [0; 8],
             nmi_enable: false,
             nmi_flag: false,
-            pending_nmi: false,
+            need_nmi: false,
+            nmi_flag_counter: 0,
             irq_flag: false,
-            irq_line: false,
-            irq_mode: 0,
-            irq_match_prev: false,
+            irq_source: false,
+            irq_h_enable: false,
+            irq_v_enable: false,
+            irq_enabled: false,
+            hcounter: 0,
+            vcounter: 0,
+            need_irq: 0,
+            irq_level: false,
+            prev_irq: false,
+            irq_lock: false,
+            wai_over: false,
             region,
             master_cycles: 0,
             frames: 0,
@@ -193,20 +224,29 @@ impl Bus {
             h_dot: 0,
             dot_phase: 0,
             refresh_done: false,
+            refresh_position: 538,
             odd_frame: false,
             vblank: false,
             total_lines: total,
             frame_visible_lines: visible,
             frame_vblank_start: vbstart,
             cycle_cost: 6,
+            access_advanced: false,
+            cpu_speed: 8,
+            cpu_i_flag: true,
+            hdma_init_due: false,
+            hdma_init_position: 0,
             hdma: [HdmaChannel::default(); 8],
-            dma_in_progress: false,
+            hdma_pending: false,
+            hdma_init_pending: false,
+            dma_pending: false,
+            dma_start_delay: false,
+            dma_clock_counter: 0,
             cpu_pbr: 0,
             record_hashes: false,
             frame_hashes: Vec::new(),
         };
         bus.ppu.begin_frame(visible as usize, false);
-        bus.reset_hdma();
         bus
     }
 
@@ -225,27 +265,46 @@ impl Bus {
         self.h_dot = 0;
         self.dot_phase = 0;
         self.refresh_done = false;
+        self.refresh_position = 538;
         self.odd_frame = false;
         self.master_cycles = 0;
         self.frames = 0;
         self.vblank = false;
         self.nmi_enable = false;
         self.nmi_flag = false;
-        self.pending_nmi = false;
+        self.need_nmi = false;
+        self.nmi_flag_counter = 0;
         self.irq_flag = false;
-        self.irq_line = false;
-        self.irq_mode = 0;
-        self.irq_match_prev = false;
+        self.irq_source = false;
+        self.irq_h_enable = false;
+        self.irq_v_enable = false;
+        self.irq_enabled = false;
+        self.hcounter = 0;
+        self.vcounter = 0;
+        self.need_irq = 0;
+        self.irq_level = false;
+        self.prev_irq = false;
+        self.irq_lock = false;
+        self.wai_over = false;
         self.joypad_enable = false;
         self.auto_joy = [0; 8];
         self.memsel = false;
-        self.dma_enable = 0;
+        self.dma_active = 0;
         self.hdma_enable = 0;
         self.dma_regs.fill(0);
         self.hdma = [HdmaChannel::default(); 8];
-        self.dma_in_progress = false;
+        self.hdma_pending = false;
+        self.hdma_init_pending = false;
+        self.dma_pending = false;
+        self.dma_start_delay = false;
+        self.dma_clock_counter = 0;
+        self.hdma_init_due = false;
+        self.hdma_init_position = 0;
         self.cpu_pbr = 0;
         self.cycle_cost = 6;
+        self.access_advanced = false;
+        self.cpu_speed = 8;
+        self.cpu_i_flag = true;
         self.apu.reset();
         self.frame_hashes.clear();
         let (visible, vbstart, total) = geometry(self.region, false);
@@ -255,60 +314,208 @@ impl Bus {
         self.ppu.begin_frame(visible as usize, false);
         // Alignement power-on CPU/PPU de Mesen : la première instruction CPU
         // démarre 192 clocks master après le début de la trame PPU (48 dots).
-        self.advance_master(192);
+        self.advance_master(186);
     }
 
-    pub fn take_pending_nmi(&mut self) -> bool {
-        let p = self.pending_nmi;
-        self.pending_nmi = false;
+    pub fn take_need_nmi(&mut self) -> bool {
+        let p = self.need_nmi;
+        self.need_nmi = false;
         p
-    }
-
-    pub fn pending_nmi(&self) -> bool {
-        self.pending_nmi
     }
 
     /// Avance le temps de `cpu_cycles` cycles 65816 inactifs (WAI), au coût
     /// interne de 6 clocks master par cycle.
     pub fn idle_cpu_cycles(&mut self, cpu_cycles: u32) {
-        self.advance_master(cpu_cycles * 6);
+        for _ in 0..cpu_cycles {
+            self.cpu_speed = 6;
+            self.cpu_cycle_start();
+            self.advance_master(6);
+        }
+    }
+
+    /// Début de cycle CPU (modèle Mesen SnesCpu::ProcessCpuCycle) :
+    /// traitement éventuel des transferts DMA/HDMA en attente, puis
+    /// échantillonnage du signal NMI (NmiFlagCounter) et de la ligne IRQ
+    /// (PrevIrqSource).
+    fn cpu_cycle_start(&mut self) {
+        self.irq_lock = if self.has_pending_transfer() {
+            self.process_pending_transfers()
+        } else {
+            false
+        };
+        if self.nmi_flag_counter != 0 {
+            self.nmi_flag_counter -= 1;
+            if self.nmi_flag_counter == 0 {
+                if !self.irq_lock {
+                    self.need_nmi = true;
+                    self.wai_over = true;
+                } else {
+                    self.nmi_flag_counter = 1;
+                    self.need_nmi = false;
+                }
+            }
+        }
+        if !self.irq_lock {
+            let irq_masked = self.cpu_irq_masked();
+            self.prev_irq = self.irq_source && !irq_masked;
+            if self.irq_source {
+                // WAI se termine même si I est à 1 (sans saut vers le handler).
+                self.wai_over = true;
+            }
+        } else {
+            self.prev_irq = false;
+        }
+        self.irq_lock = false;
+    }
+
+    /// I flag courant vu par le bus (mis à jour par system avant chaque cycle).
+    fn cpu_irq_masked(&self) -> bool {
+        self.cpu_i_flag
+    }
+
+    pub fn prev_irq(&self) -> bool {
+        self.prev_irq
     }
 
     // ------------------------------------------------------ timing master
 
     /// Avance l'horloge master de `delta` clocks (PPU, HDMA, IRQ, VBlank…).
+    fn current_h_clock(&self) -> u16 {
+        self.h_dot * 4 + self.dot_phase as u16
+    }
+
+    fn update_irq_level(&mut self, h_clock: u16) {
+        if !self.irq_enabled {
+            self.irq_level = false;
+            return;
+        }
+        let level = (!self.irq_h_enable || ((self.htime & 0x1FF) == self.hcounter))
+            && (!self.irq_v_enable || ((self.vtime & 0x1FF) == self.vcounter));
+        if !self.irq_level && level {
+            if self.irq_h_enable && h_clock == 6 {
+                self.need_irq = 3;
+            } else {
+                self.need_irq = 2;
+            }
+        }
+        self.irq_level = level;
+    }
+
+    fn set_irq_flag(&mut self, on: bool) {
+        self.irq_flag = on && self.irq_enabled;
+        if !self.irq_flag {
+            self.irq_source = false;
+        }
+    }
+
+    /// Compteurs H/V et circuit de retard IRQ (modèle Mesen, tick à
+    /// hClock = 2, 6, 10, … soit un tick tous les 4 clocks master).
+    fn process_irq_counters(&mut self, h_clock: u16) {
+        if self.need_irq > 0 {
+            self.need_irq -= 1;
+            if self.need_irq == 1 {
+                self.set_irq_flag(true);
+            } else if self.need_irq == 0 {
+                self.irq_source = self.irq_flag;
+            }
+        }
+        if h_clock > 10 {
+            self.hcounter = self.hcounter.wrapping_add(1);
+        } else if h_clock == 10 {
+            self.hcounter = 0;
+        } else if h_clock == 6 {
+            self.hcounter = 0;
+            if self.v_line > 0 {
+                self.vcounter = self.vcounter.wrapping_add(1);
+            }
+            if self.nmi_enable && self.v_line == self.frame_vblank_start {
+                // SetNmiFlag(1) : l'edge NMI est détecté au prochain cycle CPU.
+                self.nmi_flag_counter = 1;
+            }
+        } else if h_clock == 2 {
+            self.hcounter = self.hcounter.wrapping_add(1);
+            if self.v_line == self.frame_vblank_start {
+                self.nmi_flag = true;
+            } else if self.v_line == 0 {
+                self.nmi_flag = false;
+                self.vcounter = 0;
+            }
+        }
+        self.update_irq_level(h_clock);
+    }
+
+    fn post_exec_check(&mut self) {
+        if self.dot_phase == 2 {
+            let h_clock = self.h_dot * 4 + 2;
+            self.process_irq_counters(h_clock);
+        } else if self.dot_phase == 4 {
+            self.dot_phase = 0;
+            self.process_dot();
+            self.h_dot += 1;
+            if self.h_dot == self.current_line_dots() {
+                self.h_dot = 0;
+                self.end_of_line();
+            }
+        }
+    }
+
+    fn finish_odd_clock(&mut self) {
+        if self.dot_phase == 2 {
+            let h_clock = self.h_dot * 4 + 2;
+            self.process_irq_counters(h_clock);
+        } else if self.dot_phase == 4 {
+            self.dot_phase = 0;
+            self.process_dot();
+            self.h_dot += 1;
+            if self.h_dot == self.current_line_dots() {
+                self.h_dot = 0;
+                self.end_of_line();
+            }
+        }
+    }
+
+    /// Avance l'horloge master de `delta` clocks en pas de 2 clocks comme
+    /// Mesen (PPU aux multiples de 4, compteurs IRQ aux 2 mod 4). La pause
+    /// DRAM refresh (40 clocks) démarre à hClock = 538 - (masterClock & 7)
+    /// et ajoute un tick IRQ dupliqué en fin de pause quand elle démarre en
+    /// phase 2 (comportement Mesen).
     pub fn advance_master(&mut self, mut delta: u32) {
         while delta > 0 {
-            let need = 4 - self.dot_phase as u32;
-            let step = delta.min(need);
-            self.dot_phase += step as u8;
-            self.master_cycles = self.master_cycles.wrapping_add(step as u64);
-            delta -= step;
-            if self.dot_phase == 4 {
-                self.dot_phase = 0;
-                self.process_dot();
-                self.h_dot += 1;
-                let line_dots = self.current_line_dots();
-                if self.h_dot == line_dots {
-                    self.h_dot = 0;
-                    self.refresh_done = false;
-                    self.end_of_line();
+            if delta == 1 {
+                self.dot_phase += 1;
+                self.master_cycles = self.master_cycles.wrapping_add(1);
+                delta = 0;
+                self.finish_odd_clock();
+                continue;
+            }
+            self.dot_phase += 2;
+            self.master_cycles = self.master_cycles.wrapping_add(2);
+            delta -= 2;
+            let hc = self.h_dot * 4 + self.dot_phase as u16;
+            if self.hdma_init_due && hc == self.hdma_init_position {
+                // Événement HdmaInit de Mesen (scanline 0) : BeginHdmaInit.
+                self.hdma_init_due = false;
+                self.hdma_init_pending = true;
+                self.dma_start_delay = true;
+            }
+            if hc == self.refresh_position && !self.refresh_done {
+                self.refresh_done = true;
+                if self.dot_phase == 4 {
+                    // Le cycle PPU de ce dot est traité avant la pause (rendu
+                    // équivalent à Mesen qui le fusionne avec le suivant).
+                    self.post_exec_check();
                 }
-                // Pause DRAM refresh : 40 clocks master au milieu de la ligne,
-                // soit 10 dots non facturés au budget CPU.
-                if self.h_dot == 134 && !self.refresh_done {
-                    self.refresh_done = true;
-                    for _ in 0..10 {
-                        self.master_cycles = self.master_cycles.wrapping_add(4);
-                        self.process_dot();
-                        self.h_dot += 1;
-                        if self.h_dot == self.current_line_dots() {
-                            self.h_dot = 0;
-                            self.refresh_done = false;
-                            self.end_of_line();
-                        }
-                    }
+                for _ in 0..20 {
+                    self.dot_phase += 2;
+                    self.master_cycles = self.master_cycles.wrapping_add(2);
+                    self.post_exec_check();
                 }
+                if self.dot_phase == 2 {
+                    let hc_dup = self.h_dot * 4 + 2;
+                    self.process_irq_counters(hc_dup);
+                }
+            } else {
+                self.post_exec_check();
             }
         }
         self.run_apu();
@@ -350,30 +557,18 @@ impl Bus {
             self.ppu.render_pixel(x, row);
         }
 
-        // HDMA : juste après la partie active (dot 278).
-        if h == 278 {
-            self.run_hdma_line();
+        // Événement HdmaStart de Mesen à hClock 1104 (process_dot(275)
+        // s'exécute à hClock = 4*(275+1) = 1104) : BeginHdmaTransfer verrouille
+        // HDMAEN ; le transfert est exécuté au prochain cycle CPU.
+        if v < self.frame_vblank_start && h == 275 && self.hdma_enable != 0 {
+            self.hdma_pending = true;
+            self.dma_start_delay = true;
         }
-
-        self.check_irq(v, h);
-    }
-
-    fn check_irq(&mut self, v: u16, h: u16) {
-        let hit = match self.irq_mode {
-            0 => false,
-            1 => h == (self.htime & 0x1FF),
-            2 => h == 0 && v == (self.vtime & 0x1FF),
-            3 => h == (self.htime & 0x1FF) && v == (self.vtime & 0x1FF),
-            _ => false,
-        };
-        if hit && !self.irq_match_prev {
-            self.irq_flag = true;
-            self.irq_line = true;
-        }
-        self.irq_match_prev = hit;
     }
 
     fn end_of_line(&mut self) {
+        self.refresh_done = false;
+        self.refresh_position = 538 - (self.master_cycles & 7) as u16;
         if self.v_line <= self.frame_visible_lines {
             self.ppu.finish_scanline(self.v_line);
         }
@@ -384,6 +579,10 @@ impl Bus {
         };
         self.v_line = next;
         if next == 0 {
+            // Fin de trame : Mesen programme l'événement HdmaInit au début de
+            // la scanline 0 (hClock = 12 + (masterClock & 7)).
+            self.hdma_init_due = true;
+            self.hdma_init_position = 12 + (self.master_cycles & 7) as u16;
             self.begin_new_frame();
         }
         if next == self.frame_vblank_start {
@@ -398,17 +597,12 @@ impl Bus {
         self.frame_visible_lines = visible;
         self.frame_vblank_start = vbstart;
         self.total_lines = total;
-        if self.ppu.setini & 1 != 0 {
-            self.ppu.field = !self.ppu.field;
-        } else {
-            self.ppu.field = false;
-        }
+        // STAT78.7 / parité de trame : alterne à chaque trame (comme
+        // _oddFrame de Mesen), indépendamment du mode entrelacé.
+        self.ppu.field = self.odd_frame;
         self.vblank = false;
         self.ppu.vblank = false;
-        // RDNMI ($4210) bit7 est remis à 0 automatiquement en fin de VBlank.
-        self.nmi_flag = false;
         self.ppu.begin_frame(visible as usize, overscan);
-        self.reset_hdma();
     }
 
     fn enter_vblank(&mut self) {
@@ -419,10 +613,6 @@ impl Bus {
         if self.record_hashes {
             let h = self.ppu.frame_hash();
             self.frame_hashes.push(h);
-        }
-        self.nmi_flag = true;
-        if self.nmi_enable {
-            self.pending_nmi = true;
         }
         if self.joypad_enable {
             self.latch_joypads();
@@ -445,178 +635,366 @@ impl Bus {
         self.auto_joy[4..8].fill(0);
     }
 
-    // -------------------------------------------------------------- HDMA
+    // -------------------------------------------------------- DMA / HDMA
 
-    fn reset_hdma(&mut self) {
-        self.hdma = [HdmaChannel::default(); 8];
-        for ch in 0..8 {
-            if self.hdma_enable & (1 << ch) != 0 {
-                self.init_hdma_channel(ch);
-            }
-        }
+    fn has_pending_transfer(&self) -> bool {
+        self.hdma_pending || self.hdma_init_pending || self.dma_start_delay || self.dma_pending
     }
 
-    fn init_hdma_channel(&mut self, ch: usize) {
+    fn has_active_dma_channel(&self) -> bool {
+        self.dma_active != 0
+    }
+
+    fn sync_start_dma(&mut self) {
+        // "after the pause, wait 2-8 master cycles to reach a whole multiple
+        // of 8 master cycles since reset"
+        let wait = 8 - (self.master_cycles & 7) as u32;
+        self.dma_clock_counter = wait;
+        self.advance_master(wait);
+    }
+
+    fn sync_end_dma(&mut self) {
+        // "Then wait 2-8 master cycles to reach a whole number of CPU Clock
+        // cycles since the pause"
+        let cpu_speed = self.cpu_speed as u32;
+        let wait = cpu_speed - (self.dma_clock_counter % cpu_speed);
+        self.advance_master(wait);
+    }
+
+    /// ProcessPendingTransfers de Mesen : exécute DMA/HDMA/init en attente au
+    /// début d'un cycle CPU ; retourne vrai si un transfert a effectivement
+    /// avancé l'horloge (ce qui verrouille IRQ/NMI pour ce cycle).
+    fn process_pending_transfers(&mut self) -> bool {
+        if !self.has_pending_transfer() {
+            return false;
+        }
+        if self.dma_start_delay {
+            self.dma_start_delay = false;
+            return false;
+        }
+        if self.hdma_pending {
+            return self.process_hdma_channels();
+        } else if self.hdma_init_pending {
+            return self.init_hdma_channels();
+        } else if self.dma_pending {
+            self.dma_pending = false;
+            self.sync_start_dma();
+            self.advance_master(8);
+            self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
+            self.process_pending_transfers();
+            for ch in 0..8 {
+                if self.dma_active & (1 << ch) != 0 {
+                    self.run_dma_channel(ch);
+                }
+            }
+            self.sync_end_dma();
+            return true;
+        }
+        false
+    }
+
+    /// InitHdmaChannels (Mesen) : début de trame (scanline 0).
+    fn init_hdma_channels(&mut self) -> bool {
+        self.hdma_init_pending = false;
+        for c in &mut self.hdma {
+            c.finished = false;
+            c.do_transfer = false;
+        }
+        if self.hdma_enable == 0 {
+            return false;
+        }
+        let need_sync = !self.has_active_dma_channel();
+        if need_sync {
+            self.sync_start_dma();
+        }
+        self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
+        self.advance_master(8);
+
+        for ch in 0..8 {
+            let base = ch * 16;
+            let mut c = self.hdma[ch];
+            // Tous les canaux reçoivent DoTransfer=true dès qu'un canal HDMA
+            // est actif (comportement Mesen/hardware).
+            c.do_transfer = true;
+            if self.hdma_enable & (1 << ch) != 0 {
+                c.table_addr =
+                    self.dma_regs[base + 2] as u16 | ((self.dma_regs[base + 3] as u16) << 8);
+                c.table_bank = self.dma_regs[base + 4];
+                c.indirect = self.dma_regs[base] & 0x40 != 0;
+                c.indirect_bank = self.dma_regs[base + 7];
+                self.dma_active &= !(1 << ch);
+                let bank = c.table_bank as u32;
+
+                let addr = c.table_addr;
+                self.advance_master(4);
+                let lcr = self.read_byte((bank << 16) | addr as u32);
+                self.advance_master(4);
+                self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
+                c.line_counter_and_repeat = lcr;
+                c.table_addr = addr.wrapping_add(1);
+                if lcr == 0 {
+                    c.finished = true;
+                }
+                if c.indirect {
+                    let addr = c.table_addr;
+                    self.advance_master(4);
+                    let lsb = self.read_byte((bank << 16) | addr as u32);
+                    self.advance_master(4);
+                    self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
+                    c.table_addr = addr.wrapping_add(1);
+                    if !c.finished {
+                        let addr = c.table_addr;
+                        self.advance_master(4);
+                        let msb = self.read_byte((bank << 16) | addr as u32);
+                        self.advance_master(4);
+                        self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
+                        c.table_addr = addr.wrapping_add(1);
+                        c.transfer_size = ((msb as u16) << 8) | lsb as u16;
+                    } else {
+                        c.transfer_size = (lsb as u16) << 8;
+                    }
+                }
+            }
+            self.hdma[ch] = c;
+        }
+        if need_sync {
+            self.sync_end_dma();
+        }
+        true
+    }
+
+    fn is_last_active_hdma_channel(&self, channel: usize) -> bool {
+        for i in (channel + 1)..8 {
+            if self.hdma_enable & (1 << i) != 0 && !self.hdma[i].finished {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// RunHdmaTransfer (Mesen) : transfert des octets d'un canal.
+    fn run_hdma_transfer(&mut self, ch: usize) {
         let base = ch * 16;
         let dmap = self.dma_regs[base];
-        let c = &mut self.hdma[ch];
-        c.active = true;
-        c.write_this_line = false;
-        c.repeat = false;
-        c.line_counter = 0;
-        c.table_addr = self.dma_regs[base + 2] as u16 | ((self.dma_regs[base + 3] as u16) << 8);
-        c.table_bank = self.dma_regs[base + 4];
-        c.indirect = dmap & 0x40 != 0;
-        c.indirect_bank = self.dma_regs[base + 7];
-        c.indirect_addr = 0;
+        let bbad = self.dma_regs[base + 1];
+        let pattern = dmap & 7;
+        let len = pattern_len(pattern);
+        let invert = dmap & 0x80 != 0;
+        let mut i = 0usize;
+        while i < len {
+            let off = pattern_offset(pattern, i) as u16;
+            let dst = 0x2100u32 | ((bbad as u16) + off) as u32;
+            let src = if self.hdma[ch].indirect {
+                ((self.hdma[ch].indirect_bank as u32) << 16) | self.hdma[ch].transfer_size as u32
+            } else {
+                ((self.hdma[ch].table_bank as u32) << 16) | self.hdma[ch].table_addr as u32
+            };
+            self.copy_dma_byte(src, dst, invert);
+            if self.hdma[ch].indirect {
+                self.hdma[ch].transfer_size = self.hdma[ch].transfer_size.wrapping_add(1);
+            } else {
+                self.hdma[ch].table_addr = self.hdma[ch].table_addr.wrapping_add(1);
+            }
+            i += 1;
+        }
+        self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8 * i as u32);
     }
 
-    fn dma_a_read(&mut self, addr: u32) -> u8 {
-        self.read_byte(addr)
-    }
+    /// ProcessHdmaChannels (Mesen) : un scanline de HDMA.
+    fn process_hdma_channels(&mut self) -> bool {
+        self.hdma_pending = false;
+        if self.hdma_enable == 0 {
+            return false;
+        }
+        let need_sync = !self.has_active_dma_channel();
+        if need_sync {
+            self.sync_start_dma();
+        }
+        self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
+        self.advance_master(8);
 
-    fn run_hdma_line(&mut self) {
         for ch in 0..8 {
-            if !self.hdma[ch].active {
+            if self.hdma_enable & (1 << ch) == 0 {
                 continue;
             }
-            let base = ch * 16;
-            let dmap = self.dma_regs[base];
-            let bbad = self.dma_regs[base + 1];
-            let pattern = dmap & 7;
-            let len = pattern_len(pattern);
+            self.dma_active &= !(1 << ch);
+            if self.hdma[ch].finished {
+                continue;
+            }
+            if self.hdma[ch].do_transfer {
+                self.run_hdma_transfer(ch);
+            }
+        }
 
-            if self.hdma[ch].line_counter == 0 {
-                // Charge une nouvelle entrée de table.
-                let bank = self.hdma[ch].table_bank as u32;
-                let addr = self.hdma[ch].table_addr;
-                let count = self.dma_a_read((bank << 16) | addr as u32);
+        for ch in 0..8 {
+            if self.hdma_enable & (1 << ch) == 0 || self.hdma[ch].finished {
+                continue;
+            }
+            let lcr = self.hdma[ch].line_counter_and_repeat.wrapping_sub(1);
+            self.hdma[ch].line_counter_and_repeat = lcr;
+            self.hdma[ch].do_transfer = (lcr & 0x80) != 0;
+
+            let src_bank = self.hdma[ch].table_bank as u32;
+            let addr = self.hdma[ch].table_addr;
+            self.advance_master(4);
+            let new_counter = self.read_byte((src_bank << 16) | addr as u32);
+            self.advance_master(4);
+            self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
+
+            if lcr & 0x7F == 0 {
+                self.hdma[ch].line_counter_and_repeat = new_counter;
                 self.hdma[ch].table_addr = addr.wrapping_add(1);
-                if count == 0 {
-                    self.hdma[ch].active = false;
-                    continue;
-                }
-                let repeat = count & 0x80 != 0;
-                self.hdma[ch].repeat = repeat;
-                if repeat {
-                    self.hdma[ch].line_counter = (count & 0x7F) as u16;
-                } else {
-                    self.hdma[ch].line_counter = count as u16;
-                }
-                self.hdma[ch].write_this_line = true;
                 if self.hdma[ch].indirect {
-                    let lo_addr = self.hdma[ch].table_addr;
-                    let lo = self.dma_a_read((bank << 16) | lo_addr as u32);
-                    self.hdma[ch].table_addr = lo_addr.wrapping_add(1);
-                    let hi_addr = self.hdma[ch].table_addr;
-                    let hi = self.dma_a_read((bank << 16) | hi_addr as u32);
-                    self.hdma[ch].table_addr = hi_addr.wrapping_add(1);
-                    self.hdma[ch].indirect_addr = lo as u16 | ((hi as u16) << 8);
-                    self.hdma[ch].indirect_bank = self.dma_regs[base + 7];
-                }
-            }
-
-            if self.hdma[ch].active && self.hdma[ch].write_this_line {
-                for i in 0..len {
-                    let byte = if self.hdma[ch].indirect {
-                        let a = self.hdma[ch].indirect_addr;
-                        let bank = self.hdma[ch].indirect_bank as u32;
-                        let v = self.dma_a_read((bank << 16) | a as u32);
-                        self.hdma[ch].indirect_addr = a.wrapping_add(1);
-                        v
-                    } else {
-                        let a = self.hdma[ch].table_addr;
-                        let bank = self.hdma[ch].table_bank as u32;
-                        let v = self.dma_a_read((bank << 16) | a as u32);
+                    let last = self.is_last_active_hdma_channel(ch);
+                    let a = self.hdma[ch].table_addr;
+                    if new_counter == 0 && last {
+                        self.advance_master(4);
+                        let msb = self.read_byte((src_bank << 16) | a as u32);
+                        self.advance_master(4);
+                        self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
                         self.hdma[ch].table_addr = a.wrapping_add(1);
-                        v
-                    };
-                    let off = pattern_offset(pattern, i);
-                    let baddr = 0x2100 | (((bbad as u16) + off as u16) & 0xFF);
-                    self.io_write(baddr, byte);
+                        self.hdma[ch].transfer_size = (msb as u16) << 8;
+                    } else {
+                        self.advance_master(4);
+                        let lsb = self.read_byte((src_bank << 16) | a as u32);
+                        self.advance_master(4);
+                        let a2 = a.wrapping_add(1);
+                        self.advance_master(4);
+                        let msb = self.read_byte((src_bank << 16) | a2 as u32);
+                        self.advance_master(4);
+                        self.dma_clock_counter = self.dma_clock_counter.wrapping_add(16);
+                        self.hdma[ch].table_addr = a2.wrapping_add(1);
+                        self.hdma[ch].transfer_size = ((msb as u16) << 8) | lsb as u16;
+                    }
                 }
-                self.hdma[ch].line_counter = self.hdma[ch].line_counter.saturating_sub(1);
-                if self.hdma[ch].line_counter == 0 || !self.hdma[ch].repeat {
-                    self.hdma[ch].write_this_line = false;
+                if self.hdma[ch].line_counter_and_repeat == 0 {
+                    self.hdma[ch].finished = true;
                 }
-            } else if self.hdma[ch].active && self.hdma[ch].line_counter > 0 {
-                self.hdma[ch].line_counter -= 1;
+                self.hdma[ch].do_transfer = true;
             }
+        }
+
+        if need_sync {
+            self.sync_end_dma();
+        }
+        true
+    }
+
+    fn is_work_ram(&self, addr: u32) -> bool {
+        let bank = ((addr >> 16) & 0xFF) as u8;
+        let off = (addr & 0xFFFF) as u16;
+        if bank == 0x7E || bank == 0x7F {
+            return true;
+        }
+        (bank <= 0x3F || (0x80..=0xBF).contains(&bank)) && off < 0x2000
+    }
+
+    fn dma_read(&mut self, addr: u32, for_bus_a: bool) -> u8 {
+        self.advance_master(4);
+        let a = addr & 0x00FF_FFFF;
+        let bank = (a >> 16) as u8;
+        let off = a as u16;
+        let low_bank = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+        let is_bus_b_reg = low_bank && (off & 0xFF00) == 0x2100;
+        let is_bus_a_reg = low_bank && (0x4000..0x5000).contains(&off);
+        let value = if for_bus_a && is_bus_b_reg {
+            // Lire un registre bus B via le bus A renvoie l'open bus.
+            self.open_bus
+        } else if is_bus_a_reg
+            && (off == 0x420B || off == 0x420C || (0x4300..=0x437F).contains(&off))
+        {
+            self.open_bus
+        } else {
+            self.read_byte(a)
+        };
+        self.open_bus = value;
+        value
+    }
+
+    fn dma_write(&mut self, addr: u32, value: u8, for_bus_a: bool) {
+        self.advance_master(4);
+        let a = addr & 0x00FF_FFFF;
+        let bank = (a >> 16) as u8;
+        let off = a as u16;
+        let low_bank = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+        let is_bus_b_reg = low_bank && (off & 0xFF00) == 0x2100;
+        let is_bus_a_reg = low_bank && (0x4000..0x5000).contains(&off);
+        if for_bus_a && is_bus_b_reg {
+            // Écrire un registre bus B via le bus A ne fait rien.
+        } else if is_bus_a_reg
+            && (off == 0x420B || off == 0x420C || (0x4300..=0x437F).contains(&off))
+        {
+            // Le contrôleur DMA n'est pas accessible par DMA.
+        } else {
+            self.write_byte(a, value);
+        }
+        self.open_bus = value;
+    }
+
+    fn copy_dma_byte(&mut self, addr_a: u32, addr_b: u32, from_b_to_a: bool) {
+        if from_b_to_a {
+            if addr_b != 0x2180 || !self.is_work_ram(addr_a) {
+                let v = self.dma_read(addr_b, false);
+                self.dma_write(addr_a, v, true);
+            } else {
+                // $2180 -> WRAM : écriture sans lecture, valeur invalide.
+                self.advance_master(4);
+                self.dma_write(addr_a, 0xFF, true);
+            }
+        } else if addr_b != 0x2180 || !self.is_work_ram(addr_a) {
+            let v = self.dma_read(addr_a, true);
+            self.dma_write(addr_b, v, false);
+        } else {
+            // WRAM -> $2180 : ni lecture ni écriture.
+            self.advance_master(8);
         }
     }
 
-    // --------------------------------------------------------------- DMA
-
-    fn run_dma(&mut self, mask: u8) {
-        if self.dma_in_progress || mask == 0 {
+    fn run_dma_channel(&mut self, ch: usize) {
+        if self.dma_active & (1 << ch) == 0 {
             return;
         }
-        self.dma_in_progress = true;
-
-        // Timing DMA Mesen : alignement sur multiple de 8 clocks master,
-        // 8 clocks d'overhead global, 8 clocks par canal, 8 clocks par octet,
-        // puis alignement sur un cycle CPU complet (6 FastROM, 8 sinon).
-        let pad_start = 8 - (self.master_cycles & 7) as u32;
-        self.advance_master(pad_start);
+        self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
         self.advance_master(8);
-        let mut dma_clock_counter = pad_start + 8;
+        self.process_pending_transfers();
 
-        for ch in 0..8 {
-            if mask & (1 << ch) == 0 {
-                continue;
+        let base = ch * 16;
+        let mut i: u32 = 0;
+        loop {
+            if self.dma_active & (1 << ch) == 0 {
+                break;
             }
-            self.advance_master(8);
-            dma_clock_counter = dma_clock_counter.wrapping_add(8);
-            let base = ch * 16;
             let dmap = self.dma_regs[base];
             let bbad = self.dma_regs[base + 1];
-            let mut a_low =
-                self.dma_regs[base + 2] as u16 | ((self.dma_regs[base + 3] as u16) << 8);
-            let a_bank = self.dma_regs[base + 4] as u32;
-            let mut das = self.dma_regs[base + 5] as u16 | ((self.dma_regs[base + 6] as u16) << 8);
-            let mut remaining: u32 = if das == 0 { 65536 } else { das as u32 };
             let pattern = dmap & 7;
             let len = pattern_len(pattern);
-            let adjust = (dmap >> 3) & 3;
-            let step: i32 = match adjust {
-                0 => 1,
-                2 => -1,
-                _ => 0,
-            };
-            let b_to_a = dmap & 0x80 != 0;
+            let off = pattern_offset(pattern, (i as usize) % len) as u16;
+            let dst = 0x2100u32 | ((bbad as u16) + off) as u32;
+            let low = self.dma_regs[base + 2] as u16 | ((self.dma_regs[base + 3] as u16) << 8);
+            let bank = self.dma_regs[base + 4] as u32;
+            let src = (bank << 16) | low as u32;
+            let invert = dmap & 0x80 != 0;
+            self.copy_dma_byte(src, dst, invert);
 
-            let mut i: u32 = 0;
-            while remaining > 0 {
-                let off = pattern_offset(pattern, (i as usize) % len);
-                let baddr = (bbad as u16 + off as u16) & 0xFF;
-                if b_to_a {
-                    let v = self.io_read(0x2100 | baddr);
-                    self.write_byte((a_bank << 16) | a_low as u32, v);
+            if dmap & 0x08 == 0 {
+                let new = if dmap & 0x10 != 0 {
+                    low.wrapping_sub(1)
                 } else {
-                    let v = self.read_byte((a_bank << 16) | a_low as u32);
-                    self.io_write(0x2100 | baddr, v);
-                }
-                self.advance_master(8);
-                a_low = (a_low as i32 + step) as u16;
-                remaining -= 1;
-                i += 1;
+                    low.wrapping_add(1)
+                };
+                self.dma_regs[base + 2] = new as u8;
+                self.dma_regs[base + 3] = (new >> 8) as u8;
             }
-            dma_clock_counter = dma_clock_counter.wrapping_add(i * 8);
-            das = 0;
-            self.dma_regs[base + 2] = (a_low & 0xFF) as u8;
-            self.dma_regs[base + 3] = (a_low >> 8) as u8;
-            self.dma_regs[base + 5] = (das & 0xFF) as u8;
-            self.dma_regs[base + 6] = (das >> 8) as u8;
+            let ts = self.hdma[ch].transfer_size.wrapping_sub(1);
+            self.hdma[ch].transfer_size = ts;
+            i += 1;
+            self.process_pending_transfers();
+            if ts == 0 || self.dma_active & (1 << ch) == 0 {
+                break;
+            }
         }
-
-        let cpu_speed = if self.memsel && self.cpu_pbr >= 0x80 {
-            6u32
-        } else {
-            8u32
-        };
-        let pad_end = cpu_speed - (dma_clock_counter % cpu_speed);
-        self.advance_master(pad_end);
-        self.dma_in_progress = false;
+        self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8 * i);
+        self.dma_active &= !(1 << ch);
     }
 
     // ------------------------------------------------------------- I/O
@@ -645,15 +1023,21 @@ impl Bus {
             0x2183 => ((self.wmadd >> 16) & 0x01) as u8,
             0x4016 | 0x4017 => 0,
             0x4210 => {
-                let v = if self.nmi_flag { 0x82 } else { 0x02 };
-                self.nmi_flag = false;
-                self.pending_nmi = false;
+                let v = (if self.nmi_flag { 0x80 } else { 0x02 }) | (self.open_bus & 0x70);
+                // Lecture de $4210 acquitte le drapeau PPU, sauf pendant les
+                // 4 premiers cycles de la ligne NMI (modèle Mesen).
+                if self.nmi_flag
+                    && (self.current_h_clock() >= 6 || self.v_line != self.frame_vblank_start)
+                {
+                    self.nmi_flag = false;
+                }
                 v
             }
             0x4211 => {
-                let v = if self.irq_flag { 0x80 } else { 0x00 };
-                self.irq_flag = false;
-                self.irq_line = false;
+                let v = (if self.irq_flag { 0x80 } else { 0x00 }) | (self.open_bus & 0x7F);
+                if self.irq_flag && self.need_irq == 0 {
+                    self.set_irq_flag(false);
+                }
                 v
             }
             0x4212 => {
@@ -661,7 +1045,8 @@ impl Bus {
                 // 1 sinon comme Mesen), bits 5..1 = open bus, bit0 = auto-
                 // joypad busy (non implémenté : 0).
                 let mut v = if self.vblank { 0x80 } else { 0x00 };
-                if !(1..=274).contains(&self.h_dot) {
+                let h_clock = self.current_h_clock();
+                if !(4..=274 * 4).contains(&h_clock) {
                     v |= 0x40;
                 }
                 v | (self.open_bus & 0x3E)
@@ -677,7 +1062,19 @@ impl Bus {
             0x4208 => (self.htime >> 8) as u8,
             0x4209 => (self.vtime & 0xFF) as u8,
             0x420A => (self.vtime >> 8) as u8,
-            0x4300..=0x437F => self.dma_regs[(addr - 0x4300) as usize],
+            0x4300..=0x437F => {
+                let off = (addr - 0x4300) as usize;
+                let ch = off >> 4;
+                let reg = off & 0x0F;
+                match reg {
+                    0x05 => (self.hdma[ch].transfer_size & 0xFF) as u8,
+                    0x06 => (self.hdma[ch].transfer_size >> 8) as u8,
+                    0x08 => self.hdma[ch].table_addr as u8,
+                    0x09 => (self.hdma[ch].table_addr >> 8) as u8,
+                    0x0A => self.hdma[ch].line_counter_and_repeat,
+                    _ => self.dma_regs[off],
+                }
+            }
             _ => self.open_bus,
         }
     }
@@ -699,23 +1096,20 @@ impl Bus {
             0x2183 => self.wmadd = (self.wmadd & 0x0FFFF) | (((val & 1) as u32) << 16),
             0x4016 => self.joypad_strobe = val,
             0x4200 => {
-                let was = self.nmi_enable;
-                self.nmi_enable = val & 0x80 != 0;
+                let enable_nmi = val & 0x80 != 0;
                 self.joypad_enable = val & 0x01 != 0;
-                self.irq_mode = (val >> 4) & 3;
-                if self.irq_mode == 0 {
-                    self.irq_match_prev = false;
+                self.irq_h_enable = val & 0x10 != 0;
+                self.irq_v_enable = val & 0x20 != 0;
+                self.irq_enabled = self.irq_h_enable || self.irq_v_enable;
+                if !self.irq_enabled {
+                    self.set_irq_flag(false);
                 }
-                // NMI sur front montant de (NMITIMEN.7 AND RDNMI.7) : le
-                // drapeau RDNMI est remis à 0 par lecture de $4210 ou en fin
-                // de VBlank, donc réactiver NMI après acquittement ne
-                // redéclenche rien.
-                if !was && self.nmi_enable && self.nmi_flag {
-                    self.pending_nmi = true;
+                if self.nmi_flag && enable_nmi && !self.nmi_enable {
+                    // Activer NMI pendant VBlank déclenche un NMI immédiat
+                    // (compteur de délai 2 comme Mesen).
+                    self.nmi_flag_counter = 2;
                 }
-                if !self.nmi_enable {
-                    self.pending_nmi = false;
-                }
+                self.nmi_enable = enable_nmi;
             }
             0x4201 => self.wrio = val,
             0x4202 => self.mul_a = val,
@@ -735,29 +1129,72 @@ impl Bus {
                     self.rdmpy = self.div_dividend % val as u16;
                 }
             }
-            0x4207 => self.htime = (self.htime & 0xFF00) | val as u16,
-            0x4208 => self.htime = (self.htime & 0x00FF) | ((val as u16) << 8),
-            0x4209 => self.vtime = (self.vtime & 0xFF00) | val as u16,
-            0x420A => self.vtime = (self.vtime & 0x00FF) | ((val as u16) << 8),
+            0x4207 => {
+                self.htime = (self.htime & 0x0100) | val as u16;
+                let hc = self.current_h_clock();
+                self.update_irq_level(hc);
+            }
+            0x4208 => {
+                self.htime = (self.htime & 0xFF) | (((val & 1) as u16) << 8);
+                let hc = self.current_h_clock();
+                self.update_irq_level(hc);
+            }
+            0x4209 => {
+                self.vtime = (self.vtime & 0x0100) | val as u16;
+                let hc = self.current_h_clock();
+                self.update_irq_level(hc);
+            }
+            0x420A => {
+                self.vtime = (self.vtime & 0xFF) | (((val & 1) as u16) << 8);
+                let hc = self.current_h_clock();
+                self.update_irq_level(hc);
+            }
             0x420B => {
-                self.dma_enable = val;
-                self.run_dma(val);
+                self.dma_active |= val;
+                if val != 0 {
+                    self.dma_pending = true;
+                    self.dma_start_delay = true;
+                }
             }
             0x420C => {
-                let old = self.hdma_enable;
                 self.hdma_enable = val;
-                for ch in 0..8 {
-                    let bit = 1 << ch;
-                    if val & bit != 0 && old & bit == 0 {
-                        self.init_hdma_channel(ch);
-                    } else if val & bit == 0 {
-                        self.hdma[ch].active = false;
-                    }
-                }
             }
             0x420D => self.memsel = val & 1 != 0,
             0x4300..=0x437F => {
-                self.dma_regs[(addr - 0x4300) as usize] = val;
+                let off = (addr - 0x4300) as usize;
+                let ch = off >> 4;
+                let reg = off & 0x0F;
+                self.dma_regs[off] = val;
+                match reg {
+                    0x00 => {
+                        self.hdma[ch].indirect = val & 0x40 != 0;
+                    }
+                    0x04 => {
+                        self.hdma[ch].table_bank = val;
+                    }
+                    0x05 => {
+                        self.hdma[ch].transfer_size =
+                            (self.hdma[ch].transfer_size & 0xFF00) | val as u16;
+                    }
+                    0x06 => {
+                        self.hdma[ch].transfer_size =
+                            (self.hdma[ch].transfer_size & 0x00FF) | ((val as u16) << 8);
+                    }
+                    0x07 => {
+                        self.hdma[ch].indirect_bank = val;
+                    }
+                    0x08 => {
+                        self.hdma[ch].table_addr = (self.hdma[ch].table_addr & 0xFF00) | val as u16;
+                    }
+                    0x09 => {
+                        self.hdma[ch].table_addr =
+                            (self.hdma[ch].table_addr & 0x00FF) | ((val as u16) << 8);
+                    }
+                    0x0A => {
+                        self.hdma[ch].line_counter_and_repeat = val;
+                    }
+                    _ => {}
+                }
             }
             _ => {}
         }
@@ -831,56 +1268,91 @@ impl Bus {
         if bank == 0x7E || bank == 0x7F {
             return 8;
         }
-        if bank <= 0x3F || (0x80..=0xBF).contains(&bank) {
-            if off < 0x2000 {
-                return 8;
-            }
-            if off < 0x6000 {
-                if off == 0x4016 || off == 0x4017 {
-                    return 12;
-                }
-                return 6;
-            }
-            if self.cart.sram_offset(bank, off).is_some() {
-                return 8;
-            }
-            if off >= 0x8000 && self.cart.rom_offset(bank, off).is_some() {
-                return self.rom_cost(bank);
-            }
-            return 6;
-        }
-        if self.cart.sram_offset(bank, off).is_some() {
+        let group = (bank >> 6) & 3;
+        if group == 1 {
             return 8;
         }
-        if self.cart.rom_offset(bank, off).is_some() {
-            return self.rom_cost(bank);
+        if group == 3 {
+            return if self.memsel { 6 } else { 8 };
         }
-        6
-    }
-
-    fn rom_cost(&self, bank: u8) -> u32 {
-        if self.memsel && bank >= 0x80 { 6 } else { 8 }
+        // Banques $00-$3F (group 0) et $80-$BF (group 2).
+        let page = (off >> 8) as u8;
+        if page <= 0x1F {
+            8
+        } else if page <= 0x3F {
+            6
+        } else if page == 0x40 || page == 0x41 {
+            12
+        } else if page <= 0x5F {
+            6
+        } else if page <= 0x7F || group == 0 {
+            8
+        } else if self.memsel {
+            6
+        } else {
+            8
+        }
     }
 }
 
 impl CpuBus for Bus {
     fn cpu_read(&mut self, addr: u32) -> u8 {
-        self.cycle_cost = self.access_cost(addr);
+        // Modèle Mesen (SnesCpu::Read + SnesMemoryManager::Read) :
+        // SetCpuSpeed, ProcessCpuCycle (DMA/HDMA + échantillonnage IRQ/NMI),
+        // puis (cost-4) clocks avant l'effet de lecture et 4 clocks après.
+        let cost = self.access_cost(addr);
+        self.cycle_cost = cost;
+        self.cpu_speed = cost as u8;
+        self.cpu_cycle_start();
+        if cost > 4 {
+            self.advance_master(cost - 4);
+        }
+        self.access_advanced = true;
         let v = self.read_byte(addr);
-        self.open_bus = v;
+        // Seuls les handlers hors registres CPU ($4200-$5FFF) mettent à jour
+        // l'open bus (comme Mesen : registerHandlerA ne l'écrase pas).
+        let a = addr & 0x00FF_FFFF;
+        let bank = (a >> 16) as u8;
+        let off = a as u16;
+        let low_bank = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+        if !(low_bank && (0x4000..0x5000).contains(&off)) {
+            self.open_bus = v;
+        }
+        self.advance_master(4);
         v
     }
 
     fn cpu_write(&mut self, addr: u32, value: u8) {
-        self.cycle_cost = self.access_cost(addr);
+        // Modèle Mesen : l'écriture consomme la totalité du coût d'accès avant
+        // l'effet du registre.
+        let cost = self.access_cost(addr);
+        self.cycle_cost = cost;
+        self.cpu_speed = cost as u8;
+        self.cpu_cycle_start();
+        self.advance_master(cost);
+        self.access_advanced = true;
         self.open_bus = value;
         self.write_byte(addr, value);
     }
 
     fn cpu_cycle(&mut self, cycles: u32) {
-        let cost = self.cycle_cost;
+        if self.access_advanced {
+            self.access_advanced = false;
+            self.cycle_cost = 6;
+            return;
+        }
         self.cycle_cost = 6;
-        self.advance_master(cycles * cost);
+        self.cpu_speed = 6;
+        self.cpu_cycle_start();
+        self.advance_master(cycles * 6);
+    }
+
+    fn cpu_set_i_flag(&mut self, masked: bool) {
+        self.cpu_i_flag = masked;
+    }
+
+    fn cpu_peek(&mut self, addr: u32) -> u8 {
+        self.read_byte(addr)
     }
 }
 
@@ -1012,14 +1484,20 @@ mod tests {
         bus.cpu_write(0x4200, 0x80);
         assert!(!bus.vblank);
         let mut guard = 0;
-        while !bus.vblank && guard < 200_000 {
-            bus.advance_master(600);
+        while !bus.nmi_flag && guard < 300_000 {
+            bus.advance_master(2);
             guard += 1;
         }
         assert!(bus.vblank);
         assert_eq!(bus.frames, 1);
         assert!(bus.nmi_flag);
-        assert!(bus.take_pending_nmi());
+        // Le front NMI est armé à hClock=6 (SetNmiFlag(1)) puis détecté au
+        // cycle CPU suivant.
+        while bus.nmi_flag_counter == 0 {
+            bus.advance_master(2);
+        }
+        let _ = bus.cpu_read(0x4212);
+        assert!(bus.take_need_nmi());
         let v = bus.cpu_read(0x4210);
         assert_eq!(v & 0x80, 0x80);
         assert_eq!(bus.cpu_read(0x4210) & 0x80, 0x00);
@@ -1030,15 +1508,20 @@ mod tests {
     fn enabling_nmi_during_vblank_triggers_nmi() {
         let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Pal);
         let mut guard = 0;
-        while !bus.vblank && guard < 400_000 {
-            bus.advance_master(600);
+        while !bus.nmi_flag && guard < 400_000 {
+            bus.advance_master(2);
             guard += 1;
         }
         assert!(bus.vblank);
         assert!(bus.nmi_flag);
-        assert!(!bus.take_pending_nmi());
+        assert!(!bus.take_need_nmi());
         bus.cpu_write(0x4200, 0x80);
-        assert!(bus.take_pending_nmi());
+        // Compteur de délai 2 (Mesen SetNmiFlag(2)).
+        assert!(!bus.take_need_nmi());
+        let _ = bus.cpu_read(0x4212);
+        assert!(!bus.take_need_nmi());
+        let _ = bus.cpu_read(0x4212);
+        assert!(bus.take_need_nmi());
     }
 
     #[test]
@@ -1074,22 +1557,34 @@ mod tests {
         let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
         bus.nmi_enable = true;
         bus.v_line = 225;
-        bus.enter_vblank();
+        bus.h_dot = 0;
+        bus.dot_phase = 0;
+        bus.nmi_flag = false;
+        let mut guard = 0;
+        while !bus.nmi_flag && guard < 1000 {
+            bus.advance_master(2);
+            guard += 1;
+        }
         assert!(bus.nmi_flag);
-        assert!(bus.take_pending_nmi());
+        while bus.nmi_flag_counter == 0 {
+            bus.advance_master(2);
+        }
         // Lecture $4210 acquitte le drapeau.
         let v = bus.cpu_read(0x4210);
         assert_eq!(v & 0x80, 0x80);
         assert!(!bus.nmi_flag);
+        assert!(bus.take_need_nmi());
         // Réactiver NMI pendant le VBlank après acquittement ne redéclenche rien.
-        bus.cpu_write(0x4200, 0x80);
-        assert!(!bus.nmi_flag);
         bus.cpu_write(0x4200, 0x00);
         bus.cpu_write(0x4200, 0x80);
-        assert!(!bus.take_pending_nmi());
-        // Le drapeau est aussi effacé automatiquement en fin de VBlank.
-        bus.cpu_write(0x4200, 0x00);
-        bus.begin_new_frame();
+        let _ = bus.cpu_read(0x4212);
+        assert!(!bus.take_need_nmi());
+        // Le drapeau est aussi effacé automatiquement au début de la ligne 0.
+        bus.nmi_flag = true;
+        bus.v_line = 0;
+        bus.h_dot = 0;
+        bus.dot_phase = 0;
+        bus.advance_master(4);
         assert!(!bus.nmi_flag);
     }
 
@@ -1147,7 +1642,12 @@ mod tests {
             bus.dma_regs[base + 4] = 0x00;
             bus.dma_regs[base + 5] = 1;
             bus.dma_regs[base + 6] = 0;
-            bus.run_dma(1);
+            bus.hdma[base / 16].transfer_size = 1;
+            bus.dma_active = 1;
+            bus.dma_pending = true;
+            bus.dma_start_delay = false;
+            bus.cpu_speed = 8;
+            bus.process_pending_transfers();
             assert_eq!(bus.master_cycles - start, expected, "start {start}");
         }
     }
