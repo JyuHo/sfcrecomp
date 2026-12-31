@@ -286,14 +286,16 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   **352×224** en basse résolution (48 colonnes ajoutées de chaque côté,
   référence SNESLab/bsnes-hd) et **704×448** en hi-res/entrelacé, avec
   recadrage sur les lignes actives (224, ou 239 si overscan). Les BG sont
-  échantillonnées hors pipeline de fetch dans les marges (modes 0–4, 5–6 et
-  Mode 7). Politique conservatrice : seules les BG à tilemap 64 tuiles
-  (512 px, bit `bgsc.0`) et le Mode 7 sont étendues ; une BG 32 tuiles
-  (256 px, HUD/menus/décors fixes) ne produit pas de tuiles rebouclées dans
-  les marges (rendu transparent/backdrop), et une colonne hors carte n'est
-  jamais rebouclée au bord. Fenêtres/color math évaluées au centre 128 comme
-  `ignore window: outside` de bsnes-hd. Les sprites restent strictement dans
-  la zone native 256 px : aucun patch de caméra/apparition n'est appliqué.
+  échantillonnées hors pipeline de fetch dans les marges. Politique
+  conservatrice (défaut bsnes-hd « Widescreen: Mode 7 ») : seules les scènes
+  **Mode 7** sont étendues ; les tilemaps BG des autres modes (colonnes non
+  initialisées/rebouclages constatés sur Chrono Trigger) sont laissées au
+  PPU natif et les marges affichent le fond/backdrop. Les helpers
+  d'échantillonnage direct BG (modes 0–4/5–6, tilemaps 64 tuiles, bornes de
+  carte) restent testés unitairement pour de futurs réglages/patchs par jeu.
+  Fenêtres/color math évaluées au centre 128 comme `ignore window: outside`
+  de bsnes-hd. Les sprites restent strictement dans la zone native 256 px :
+  aucun patch de caméra/apparition n'est appliqué.
   Le mode natif reste inchangé (256×239 / 512×478, hashes M3 identiques) ;
   tests unitaires : dimensions natives/wide/hi-res/overscan, parité des
   échantillonneurs BG basse et haute résolution avec le pipeline natif,

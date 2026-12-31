@@ -111,12 +111,12 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
   - **filtre** : `NEAREST`, `LINEAIRE`, `SCANLINES` ;
   - **aspect** : `16:9 ACTIF` (défaut), `4:3` ou `NATIF` ;
     en `16:9 ACTIF`, le PPU étend le rendu à **352×224** (48 colonnes
-    supplémentaires de chaque côté, 704×448 en hi-res) : seules les BG
-    réellement plus larges que l'écran (tilemap 64 tuiles, bit `bgsc.0`) et
-    le Mode 7 sont étendues, sans reboucler aux bords de carte ; les BG
-    32 tuiles (256 px) ne sont pas étendues (fond/backdrop dans les marges)
-    et les sprites restent limités à la zone native 256 px (pas de patch de
-    gameplay) ;
+    supplémentaires de chaque côté, 704×448 en hi-res) pour les **scènes
+    Mode 7** (même réglage par défaut que bsnes-hd) ; les autres modes BG
+    gardent le PPU natif et les marges affichent le fond/backdrop (les
+    tilemaps SNES 32/64 tuiles contiennent des colonnes non initialisées ou
+    rebouclent, ce qui nécessite des réglages/patchs par jeu). Les sprites
+    restent limités à la zone native 256 px (pas de patch de gameplay) ;
   - **taille de fenêtre 16:9** : 1280×720, 1920×1080, 2560×1440 ou
     3840×2160 ;
   - **plein écran** et **affichage des IPS** ;

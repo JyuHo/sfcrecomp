@@ -2135,15 +2135,13 @@ impl Ppu {
         }
     }
 
-    /// Seules les BG réellement plus larges que l'écran (tilemap 64 tuiles,
-    /// bit `bgsc.0`) et le Mode 7 sont étendues dans les marges. Une tilemap
-    /// 32 tuiles (256 px) n'a pas de contenu hors écran : l'étendre ne ferait
-    /// que reboucler les tuiles de l'autre bord (artefacts visibles).
-    fn wide_bg_layer_enabled(&self, layer: usize) -> bool {
-        if (self.bgmode & 7) == 7 {
-            return true;
-        }
-        self.bgsc[layer] & 1 != 0
+    /// Compatibilité bsnes-hd (réglage par défaut « Mode 7 ») : seules les
+    /// scènes Mode 7 sont étendues. Les tilemaps BG des autres modes peuvent
+    /// contenir des colonnes non initialisées ou reboucler aux bords (marges
+    /// sales) ; elles nécessitent des réglages/patchs par jeu pour être
+    /// activées proprement. Hors Mode 7, les marges affichent donc le fond.
+    fn wide_bg_layer_enabled(&self, _layer: usize) -> bool {
+        (self.bgmode & 7) == 7
     }
 
     /// Vérifie qu'une colonne de tuile demandée dans une marge tombe bien
@@ -2394,9 +2392,6 @@ impl Ppu {
         if mode == 5 || mode == 6 {
             return None;
         }
-        if !self.wide_bg_layer_enabled(layer) {
-            return None;
-        }
         let bpp = match (mode, layer) {
             (0, 0..=3) => 2,
             (1, 0 | 1) => 4,
@@ -2444,9 +2439,6 @@ impl Ppu {
         if mode != 5 && mode != 6 {
             let px = self.sample_bg_wide(layer, x, row);
             return (px, px);
-        }
-        if !self.wide_bg_layer_enabled(layer) {
-            return (None, None);
         }
         let bpp = match (mode, layer) {
             (5, 0) => 4,
@@ -2518,7 +2510,7 @@ impl Ppu {
         let win_x = Self::wide_window_x(x);
         for layer in 0..4 {
             let bit = 1u8 << layer;
-            if (self.tm | self.ts) & bit == 0 {
+            if (self.tm | self.ts) & bit == 0 || !self.wide_bg_layer_enabled(layer) {
                 continue;
             }
             let (m, s) = self.sample_bg_halves_wide(layer, x, row_active);
@@ -2546,7 +2538,7 @@ impl Ppu {
     fn compute_wide_rgb(&self, x: i32, row_active: usize) -> (u8, u8, u8) {
         let mut bg_samples: [Option<LayerPixel>; 4] = [None; 4];
         for (layer, sample) in bg_samples.iter_mut().enumerate() {
-            if (self.tm | self.ts) & (1 << layer) == 0 {
+            if (self.tm | self.ts) & (1 << layer) == 0 || !self.wide_bg_layer_enabled(layer) {
                 continue;
             }
             *sample = self.sample_bg_wide(layer, x, row_active);
@@ -3467,15 +3459,17 @@ mod tests {
             ppu.cgram[i % 256] = (i as u16) & 0x7FFF;
         }
         assert!(!ppu.wide_bg_layer_enabled(0));
+        ppu.bgsc[0] = 0x11; // 64 tuiles mais mode 1 : pas d'extension par défaut
+        assert!(!ppu.wide_bg_layer_enabled(0));
         assert!(ppu.sample_bg_wide(0, 256, 0).is_none());
-        // Tilemap 64 tuiles : extension autorisée dans la carte, refusée
-        // au-delà du bord (pas de rebouclage).
-        ppu.bgsc[0] = 0x11;
-        assert!(ppu.wide_bg_layer_enabled(0));
         assert!(ppu.wide_column_in_map(0, 32));
         assert!(!ppu.wide_column_in_map(0, 64));
         ppu.bg_hofs[0] = 0;
         assert!(!ppu.wide_column_in_map(0, -1));
+        // Mode 7 : extension autorisée.
+        ppu.bgmode = 7;
+        assert!(ppu.wide_bg_layer_enabled(0));
+        assert!(ppu.wide_column_in_map(0, 999));
     }
 
     #[test]
