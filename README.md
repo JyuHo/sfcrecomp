@@ -141,6 +141,9 @@ cargo run --release -p sfcrecomp-cli -- run --recompiled build/game rom.sfc
 cargo run --release -p sfcrecomp-cli -- recompile --sym jeu.sym rom.sfc -o build/game
 cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
   --trace-ppu trace.jsonl --dump-frames captures/a rom.sfc
+# Recherche de variables caméra (scroll BG1, script d'entrées, symboles WRAM)
+cargo run --release -p sfcrecomp-cli -- scan-camera --frames 300 \
+  --input "none:60 right:120" --sym jeu.sym --top 10 rom.sfc
 
 # Overrides/hooks par profil JSON (ou découvert : <rom>.overrides.json)
 cargo run --release -p sfcrecomp-cli -- recompile --overrides profil.json rom.sfc -o build/game

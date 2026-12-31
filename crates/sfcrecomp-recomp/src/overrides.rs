@@ -31,6 +31,7 @@ use crate::codegen::{ABI_VERSION, CODEGEN_VERSION, Manifest, OverrideSummary, fn
 pub const OVERRIDES_FORMAT_VERSION: u32 = 1;
 pub const MAX_PROFILE_FEATURES: usize = 32;
 pub const MAX_WIDE_MARGIN: u32 = 128;
+pub const WRAM_SIZE: usize = 0x20000;
 
 /// Variable globale coupant tous les hooks (`0`, `false`, `off`, `no`).
 pub const ENV_OVERRIDES_GLOBAL: &str = "SFCRECOMP_WS";
@@ -70,6 +71,85 @@ pub enum RuleKind {
     Replace,
 }
 
+/// Opérateur de comparaison d'une condition de porte de scène.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GateOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl GateOp {
+    pub fn eval<T: Ord>(self, actual: T, expected: T) -> bool {
+        match self {
+            GateOp::Eq => actual == expected,
+            GateOp::Ne => actual != expected,
+            GateOp::Lt => actual < expected,
+            GateOp::Le => actual <= expected,
+            GateOp::Gt => actual > expected,
+            GateOp::Ge => actual >= expected,
+        }
+    }
+}
+
+/// Condition d'état pour une porte de scène (évaluée par le runtime Rust à
+/// chaque frame, sans effet de bord sur le bus).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum GateCondition {
+    /// Octet WRAM à `addr` (`7E0010`, `$7E:0010` ou offset hex 4 chiffres).
+    Wram8 { addr: String, op: GateOp, value: u8 },
+    /// Mot 16 bits little-endian en WRAM.
+    Wram16 {
+        addr: String,
+        op: GateOp,
+        value: u16,
+    },
+    /// Mode BG courant du PPU (`bgmode & 7`, 0..7).
+    BgMode { op: GateOp, value: u8 },
+}
+
+/// Porte de scène : la fonctionnalité `feature` n'est active que si toutes
+/// les conditions `all` sont vraies (fail-closed sinon).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SceneGate {
+    pub feature: String,
+    pub all: Vec<GateCondition>,
+}
+
+/// Convertit une adresse WRAM (`7E0010`, `$7E0010`, `0x7E0010` ou offset
+/// hexadécimal 4 chiffres) en offset 0..0x20000 dans les 128 Ko de WRAM.
+pub fn parse_wram_addr(addr: &str) -> Result<usize, String> {
+    let trimmed = addr.trim();
+    let hex = trimmed
+        .strip_prefix('$')
+        .or_else(|| trimmed.strip_prefix("0x"))
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed)
+        .replace(':', "");
+    if hex.is_empty() || hex.len() > 6 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "adresse WRAM invalide `{addr}` (hex `7E0000..7FFFFF` ou offset 4 chiffres attendu)"
+        ));
+    }
+    let value =
+        u32::from_str_radix(&hex, 16).map_err(|_| format!("adresse WRAM invalide `{addr}`"))?;
+    let full = if hex.len() <= 4 {
+        0x7E_0000 | value
+    } else {
+        value
+    };
+    if !(0x7E_0000..=0x7F_FFFF).contains(&full) {
+        return Err(format!("adresse WRAM `{addr}` hors de $7E:0000-$7F:FFFF"));
+    }
+    Ok((full - 0x7E_0000) as usize)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct OverrideRule {
@@ -107,6 +187,10 @@ pub struct OverrideProfile {
     /// Helpers C additionnels insérés dans `sfc_overrides.h` avant les banks.
     #[serde(default)]
     pub helpers: String,
+    /// Portes de scène optionnelles : une fonctionnalité n'est active que si
+    /// ses conditions sont vérifiées à la frame courante (fail-closed).
+    #[serde(default)]
+    pub gates: Vec<SceneGate>,
     #[serde(default)]
     pub rules: Vec<OverrideRule>,
 }
@@ -280,6 +364,51 @@ impl OverrideProfile {
         if !self.helpers.trim().is_empty() {
             validate_snippet("helpers", &self.helpers)?;
         }
+        let mut seen_gated_features = BTreeSet::new();
+        for gate in &self.gates {
+            if !self.features.iter().any(|f| f == &gate.feature) {
+                return Err(format!(
+                    "porte de scène : fonctionnalité `{}` non déclarée dans features",
+                    gate.feature
+                ));
+            }
+            if !seen_gated_features.insert(gate.feature.as_str()) {
+                return Err(format!(
+                    "porte de scène dupliquée pour la fonctionnalité `{}`",
+                    gate.feature
+                ));
+            }
+            if gate.all.is_empty() {
+                return Err(format!("porte de scène `{}` sans condition", gate.feature));
+            }
+            for cond in &gate.all {
+                match cond {
+                    GateCondition::Wram8 { addr, .. } => {
+                        let off = parse_wram_addr(addr)?;
+                        if off >= WRAM_SIZE {
+                            return Err(format!(
+                                "porte de scène : adresse WRAM hors bornes `{addr}`"
+                            ));
+                        }
+                    }
+                    GateCondition::Wram16 { addr, .. } => {
+                        let off = parse_wram_addr(addr)?;
+                        if off + 1 >= WRAM_SIZE {
+                            return Err(format!(
+                                "porte de scène : mot 16 bits hors bornes `{addr}`"
+                            ));
+                        }
+                    }
+                    GateCondition::BgMode { value, .. } => {
+                        if *value > 7 {
+                            return Err(format!(
+                                "porte de scène : mode BG invalide {value} (0..=7 attendu)"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         if self.rules.is_empty() {
             return Err("profil d'overrides sans règles".to_string());
         }
@@ -399,6 +528,7 @@ impl OverrideProfile {
             codegen_version: self.codegen_version,
             abi_version: self.abi_version,
             features: self.features.clone(),
+            gates: self.gates.clone(),
             rules: self.rules.iter().map(|r| r.id.clone()).collect(),
         }
     }
@@ -742,6 +872,7 @@ mod tests {
             description: "profil de test".to_string(),
             features: vec!["demo".to_string(), "spawn-test".to_string()],
             helpers: String::new(),
+            gates: Vec::new(),
             rules: vec![OverrideRule {
                 id: "add-note".to_string(),
                 feature: "demo".to_string(),
@@ -787,6 +918,55 @@ mod tests {
         other.rom[0] ^= 0xFF;
         assert!(profile.validate_for_rom(&other).is_err());
         assert_eq!(feature_env_var("spawn-test"), "SFCRECOMP_WS_SPAWN_TEST");
+    }
+
+    #[test]
+    fn gates_validate_and_serialize_in_summary() {
+        let cart = test_cart();
+        let mut profile = test_profile(&cart);
+        profile.gates = vec![SceneGate {
+            feature: "demo".to_string(),
+            all: vec![
+                GateCondition::Wram8 {
+                    addr: "7E0010".to_string(),
+                    op: GateOp::Eq,
+                    value: 1,
+                },
+                GateCondition::BgMode {
+                    op: GateOp::Eq,
+                    value: 7,
+                },
+            ],
+        }];
+        let json = serde_json::to_string(&profile).unwrap();
+        let parsed = OverrideProfile::from_json(&json).expect("profil avec porte valide");
+        assert_eq!(parsed, profile);
+        let summary = profile.summary();
+        assert_eq!(summary.gates.len(), 1);
+        assert_eq!(summary.gates[0].feature, "demo");
+
+        let mut bad = profile.clone();
+        bad.gates[0].all.clear();
+        assert!(bad.validate_structure().is_err());
+        let mut bad = profile.clone();
+        bad.gates[0].feature = "inconnue".to_string();
+        assert!(bad.validate_structure().is_err());
+        let mut bad = profile.clone();
+        bad.gates.push(bad.gates[0].clone());
+        assert!(bad.validate_structure().is_err());
+        let mut bad = profile.clone();
+        bad.gates[0].all = vec![GateCondition::Wram16 {
+            addr: "7F:FFFF".to_string(),
+            op: GateOp::Eq,
+            value: 0,
+        }];
+        assert!(bad.validate_structure().is_err());
+        let mut bad = profile;
+        bad.gates[0].all = vec![GateCondition::BgMode {
+            op: GateOp::Eq,
+            value: 9,
+        }];
+        assert!(bad.validate_structure().is_err());
     }
 
     #[test]

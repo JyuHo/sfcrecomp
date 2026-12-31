@@ -514,15 +514,24 @@ local lié à `MesenCore.so`.
   (badges C11/Statut AOT mis à jour), overlay F1 onglets Vidéo/Entrées/
   Raccourcis ; test unitaire aller-retour `ws_sprites`/`audio_enabled` ;
   aucune image tierce embarquée. Détails dans `docs/UI.md`.
-- **M5-C1 (outils d'auteur, partiel, 2026-12-31)** : import WLA-DX `.sym`
+- **M5-C1 (outils d'auteur, 2026-12-31)** : import WLA-DX `.sym`
   (`recompile --sym`, `symbols.json` : blocs exacts par mode + bloc englobant
   heuristique, erreurs de format explicites) ; trace PPU JSON Lines par frame
   (`run --headless --trace-ppu` : BGMODE/BGSC/HOFS/VOFS/OAM 9 bits/hash OAM/
   HDMAEN/dimensions) ; captures RGB24 par frame (`--dump-frames`) et
-  `tools/frame-diff.py` (stdlib) ; tests unitaires symboles + test CLI
-  synthétique (trace 3 frames, 3 captures 256×239×3, mapping Reset/Mid,
-  `.sym` malformé rejeté). Recherche automatique de variables caméra et gates
-  de scène restent à faire (`docs/OUTILS-AUTEUR.md`).
+  `tools/frame-diff.py` (stdlib) ; `scan-camera` (recherche de variables
+  caméra corrélées au scroll BG1 H/V avec script d'entrées et annotation
+  `.sym`, y compris au format interne `--recompiled`) ; gates de scène dans les
+  profils d'overrides (`gates` : `wram8`/`wram16`/`bgmode`, opérateurs
+  eq/ne/lt/le/gt/ge, évaluation par frame côté runtime Rust, fail-closed,
+  manifeste `overrides.gates`, priorité des kill-switches env).
+  Tests : unitaires symboles, parse/validation des portes, évaluation des
+  conditions ; CLI synthétique `scan-camera` (NMI incrémente WRAM $0010 et
+  BG1 HOFS, candidat 16 bits `$7E:0010` avec symbole `CameraX`), trace PPU
+  3 frames + 3 captures 256×239×3, mapping Reset/Mid, `.sym` malformé rejeté ;
+  gates CLI synthétiques : porte vraie avec marge 48 → rendu modifié, porte
+  fausse ou kill-switch env → hashes identiques à l'interpréteur
+  (`docs/OUTILS-AUTEUR.md`, `docs/OVERRIDES.md`).
 - **M5-C2 (overrides/hooks, 2026-12-31)** : profil JSON déclaratif lié à la
   ROM (FNV-1a 64, taille/SHA-256 optionnels), au format, au codegen et à
   l'ABI ; règles `insert_before`/`insert_after`/`replace` ancrées sur le C

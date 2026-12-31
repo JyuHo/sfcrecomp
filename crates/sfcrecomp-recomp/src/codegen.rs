@@ -7,6 +7,8 @@ use std::path::Path;
 use sfcrecomp_core::cartridge::Cartridge;
 use sfcrecomp_core::cpu::{AddrMode, Op, decode};
 
+use crate::overrides::SceneGate;
+
 const FLAG_M: u8 = 0x20;
 const FLAG_X: u8 = 0x10;
 
@@ -77,6 +79,8 @@ pub struct OverrideSummary {
     pub codegen_version: u32,
     pub abi_version: u32,
     pub features: Vec<String>,
+    #[serde(default)]
+    pub gates: Vec<SceneGate>,
     pub rules: Vec<String>,
 }
 

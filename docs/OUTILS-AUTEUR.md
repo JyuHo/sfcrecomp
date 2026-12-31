@@ -113,6 +113,32 @@ différence maximale par canal et la boîte englobante des différences, puis
 renvoie 0 si tout est identique et 1 sinon. Pour un diff 4:3 strict, comparer
 l'interpréteur et le recompilé avec la même configuration et `marge=0`.
 
+## 3 bis. Recherche de variables caméra (`scan-camera`)
+
+```sh
+sfcrecomp scan-camera --frames 300 \
+  --input "none:60 right:120 right+a:60" \
+  --sym jeu.sym --top 10 rom.sfc
+```
+
+Observe la WRAM (128 Ko) et le défilement BG1 (`bg_hofs[0]`, `bg_vofs[0]`) à
+chaque frame et classe les octets/mots 16 bits dont les variations coïncident
+avec celles du scroll. Options : `--frames N`, `--input "boutons:frames ..."`
+(boutons `b` `y` `select` `start` `up` `down` `left` `right` `a` `x` `l` `r`
+combinés par `+`, `none` ; les dernières entrées sont maintenues jusqu'à la fin),
+`--sym fichier.sym` pour annoter les adresses WRAM (`7E:xxxx`/`7F:xxxx`),
+`--top K`, `--patch`/`--no-patch`, `--recompiled DIR`.
+
+Sortie : nombre de changements de scroll H/V, puis tableau classé
+(`Taille` 8/16 bits, `WRAM $7E:xxxx`/`$7F:xxxx`, axe `H`/`V`, `Matchs`,
+`Extra` = changements hors scroll, `Total` = changements de scroll, `Symbole`).
+Le score privilégie les correspondances et pénalise les changements hors
+scroll ; les candidats exigent au moins 2 matchs. Sans mouvement de caméra
+(aucun changement de scroll BG1), aucun candidat n'est proposé : fournir un
+script d'entrées ou utiliser une séquence d'attract mode. Les variables ainsi
+repérées servent de conditions `gates` dans un profil d'overrides
+(`docs/OVERRIDES.md`).
+
 ## 4. Workflow conseillé pour un profil widescreen
 
 1. Capturer la référence 4:3 (`--dump-frames`, `--hash-frames`) et une trace
@@ -133,16 +159,15 @@ l'interpréteur et le recompilé avec la même configuration et `marge=0`.
 
 ## 5. Limites actuelles
 
-- **Recherche automatique de variables caméra** : pas encore d'outil dédié
-  (il faudrait enregistrer les deltas WRAM par frame et les corréler aux
-  `hofs`/`vofs` du PPU, avec un script d'entrées pour déplacer la caméra).
-  En attendant : repérer les variables par symboles WRAM `.sym` et
-  expérimentation dans les hooks.
-- **Gates de scène** : pas de format de gate intégré au runtime. Un hook peut
-  utiliser l'état CPU (`cpu->…`), la marge (`sfc_ws_extra()`) et les bits
-  `sfc_override_feature()` ; **ne pas appeler `rt->read8` dans un hook** pour
-  lire la WRAM : le callback runtime consomme un cycle bus et synchronise
-  PPU/APU, ce qui fausserait le timing et la simulation (P16). Une lecture
-  WRAM sans effet de bord nécessitera une extension d'API dédiée.
+- **Recherche de variables caméra** : outil `scan-camera` livré (BG1 H/V,
+  WRAM 8/16 bits, script d'entrées, annotation `.sym`) ; les couloirs/écrans
+  multiples et les variables non corrélées au scroll BG1 restent à identifier
+  à la main.
+- **Gates de scène** : livrées via `gates` dans le profil d'overrides
+  (`docs/OVERRIDES.md`) — conditions WRAM 8/16 bits et mode BG évaluées par
+  frame côté runtime Rust, fail-closed, compatibles kill-switches. Un hook ne
+  doit toujours pas appeler `rt->read8` pour lire la WRAM (cycle bus/PPU
+  consommé, P16) ; les conditions avancées (registres PPU, par scanline) ne
+  sont pas encore disponibles.
 - La trace PPU est par frame, pas par scanline/HDMA ; l'extension par ligne
   pourra s'ajouter sans casser le format JSONL (champs supplémentaires).

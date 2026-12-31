@@ -10,6 +10,8 @@ use sfcrecomp_core::rom_patch::{PatchFormat, apply_patch, discover_patch};
 use sfcrecomp_core::widescreen::{WidescreenConfig, WsMode, discover_bso, parse_bso};
 use sfcrecomp_core::{InputDevice, Snes};
 
+mod camera;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "sfcrecomp",
@@ -105,6 +107,33 @@ enum Command {
         /// générés (`symbols.json` dans le répertoire de sortie).
         #[arg(long)]
         sym: Option<PathBuf>,
+    },
+    /// Scanne la WRAM pendant N frames pour repérer les variables caméra
+    /// corrélées au défilement BG1 (H/V) ; script d'entrées optionnel.
+    ScanCamera {
+        /// Chemin de la ROM (.sfc / .smc).
+        rom: PathBuf,
+        /// Nombre de frames à observer (défaut : 300).
+        #[arg(long, default_value_t = 300)]
+        frames: u32,
+        /// Script d'entrées : « boutons:frames ... » (ex. `none:60 right:120 right+a:60`).
+        #[arg(long)]
+        input: Option<String>,
+        /// Fichier de symboles WLA-DX `.sym` pour annoter les adresses WRAM.
+        #[arg(long)]
+        sym: Option<PathBuf>,
+        /// Nombre de candidats affichés (défaut : 10).
+        #[arg(long, default_value_t = 10)]
+        top: usize,
+        /// Patch IPS/BPS à appliquer avant l'analyse (défaut : découverte).
+        #[arg(long)]
+        patch: Option<PathBuf>,
+        /// Ignore le patch IPS/BPS découvert automatiquement.
+        #[arg(long, conflicts_with = "patch")]
+        no_patch: bool,
+        /// Répertoire d'un projet recompilé à utiliser.
+        #[arg(long)]
+        recompiled: Option<PathBuf>,
     },
     /// Interface graphique : bibliothèque de ROMs, réglages et lancement de jeux
     /// (UI maison SDL3 ; option A).
@@ -306,6 +335,31 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::ScanCamera {
+            rom,
+            frames,
+            input,
+            sym,
+            top,
+            patch,
+            no_patch,
+            recompiled,
+        } => match run_scan_camera(
+            &rom,
+            frames,
+            input.as_deref(),
+            sym.as_deref(),
+            top,
+            patch.as_deref(),
+            no_patch,
+            recompiled.as_deref(),
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("sfcrecomp: {msg}");
+                ExitCode::from(1)
+            }
+        },
         Command::Library { dirs } => match run_library(&dirs) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
@@ -371,6 +425,124 @@ fn load_cartridge_with_patch(
             format: patched.format,
         }),
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_scan_camera(
+    rom: &std::path::Path,
+    frames: u32,
+    input: Option<&str>,
+    sym: Option<&std::path::Path>,
+    top: usize,
+    patch: Option<&std::path::Path>,
+    no_patch: bool,
+    recompiled: Option<&std::path::Path>,
+) -> Result<(), String> {
+    if frames == 0 {
+        return Err("--frames doit être > 0".to_string());
+    }
+    let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
+    println!("ROM : {}", rom.display());
+    if let Some(info) = &patch_info {
+        println!("Patch : {} ({}) appliqué", info.path.display(), info.format);
+    }
+    let script = match input {
+        Some(text) => camera::parse_input_script(text, frames)?,
+        None => vec![0u16; frames as usize],
+    };
+    let symbols = match sym {
+        Some(path) => Some(sfcrecomp_recomp::SymbolTable::load(path)?),
+        None => None,
+    };
+    let mut snes = Snes::new(cart, None);
+    snes.set_port_device(0, InputDevice::Standard);
+    snes.set_port_device(1, InputDevice::Standard);
+    if let Some(dir) = recompiled {
+        sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
+        println!("Backend : recompilé ({})", dir.display());
+    }
+    snes.reset();
+    let mut scanner = camera::CameraScanner::new();
+    let mut done = 0usize;
+    let mut stopped_early = false;
+    while done < frames as usize {
+        snes.bus.joypad1 = script[done];
+        let start_frames = snes.bus.frames;
+        let mut guard = 0u32;
+        while snes.bus.frames == start_frames
+            && snes.cpu.halt != sfcrecomp_core::cpu::HaltState::Stopped
+            && guard < 2_000_000
+        {
+            snes.step();
+            guard += 1;
+        }
+        if snes.bus.frames == start_frames {
+            stopped_early = true;
+            break;
+        }
+        done += 1;
+        scanner.observe(
+            &snes.bus.wram[..],
+            snes.bus.ppu.bg_hofs[0],
+            snes.bus.ppu.bg_vofs[0],
+        );
+        if snes.cpu.halt == sfcrecomp_core::cpu::HaltState::Stopped {
+            stopped_early = true;
+            break;
+        }
+    }
+    let (h_changes, v_changes) = scanner.scroll_changes();
+    println!(
+        "Scan caméra : {} frame(s) observée(s), changements scroll BG1 H={} V={}",
+        scanner.frames(),
+        h_changes,
+        v_changes
+    );
+    if stopped_early {
+        println!("Note : CPU arrêtée (STP) ou frame incomplète avant la fin.");
+    }
+    let candidates = scanner.finish(top);
+    if candidates.is_empty() {
+        println!(
+            "Aucun candidat (le scroll BG1 n'a pas assez changé ; ajoutez --input ou plus de frames)."
+        );
+        return Ok(());
+    }
+    println!(
+        "{:>4} {:>6} {:>8} {:>3} {:>6} {:>5} {:>6}  Symbole",
+        "Rang", "Taille", "WRAM", "Axe", "Matchs", "Extra", "Total"
+    );
+    for (i, c) in candidates.iter().enumerate() {
+        let (bank, off) = if c.wram_addr < 0x10000 {
+            (0x7Eu8, c.wram_addr as u16)
+        } else {
+            (0x7Fu8, (c.wram_addr - 0x10000) as u16)
+        };
+        let addr = format!("${bank:02X}:{off:04X}");
+        let name = symbols
+            .as_ref()
+            .and_then(|table| {
+                let offset = c.wram_addr;
+                table.symbols.iter().find(|s| {
+                    (s.bank == 0x7E && u32::from(s.addr) == offset)
+                        || (s.bank == 0x7F && 0x10000 + u32::from(s.addr) == offset)
+                })
+            })
+            .map(|s| s.name.as_str())
+            .unwrap_or("");
+        println!(
+            "{:>4} {:>5}o {:>8} {:>3} {:>6} {:>5} {:>6}  {}",
+            i + 1,
+            c.size,
+            addr,
+            c.axis,
+            c.matches,
+            c.extra,
+            c.scroll_changes,
+            name
+        );
+    }
+    Ok(())
 }
 
 fn run_library(dirs: &[std::path::PathBuf]) -> Result<(), String> {
@@ -1058,6 +1230,44 @@ mod tests {
         match cli.command {
             Command::Run { recompiled, .. } => {
                 assert_eq!(recompiled, Some(PathBuf::from("build/game")));
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_scan_camera_command() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "scan-camera",
+            "--frames",
+            "120",
+            "--input",
+            "none:30 right:90",
+            "--top",
+            "5",
+            "rom.sfc",
+        ])
+        .expect("arguments valides");
+        match cli.command {
+            Command::ScanCamera {
+                rom,
+                frames,
+                input,
+                sym,
+                top,
+                patch,
+                no_patch,
+                recompiled,
+            } => {
+                assert_eq!(rom, PathBuf::from("rom.sfc"));
+                assert_eq!(frames, 120);
+                assert_eq!(input.as_deref(), Some("none:30 right:90"));
+                assert!(sym.is_none());
+                assert_eq!(top, 5);
+                assert!(patch.is_none());
+                assert!(!no_patch);
+                assert!(recompiled.is_none());
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }

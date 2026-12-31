@@ -32,6 +32,77 @@ fn run_cli(args: &[&str]) -> Output {
     cmd.output().expect("exécution de sfcrecomp")
 }
 
+/// ROM LoROM avec NMI qui incrémente un compteur 16 bits en WRAM $0010 et
+/// l'écrit dans BG1 HOFS ($210D), pour tester `scan-camera`.
+fn make_camera_rom() -> Vec<u8> {
+    let mut rom = vec![0u8; 0x8000];
+    let code = [
+        0x78, // SEI
+        0x18, // CLC
+        0xFB, // XCE (mode natif)
+        0xC2, 0x30, // REP #$30
+        0xA2, 0xFF, 0x1F, // LDX #$1FFF
+        0x9A, // TXS
+        0xE2, 0x30, // SEP #$30
+        0xA9, 0x80, // LDA #$80
+        0x8D, 0x00, 0x42, // STA $4200 (NMI enable)
+        0xA9, 0x0F, // LDA #$0F
+        0x8D, 0x00, 0x21, // STA $2100
+        0xCB, // loop: WAI
+        0x80, 0xFD, // BRA loop
+    ];
+    rom[..code.len()].copy_from_slice(&code);
+    let nmi = [
+        0xEE, 0x10, 0x00, // INC $0010
+        0xAD, 0x10, 0x00, // LDA $0010
+        0x8D, 0x0D, 0x21, // STA $210D (BG1 HOFS low)
+        0xAD, 0x11, 0x00, // LDA $0011
+        0x8D, 0x0D, 0x21, // STA $210D (BG1 HOFS high)
+        0x40, // RTI
+    ];
+    rom[0x100..0x100 + nmi.len()].copy_from_slice(&nmi);
+    let h = &mut rom[0x7FC0..0x8000];
+    h[..12].copy_from_slice(b"CAMERA TEST ");
+    h[0x15] = 0x20;
+    h[0x17] = 0x05;
+    h[0x19] = 0x01;
+    h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes()); // reset
+    // Vecteurs NMI natif ($FFEA) et émulation ($FFFA) -> $8100.
+    h[0x2A..0x2C].copy_from_slice(&0x8100u16.to_le_bytes());
+    h[0x3A..0x3C].copy_from_slice(&0x8100u16.to_le_bytes());
+    rom
+}
+
+#[test]
+fn scan_camera_detects_counter_and_annotates_symbol() {
+    let dir = setup_dir("camera");
+    let rom_path = dir.join("camera.sfc");
+    fs::write(&rom_path, make_camera_rom()).unwrap();
+    let sym_path = dir.join("camera.sym");
+    fs::write(&sym_path, "[labels]\n7E:0010 CameraX\n").unwrap();
+    let out = run_cli(&[
+        "scan-camera",
+        "--frames",
+        "8",
+        "--sym",
+        sym_path.to_str().unwrap(),
+        rom_path.to_str().unwrap(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("changements scroll BG1 H="), "{stdout}");
+    assert!(
+        stdout.contains("16o") && stdout.contains("$7E:0010"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("CameraX"), "{stdout}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn trace_ppu_and_dump_frames_synthetic() {
     let dir = setup_dir("trace");

@@ -84,6 +84,52 @@ dépôt) :
   commentaires d'instruction du codegen sont stables pour `codegen_version`
   donnée.
 
+## Portes de scène (`gates`)
+
+Un profil peut conditionner une fonctionnalité à l'état du jeu (WRAM ou mode BG
+du PPU), évalué **côté runtime Rust** une fois par frame — sans lecture bus
+depuis le C (donc sans consommer de cycles ni synchroniser le PPU, P16).
+Une fonctionnalité avec porte est **fail-closed** : elle reste coupée tant que
+toutes les conditions ne sont pas vraies.
+
+```json
+"features": ["cull"],
+"gates": [
+  {
+    "feature": "cull",
+    "all": [
+      { "kind": "wram8", "addr": "7E0010", "op": "eq", "value": 2 },
+      { "kind": "bgmode", "op": "eq", "value": 1 }
+    ]
+  }
+]
+```
+
+- `all` : liste non vide de conditions combinées en ET ; une seule porte par
+  fonctionnalité (les fonctionnalités sans porte restent pilotées par les
+  kill-switches env).
+- Conditions disponibles :
+  - `{ "kind": "wram8", "addr": "7E0010", "op": "eq|ne|lt|le|gt|ge", "value": u8 }` ;
+  - `{ "kind": "wram16", "addr": "7E2000", "op": "...", "value": u16 }`
+    (little-endian) ;
+  - `{ "kind": "bgmode", "op": "...", "value": 0..7 }` (compare `BGMODE & 7`).
+- `addr` accepte `7E0010`, `$7E:0010`, `0x7E0010` (banques `$7E`/`$7F`,
+  couvrant les 128 Ko de WRAM) ou un offset hexadécimal 4 chiffres
+  (`0010` = `$7E:0010`). Une adresse hors bornes, un `wram16` à cheval sur la
+  fin, un mode BG > 7, une porte vide ou dupliquée, ou une fonctionnalité
+  inconnue font échouer la validation du profil (fail-loud).
+- Priorité runtime : `mask = base_env_mask` puis, pour chaque porte fausse,
+  le bit de sa fonctionnalité est effacé. Un kill-switch
+  `SFCRECOMP_WS_<FEATURE>=0` (ou `SFCRECOMP_WS=0`) reste donc prioritaire :
+  il coupe la fonctionnalité même si la porte est vraie.
+- Les portes sont recopiées dans `manifest.json` (`overrides.gates`) ; le
+  runtime les compile au chargement (erreur explicite si le manifeste est
+  incohérent) et réévalue le masque au premier pas compilé de chaque frame.
+  Un changement de scène/mode est donc pris en compte à la frame suivante.
+- Limite actuelle : conditions sur WRAM 8/16 bits et mode BG uniquement ; pas
+  encore de conditions sur registres PPU (HOFS/TM/HDMA) ni de portes par
+  ligne de scanline.
+
 ## Mécanique d'injection et garanties
 
 Chaque règle produit un bloc encadré :
@@ -146,6 +192,8 @@ masque de fonctionnalités et la marge (fixe par env ou synchronisée PPU).
 
 ## Limites et suite (M5-C)
 
+- Les portes de scène sont évaluées par frame (WRAM 8/16 bits, mode BG) ; les
+  conditions sur registres PPU avancés et par ligne restent à faire.
 - Les ancres sont textuelles pour l'instant ; l'import WLA-DX `.sym` et la
   cartographie symbole → bloc C sont disponibles via `recompile --sym`
   (`symbols.json`, voir [OUTILS-AUTEUR.md](OUTILS-AUTEUR.md)), mais les règles

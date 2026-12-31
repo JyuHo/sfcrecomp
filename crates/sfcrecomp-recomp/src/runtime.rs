@@ -15,7 +15,8 @@ use sfcrecomp_core::{RecompiledBackend, Snes};
 
 use crate::codegen::{ABI_VERSION, CODEGEN_VERSION, FORMAT_VERSION, Manifest, fnv1a64};
 use crate::overrides::{
-    ENV_OVERRIDES_ALIAS, ENV_OVERRIDES_GLOBAL, ENV_WIDE_MARGIN, feature_env_var,
+    ENV_OVERRIDES_ALIAS, ENV_OVERRIDES_GLOBAL, ENV_WIDE_MARGIN, GateCondition, GateOp, WRAM_SIZE,
+    feature_env_var, parse_wram_addr,
 };
 
 #[repr(C)]
@@ -144,6 +145,113 @@ fn wide_margin_from_env() -> Result<Option<u32>, String> {
     }
 }
 
+#[derive(Debug, Clone)]
+enum RuntimeCond {
+    Wram8 {
+        offset: usize,
+        op: GateOp,
+        value: u8,
+    },
+    Wram16 {
+        offset: usize,
+        op: GateOp,
+        value: u16,
+    },
+    BgMode {
+        op: GateOp,
+        value: u8,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct RuntimeGate {
+    bit: u32,
+    all: Vec<RuntimeCond>,
+}
+
+fn compile_gate_cond(cond: &GateCondition) -> Result<RuntimeCond, String> {
+    match cond {
+        GateCondition::Wram8 { addr, op, value } => {
+            let offset = parse_wram_addr(addr).map_err(|e| format!("porte de scène : {e}"))?;
+            if offset >= WRAM_SIZE {
+                return Err(format!(
+                    "porte de scène : adresse WRAM hors bornes `{addr}`"
+                ));
+            }
+            Ok(RuntimeCond::Wram8 {
+                offset,
+                op: *op,
+                value: *value,
+            })
+        }
+        GateCondition::Wram16 { addr, op, value } => {
+            let offset = parse_wram_addr(addr).map_err(|e| format!("porte de scène : {e}"))?;
+            if offset + 1 >= WRAM_SIZE {
+                return Err(format!("porte de scène : mot 16 bits hors bornes `{addr}`"));
+            }
+            Ok(RuntimeCond::Wram16 {
+                offset,
+                op: *op,
+                value: *value,
+            })
+        }
+        GateCondition::BgMode { op, value } => {
+            if *value > 7 {
+                return Err(format!("porte de scène : mode BG invalide {value}"));
+            }
+            Ok(RuntimeCond::BgMode {
+                op: *op,
+                value: *value,
+            })
+        }
+    }
+}
+
+fn compile_gates(manifest: &Manifest) -> Result<Vec<RuntimeGate>, String> {
+    let Some(ov) = &manifest.overrides else {
+        return Ok(Vec::new());
+    };
+    let mut gates = Vec::with_capacity(ov.gates.len());
+    for gate in &ov.gates {
+        let Some(bit) = ov.features.iter().position(|f| f == &gate.feature) else {
+            return Err(format!(
+                "porte de scène : fonctionnalité `{}` absente du manifeste",
+                gate.feature
+            ));
+        };
+        if bit >= 32 {
+            return Err("porte de scène : plus de 32 fonctionnalités".to_string());
+        }
+        if gate.all.is_empty() {
+            return Err(format!("porte de scène `{}` sans condition", gate.feature));
+        }
+        let mut all = Vec::with_capacity(gate.all.len());
+        for cond in &gate.all {
+            all.push(compile_gate_cond(cond)?);
+        }
+        gates.push(RuntimeGate {
+            bit: bit as u32,
+            all,
+        });
+    }
+    Ok(gates)
+}
+
+fn eval_cond(cond: &RuntimeCond, wram: &[u8], bgmode: u8) -> bool {
+    match cond {
+        RuntimeCond::Wram8 { offset, op, value } => wram
+            .get(*offset)
+            .is_some_and(|actual| op.eval(*actual, *value)),
+        RuntimeCond::Wram16 { offset, op, value } => {
+            match (wram.get(*offset).copied(), wram.get(*offset + 1).copied()) {
+                (Some(lo), Some(hi)) => op.eval(u16::from_le_bytes([lo, hi]), *value),
+                _ => false,
+            }
+        }
+        RuntimeCond::BgMode { op, value } => op.eval(bgmode & 7, *value),
+    }
+}
+
 pub struct RecompiledProgram {
     _lib: Library,
     try_run: TryRunFn,
@@ -159,6 +267,11 @@ pub struct RecompiledProgram {
     set_margin: Option<SetMarginFn>,
     margin_fixed: bool,
     margin_current: u32,
+    set_flags: Option<SetFlagsFn>,
+    base_flags: u32,
+    current_flags: u32,
+    gates: Vec<RuntimeGate>,
+    last_gate_frame: Option<u64>,
 }
 
 impl RecompiledProgram {
@@ -229,7 +342,12 @@ impl RecompiledProgram {
             .as_ref()
             .map(|o| o.features.as_slice())
             .unwrap_or(&[]);
-        let flags = override_flags_from_env(features);
+        let gates = compile_gates(&manifest)?;
+        let base_flags = override_flags_from_env(features);
+        let mut flags = base_flags;
+        for gate in &gates {
+            flags &= !(1u32 << gate.bit);
+        }
         if let Some(set_flags) = set_flags {
             unsafe { set_flags(flags) };
         }
@@ -242,9 +360,10 @@ impl RecompiledProgram {
         if std::env::var_os("SFCRECOMP_RECOMP_STATS").is_some() {
             if let Some(ov) = &manifest.overrides {
                 eprintln!(
-                    "sfcrecomp: overrides: profil={} regles={} flags=0x{:08X} marge={}{}",
+                    "sfcrecomp: overrides: profil={} regles={} portes={} flags=0x{:08X} marge={}{}",
                     ov.profile_id,
                     ov.rules.len(),
+                    ov.gates.len(),
                     flags,
                     margin,
                     if margin_fixed {
@@ -276,6 +395,11 @@ impl RecompiledProgram {
             set_margin,
             margin_fixed,
             margin_current: margin,
+            set_flags,
+            base_flags,
+            current_flags: flags,
+            gates,
+            last_gate_frame: None,
         })
     }
 
@@ -286,6 +410,25 @@ impl RecompiledProgram {
 
 impl RecompiledBackend for RecompiledProgram {
     fn try_step(&mut self, cpu: &mut Cpu, bus: &mut Bus) -> Option<u32> {
+        // Portes de scène : réévaluées une fois par frame PPU, fail-closed
+        // (une porte fausse coupe sa fonctionnalité même si l'env l'autorise).
+        if let Some(set_flags) = self.set_flags {
+            if !self.gates.is_empty() && self.last_gate_frame != Some(bus.frames) {
+                self.last_gate_frame = Some(bus.frames);
+                let mut mask = self.base_flags;
+                let bgmode = bus.ppu.bgmode & 7;
+                let wram: &[u8] = &bus.wram[..];
+                for gate in &self.gates {
+                    if !gate.all.iter().all(|cond| eval_cond(cond, wram, bgmode)) {
+                        mask &= !(1u32 << gate.bit);
+                    }
+                }
+                if mask != self.current_flags {
+                    unsafe { set_flags(mask) };
+                    self.current_flags = mask;
+                }
+            }
+        }
         // Marge réelle de la trame PPU courante (0 en 4:3 strict) transmise
         // aux hooks C ; `SFCRECOMP_WS_MARGIN` fixe une valeur d'auteur.
         if !self.margin_fixed {
@@ -389,4 +532,61 @@ pub fn attach_recompiled(snes: &mut Snes, dir: &Path) -> Result<(), String> {
     let program = RecompiledProgram::load_dir(dir, &cart)?;
     snes.recompiled = Some(Box::new(program));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn eval_cond_ops_and_endianness() {
+        let mut wram = vec![0u8; WRAM_SIZE];
+        wram[0x10] = 5;
+        wram[0x2040] = 0x34;
+        wram[0x2041] = 0x12;
+        let w8 = RuntimeCond::Wram8 {
+            offset: 0x10,
+            op: GateOp::Eq,
+            value: 5,
+        };
+        assert!(eval_cond(&w8, &wram, 0));
+        let w8_ge = RuntimeCond::Wram8 {
+            offset: 0x10,
+            op: GateOp::Ge,
+            value: 6,
+        };
+        assert!(!eval_cond(&w8_ge, &wram, 0));
+        let w16 = RuntimeCond::Wram16 {
+            offset: 0x2040,
+            op: GateOp::Eq,
+            value: 0x1234,
+        };
+        assert!(eval_cond(&w16, &wram, 0));
+        let w16_ne = RuntimeCond::Wram16 {
+            offset: 0x2040,
+            op: GateOp::Ne,
+            value: 0x1234,
+        };
+        assert!(!eval_cond(&w16_ne, &wram, 0));
+        let bg = RuntimeCond::BgMode {
+            op: GateOp::Eq,
+            value: 7,
+        };
+        assert!(eval_cond(&bg, &wram, 0xFF)); // bgmode & 7 == 7
+        assert!(!eval_cond(&bg, &wram, 1));
+        // Hors bornes → faux (fail-closed).
+        let oob = RuntimeCond::Wram16 {
+            offset: WRAM_SIZE - 1,
+            op: GateOp::Eq,
+            value: 0,
+        };
+        assert!(!eval_cond(&oob, &wram, 0));
+        // Adresses WRAM 24 bits / offsets.
+        assert_eq!(parse_wram_addr("7E0010").unwrap(), 0x10);
+        assert_eq!(parse_wram_addr("$7E:0010").unwrap(), 0x10);
+        assert_eq!(parse_wram_addr("7F0000").unwrap(), 0x10000);
+        assert_eq!(parse_wram_addr("0010").unwrap(), 0x10);
+        assert!(parse_wram_addr("7D0000").is_err());
+        assert!(parse_wram_addr("7E10000").is_err());
+    }
 }

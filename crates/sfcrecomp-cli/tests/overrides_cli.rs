@@ -566,3 +566,198 @@ fn applies_profile_from_explicit_path_and_shows_summary() {
     assert!(stdout.contains("Overrides : profil synth-wide"), "{stdout}");
     let _ = fs::remove_dir_all(&dir);
 }
+
+/// ROM LoROM qui fixe WRAM $7E:0010 = 1 puis boucle en affichant une
+/// luminosité 15 (modifiable par un hook inséré après AND #$0F à $801F).
+fn make_gated_rom() -> (Vec<u8>, String) {
+    let mut rom = vec![0u8; 0x8000];
+    let mut code = vec![
+        0xA9, 0x80, 0x8D, 0x00, 0x21, // forced blank
+        0xA9, 0x00, 0x8D, 0x21, 0x21, // CGRAM addr 0
+        0xA9, 0x1F, 0x8D, 0x22, 0x21, // rouge low
+        0xA9, 0x00, 0x8D, 0x22, 0x21, // rouge high
+        0xA9, 0x0F, 0x8D, 0x00, 0x21, // display on, brightness 15
+        0xA9, 0x01, 0x85, 0x10, // LDA #1 ; STA $10 (WRAM $0010 = 1)
+        0xA9, 0x0F, // LDA #$0F
+    ];
+    let loop_offset = code.len();
+    code.extend_from_slice(&[
+        0x29, 0x0F, // AND #$0F
+        0x8D, 0x00, 0x21, // STA $2100
+        0x80, 0x00, // BRA loop (opérande patchée)
+    ]);
+    let loop_addr = 0x8000 + loop_offset as i32;
+    let next_pc = 0x8000 + code.len() as i32;
+    let rel = (loop_addr - next_pc) as i8;
+    let bra_operand = code.len() - 1;
+    code[bra_operand] = rel as u8;
+    let pc = 0x8000 + loop_offset;
+    rom[..code.len()].copy_from_slice(&code);
+    let h = &mut rom[0x7FC0..0x8000];
+    h[..12].copy_from_slice(b"GATED RECOMP");
+    h[0x15] = 0x20;
+    h[0x17] = 0x05;
+    h[0x19] = 0x01;
+    h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+    let anchor = format!(
+        "    /* {:06x}: 29 And Imm */\n    sfc_exec_readop(cpu, rt, SFC_OP_AND, SFC_MODE_IMM);",
+        pc
+    );
+    (rom, anchor)
+}
+
+fn gated_profile_json(fnv: &str, anchor: &str, gate_value: u8) -> String {
+    let escaped = anchor
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', "\\n");
+    format!(
+        r#"{{
+  "format_version": 1,
+  "codegen_version": 1,
+  "abi_version": 3,
+  "id": "synth-gated",
+  "rom": {{ "fnv1a64": "{fnv}", "len": 32768 }},
+  "features": ["cull"],
+  "gates": [
+    {{
+      "feature": "cull",
+      "all": [{{ "kind": "wram8", "addr": "7E0010", "op": "eq", "value": {gate_value} }}]
+    }}
+  ],
+  "rules": [
+    {{
+      "id": "cap-brightness",
+      "feature": "cull",
+      "kind": "insert_after",
+      "file": "bank_00_0.c",
+      "anchor": "{escaped}",
+      "code": "if (sfc_ws_extra() >= 8u) {{ cpu->a = (uint16_t)(cpu->a & 0x07u); }}"
+    }}
+  ]
+}}"#
+    )
+}
+
+#[test]
+fn scene_gate_enables_hook_only_when_condition_matches() {
+    let dir = setup_dir("gate");
+    let (rom, anchor) = make_gated_rom();
+    let fnv = format!("{:016x}", fnv1a64(&rom));
+    let rom_path = dir.join("gated.sfc");
+    fs::write(&rom_path, &rom).unwrap();
+    let rom_str = rom_path.to_str().unwrap();
+    let base_out = run_cli(
+        &[
+            "run",
+            "--headless",
+            "--frames",
+            "3",
+            "--hash-frames",
+            rom_str,
+        ],
+        &[],
+    );
+    assert!(
+        base_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&base_out.stderr)
+    );
+    let base = hash_lines(&base_out);
+    assert_eq!(base.len(), 3);
+
+    // Porte vraie (WRAM $10 == 1) : le hook s'active avec marge 48.
+    let gate_on_profile = dir.join("gate_on.json");
+    fs::write(&gate_on_profile, gated_profile_json(&fnv, &anchor, 1)).unwrap();
+    let proj_on = dir.join("proj_on");
+    let rec_on = run_cli(
+        &[
+            "recompile",
+            "--overrides",
+            gate_on_profile.to_str().unwrap(),
+            rom_str,
+            "-o",
+            proj_on.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(
+        rec_on.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rec_on.stderr)
+    );
+    let manifest = fs::read_to_string(proj_on.join("manifest.json")).unwrap();
+    assert!(manifest.contains("\"gates\""), "{manifest}");
+    let run_on = run_cli(
+        &[
+            "run",
+            "--headless",
+            "--frames",
+            "3",
+            "--hash-frames",
+            "--recompiled",
+            proj_on.to_str().unwrap(),
+            rom_str,
+        ],
+        &[("SFCRECOMP_WS_MARGIN", "48")],
+    );
+    assert!(run_on.status.success());
+    assert_ne!(
+        hash_lines(&run_on),
+        base,
+        "porte vraie : le hook doit modifier le rendu"
+    );
+    // Le kill-switch env reste prioritaire sur une porte vraie.
+    let run_killed = run_cli(
+        &[
+            "run",
+            "--headless",
+            "--frames",
+            "3",
+            "--hash-frames",
+            "--recompiled",
+            proj_on.to_str().unwrap(),
+            rom_str,
+        ],
+        &[("SFCRECOMP_WS_MARGIN", "48"), ("SFCRECOMP_WS_CULL", "0")],
+    );
+    assert!(run_killed.status.success());
+    assert_eq!(hash_lines(&run_killed), base);
+
+    // Porte fausse (WRAM $10 == 2) : fail-closed, hook inactif malgré marge 48.
+    let gate_off_profile = dir.join("gate_off.json");
+    fs::write(&gate_off_profile, gated_profile_json(&fnv, &anchor, 2)).unwrap();
+    let proj_off = dir.join("proj_off");
+    let rec_off = run_cli(
+        &[
+            "recompile",
+            "--overrides",
+            gate_off_profile.to_str().unwrap(),
+            rom_str,
+            "-o",
+            proj_off.to_str().unwrap(),
+        ],
+        &[],
+    );
+    assert!(rec_off.status.success());
+    let run_off = run_cli(
+        &[
+            "run",
+            "--headless",
+            "--frames",
+            "3",
+            "--hash-frames",
+            "--recompiled",
+            proj_off.to_str().unwrap(),
+            rom_str,
+        ],
+        &[("SFCRECOMP_WS_MARGIN", "48")],
+    );
+    assert!(run_off.status.success());
+    assert_eq!(
+        hash_lines(&run_off),
+        base,
+        "porte fausse : le hook doit rester coupé (fail-closed)"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
