@@ -468,6 +468,20 @@ local lié à `MesenCore.so`.
   identique à MesenCE, entrées complètes (dont souris/multitap/SuperScope
   cœur + frontend SDL), horloge/timers/ports alignés, ExHiROM/ExLoROM,
   checklist des 16 ROMs (vidéo/audio/sauvegarde) et GoodSNES 1 859/1 861.
+- **UI — refonte maquettes (2026-12-31)** : bibliothèque + inspecteur C11
+  (badges C11/BSO/région, lignes Mapping/Checksum/Taille/Région/BSO/Patch/
+  Statut AOT), overlay F1 en jeu à 5 onglets (Vidéo/Entrées/Audio/
+  Recompilateur/Raccourcis, ports appliqués à chaud, mode sprites BSO,
+  interrupteur audio, sauvegarde `settings.conf` avec `ws_sprites`/
+  `audio_enabled`), modale Pipeline AOT (progression réelle par étape/fichier
+  via `RecompileProgress`, télémétrie blocs/instructions/temps, logs,
+  annulation coopérative, sortie `<config>/recompiled/<stem>-<hash>/`).
+  Validation locale par captures SDL `dummy` (`SFCRECOMP_UI_SCREENSHOT`,
+  `SFCRECOMP_UI_MENU_OPEN`, `SFCRECOMP_UI_START=settings|pipeline`) :
+  bibliothèque 11 337 ROMs, ROM synthétique recompilée depuis l'UI
+  (badges C11/Statut AOT mis à jour), overlay F1 onglets Vidéo/Entrées/
+  Raccourcis ; test unitaire aller-retour `ws_sprites`/`audio_enabled` ;
+  aucune image tierce embarquée. Détails dans `docs/UI.md`.
 - **M5-C1 (outils d'auteur, partiel, 2026-12-31)** : import WLA-DX `.sym`
   (`recompile --sym`, `symbols.json` : blocs exacts par mode + bloc englobant
   heuristique, erreurs de format explicites) ; trace PPU JSON Lines par frame

@@ -15,6 +15,41 @@ pub struct RecompileReport {
     pub compiler: String,
 }
 
+/// Étape de progression de la recompilation (UI-3 / Pipeline AOT).
+///
+/// `step` : 0 analyse CFG, 1 génération C11, 2 compilation C,
+/// 3 liaison/vérification, 4 bibliothèque prête (chargement dynamique).
+#[derive(Debug, Clone, Default)]
+pub struct RecompileProgress {
+    pub percent: u8,
+    pub step: u8,
+    pub detail: String,
+    pub blocks: usize,
+    pub instructions: usize,
+}
+
+fn emit_progress(
+    progress: &mut dyn FnMut(RecompileProgress) -> bool,
+    percent: u8,
+    step: u8,
+    detail: impl Into<String>,
+    blocks: usize,
+    instructions: usize,
+) -> Result<(), String> {
+    let event = RecompileProgress {
+        percent: percent.min(100),
+        step,
+        detail: detail.into(),
+        blocks,
+        instructions,
+    };
+    if progress(event) {
+        Ok(())
+    } else {
+        Err("recompilation annulée".to_string())
+    }
+}
+
 fn library_filename() -> &'static str {
     if cfg!(target_os = "windows") {
         "sfc_game.dll"
@@ -45,7 +80,12 @@ fn find_unix_compiler() -> Option<String> {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn compile_unix(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<String, String> {
+fn compile_unix(
+    dir: &Path,
+    lib_path: &Path,
+    sources: &[String],
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<String, String> {
     let compiler = find_unix_compiler()
         .ok_or_else(|| "aucun compilateur C trouvé (cc/gcc/clang ou SFCRECOMP_CC)".to_string())?;
     let jobs: Vec<String> = sources
@@ -62,13 +102,21 @@ fn compile_unix(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<Strin
                 .unwrap_or(1)
                 .min(4)
         });
-    for (chunk_idx, chunk) in sources.chunks(max_jobs).enumerate() {
-        let errors: Vec<String> = std::thread::scope(|scope| {
+    let total_sources = sources.len();
+    let mut done_sources = 0usize;
+    if !progress(done_sources, total_sources) {
+        return Err("recompilation annulée".to_string());
+    }
+    for chunk in sources.chunks(max_jobs) {
+        let base_done = done_sources;
+        let (errors, cancelled) = std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel::<()>();
             let handles: Vec<_> = chunk
                 .iter()
-                .zip(jobs.iter().skip(chunk_idx * max_jobs))
+                .zip(jobs.iter().skip(base_done))
                 .map(|(src, obj)| {
                     let compiler = compiler.clone();
+                    let tx = tx.clone();
                     scope.spawn(move || {
                         let out = Command::new(&compiler)
                             .current_dir(dir)
@@ -78,7 +126,7 @@ fn compile_unix(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<Strin
                             ])
                             .output()
                             .map_err(|e| format!("lancement du compilateur C `{compiler}`: {e}"))?;
-                        if out.status.success() {
+                        let res = if out.status.success() {
                             Ok(())
                         } else {
                             Err(format!(
@@ -86,19 +134,39 @@ fn compile_unix(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<Strin
                                 String::from_utf8_lossy(&out.stdout),
                                 String::from_utf8_lossy(&out.stderr)
                             ))
-                        }
+                        };
+                        let _ = tx.send(());
+                        res
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .filter_map(|h| h.join().ok())
-                .filter_map(|r| r.err())
-                .collect()
+            drop(tx);
+            let mut notified = 0usize;
+            let mut cancelled = false;
+            while notified < chunk.len() {
+                if rx.recv().is_err() {
+                    break;
+                }
+                notified += 1;
+                if !progress(base_done + notified, total_sources) {
+                    cancelled = true;
+                }
+            }
+            let mut errors = Vec::new();
+            for h in handles {
+                if let Ok(Err(e)) = h.join() {
+                    errors.push(e);
+                }
+            }
+            (errors, cancelled)
         });
         if !errors.is_empty() {
             return Err(errors.join("\n"));
         }
+        if cancelled {
+            return Err("recompilation annulée".to_string());
+        }
+        done_sources += chunk.len();
     }
     let mut cmd = Command::new(&compiler);
     cmd.current_dir(dir);
@@ -161,7 +229,16 @@ fn find_vcvars() -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "windows")]
-fn compile_msvc(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<String, String> {
+fn compile_msvc(
+    dir: &Path,
+    lib_path: &Path,
+    sources: &[String],
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<String, String> {
+    let total_sources = sources.len();
+    if !progress(0, total_sources) {
+        return Err("recompilation annulée".to_string());
+    }
     use std::os::windows::process::CommandExt;
     let lib_name = lib_path
         .file_name()
@@ -191,6 +268,7 @@ fn compile_msvc(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<Strin
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
+        let _ = progress(total_sources, total_sources);
         return Ok("cl (MSVC)".to_string());
     }
     let out = Command::new("cl")
@@ -205,6 +283,7 @@ fn compile_msvc(dir: &Path, lib_path: &Path, sources: &[String]) -> Result<Strin
             String::from_utf8_lossy(&out.stderr)
         ));
     }
+    let _ = progress(total_sources, total_sources);
     Ok("cl (MSVC)".to_string())
 }
 
@@ -218,8 +297,37 @@ pub fn recompile_cart_with_profile(
     out_dir: &Path,
     profile: Option<&OverrideProfile>,
 ) -> Result<RecompileReport, String> {
+    recompile_cart_with_profile_and_progress(cart, out_dir, profile, |_| true)
+}
+
+/// Variante avec suivi de progression et annulation coopérative : le callback
+/// reçoit chaque étape et renvoie `false` pour annuler (l'erreur retournée est
+/// alors « recompilation annulée »).
+pub fn recompile_cart_with_profile_and_progress(
+    cart: &Cartridge,
+    out_dir: &Path,
+    profile: Option<&OverrideProfile>,
+    mut progress: impl FnMut(RecompileProgress) -> bool,
+) -> Result<RecompileReport, String> {
+    emit_progress(&mut progress, 2, 0, "Analyse CFG 65816…", 0, 0)?;
     let lib_name = library_filename();
     let mut manifest = generate_c(cart, out_dir, lib_name)?;
+    let block_count = manifest.blocks.len();
+    let instruction_count: usize = manifest
+        .blocks
+        .iter()
+        .map(|b| b.instructions as usize)
+        .sum();
+    emit_progress(
+        &mut progress,
+        25,
+        1,
+        format!(
+            "Génération C11 par banque ({block_count} blocs, {instruction_count} instructions)"
+        ),
+        block_count,
+        instruction_count,
+    )?;
     if let Some(profile) = profile {
         let report = apply_overrides_to_project(out_dir, cart, profile)?;
         manifest.overrides = Some(report.summary);
@@ -231,16 +339,52 @@ pub fn recompile_cart_with_profile(
     banks.sort();
     banks.dedup();
     sources.extend(banks);
+    let total_sources = sources.len();
+    emit_progress(
+        &mut progress,
+        30,
+        2,
+        format!("Compilation C de {total_sources} fichier(s)…"),
+        block_count,
+        instruction_count,
+    )?;
+    let mut compile_progress = |done: usize, total: usize| -> bool {
+        let ratio = done.checked_div(total).unwrap_or(1).min(1);
+        let pct = (30 + 58 * ratio) as u8;
+        progress(RecompileProgress {
+            percent: pct.min(88),
+            step: 2,
+            detail: format!("Compilation C ({done}/{total} fichiers)…"),
+            blocks: block_count,
+            instructions: instruction_count,
+        })
+    };
     #[cfg(target_os = "windows")]
-    let compiler = compile_msvc(out_dir, &lib_path, &sources)?;
+    let compiler = compile_msvc(out_dir, &lib_path, &sources, &mut compile_progress)?;
     #[cfg(not(target_os = "windows"))]
-    let compiler = compile_unix(out_dir, &lib_path, &sources)?;
+    let compiler = compile_unix(out_dir, &lib_path, &sources, &mut compile_progress)?;
+    emit_progress(
+        &mut progress,
+        93,
+        3,
+        format!("Liaison et vérification de {}", lib_path.display()),
+        block_count,
+        instruction_count,
+    )?;
     if !lib_path.is_file() {
         return Err(format!(
             "bibliothèque générée absente : {}",
             lib_path.display()
         ));
     }
+    emit_progress(
+        &mut progress,
+        100,
+        4,
+        "Bibliothèque C11 prête (ABI v3)",
+        block_count,
+        instruction_count,
+    )?;
     Ok(RecompileReport {
         manifest,
         output_dir: out_dir.to_path_buf(),
@@ -255,9 +399,19 @@ pub fn recompile_cart_with_overrides(
     out_dir: &Path,
     overrides_path: Option<&Path>,
 ) -> Result<RecompileReport, String> {
+    recompile_cart_with_overrides_and_progress(cart, out_dir, overrides_path, |_| true)
+}
+
+/// Variante de [`recompile_cart_with_overrides`] avec progression/annulation.
+pub fn recompile_cart_with_overrides_and_progress(
+    cart: &Cartridge,
+    out_dir: &Path,
+    overrides_path: Option<&Path>,
+    mut progress: impl FnMut(RecompileProgress) -> bool,
+) -> Result<RecompileReport, String> {
     let profile = match overrides_path {
         Some(path) => Some(OverrideProfile::load(path)?),
         None => None,
     };
-    recompile_cart_with_profile(cart, out_dir, profile.as_ref())
+    recompile_cart_with_profile_and_progress(cart, out_dir, profile.as_ref(), &mut progress)
 }

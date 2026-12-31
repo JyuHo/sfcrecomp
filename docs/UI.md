@@ -1,17 +1,103 @@
 # Interface graphique sfcrecomp (option A — UI maison SDL3)
 
-*Proposition validée et MVP UI-1 en cours d'implémentation — 2026-12-31.*
+*Refonte visuelle validée sur maquettes (bibliothèque + inspecteur C11, overlay
+F1 en jeu, pipeline de recompilation AOT) — 2026-12-31.*
 
 ## Choix technique
 
-**Option A retenue** : UI immédiate écrite en Rust, rendue avec SDL3 chargé
+**Option A** : UI immédiate écrite en Rust, rendue avec SDL3 chargé
 dynamiquement comme le reste du frontend (aucune dépendance SDL à la
 compilation, aucun toolkit C++/webview). La même fenêtre sert de bibliothèque,
-de page de réglages et de session de jeu ; le rendu pourra basculer plus tard
-de `SDL_Renderer` vers `SDL_GPU` (Vulkan Linux/Windows, D3D12 Windows, Metal
-macOS) derrière une abstraction interne sans réécrire les écrans.
+de page de réglages, de session de jeu et d'hôte des modales (overlay F1,
+pipeline AOT). Le rendu pourra basculer plus tard de `SDL_Renderer` vers
+`SDL_GPU` (Vulkan Linux/Windows, D3D12 Windows, Metal macOS) derrière une
+abstraction interne sans réécrire les écrans.
 
-## Utilisation (UI-1)
+Aucune ressource graphique tierce n'est embarquée : polices bitmap intégrées
+(majuscules/minuscules + accents courants), icônes vectorielles dessinées par
+rectangles, jaquettes de cartouches SNES procédurales (motif et palette dérivés
+du nom de fichier, aucune image copyrightée).
+
+## Fenêtre 1 — Bibliothèque et inspecteur C11
+
+- **Barre supérieure** : logo, titre « Bibliothèque », recherche
+  (`Rechercher parmi N ROMs...`), compteur de ROMs, icônes utilisateur et
+  réglages.
+- **Barre latérale** : `Tous`, `USA`, `Europe`, `Japon`, `Autres`, `Favoris`
+  avec icônes et compteurs, séparateur, `Réglages (S)`.
+- **Grille virtualisée** : scan récursif `.sfc`/`.smc`, seules les cartes
+  visibles sont dessinées ; cartes avec illustration cartouche procédurale,
+  titre sur 2 lignes, badge région (ou badges `C11` / `BSO 16:9` si un projet
+  compilé / un `.bso` existe) et taille. La sélection a un halo bleu.
+- **Tri** : pilule cliquable `Tri : A-Z (T)` / `Tri : Taille (T)`.
+- **Inspecteur C11 (panneau droit)** : aperçu cartouche, titre, nom de fichier,
+  puis `Mapping` (pill), `Checksum` (badge vert `Valide` / orange `Invalide`),
+  `Taille`, `Région`, `BSO Widescreen` (résumé du `.bso` : mode + géométrie,
+  ex. `Mode 7 (16:9)`), `Patch` (nom + format IPS/BPS), `Statut AOT`
+  (`Compilé (ABI v3)` si un projet C11 existe dans le dossier de config).
+  Boutons `Jouer (Entrée)` (dégradé bleu-violet) et `Recompiler (C11)`.
+- **Recherche/filtres** : la saisie filtre par sous-chaîne insensible à la
+  casse/aux accents. Cliquer dans le champ (ou taper directement, sauf si le
+  premier caractère est un raccourci `F`/`S`/`T`) active la recherche ;
+  `Retour arrière` efface, `Échap` vide puis quitte. `Tab` cycle les filtres.
+- **Lançement d'un jeu** : `Entrée`, double-clic sur une carte ou clic sur
+  `Jouer` ; patch `.bps`/`.ips` et `.bso` découverts automatiquement, SRAM
+  `.srm` persistée, retour bibliothèque sur `Échap` (la fermeture de fenêtre
+  quitte l'application).
+- **Réglages globaux** (touche `S` ou icône engrenage) : page dédiée reprenant
+  les réglages vidéo existants (résolution interne, filtre, aspect, taille de
+  fenêtre, plein écran, IPS) avec navigation clavier/souris.
+- **Page Réglages bibliothèque** : mêmes réglages globaux que l'overlay F1
+  (`ws_sprites` et `audio_enabled` en plus dans `settings.conf`).
+
+## Fenêtre 2 — Overlay Réglages en jeu (F1)
+
+Overlay translucide par-dessus l'image du jeu (le jeu continue derrière),
+panneau centré avec en-tête `Réglages (F1)`, fermeture `X` et 5 onglets :
+
+| Onglet | Contrôles |
+|---|---|
+| **Vidéo** | Résolution interne 16:9 (720p / 1080p / 1440p / 4K UHD), Filtre d'image (Nearest / Linéaire / Scanlines CRT), Format d'écran (16:9 Actif 352×224 / 4:3 Natif / Natif 256×239), Mode Sprites BSO (Safe / Unsafe / Clip), Afficher IPS / Télémétrie (interrupteur) |
+| **Entrées** | Entrée Port 1 et Port 2 : Manette Standard (XInput), Souris SNES, Multitap (4 manettes), SuperScope, Aucun — appliqué immédiatement en jeu (`set_port_device`) |
+| **Audio** | Sortie audio (interrupteur, mute immédiat), fréquence S-DSP 32 040 Hz, tampon audio ~64 ms (SDL3) |
+| **Recompilateur** | Backend (Interpréteur + C11), ABI cible v3, optimisation C11 -O2 |
+| **Raccourcis** | Liste F1/F2/F3/F11/Échap/boutons SNES |
+
+Navigation : `Tab` change d'onglet, `↑/↓` choisit une ligne, `←/→` modifie la
+valeur, `Entrée` applique et ferme, `Échap`/`F1` ferme ; souris : clic sur les
+onglets, segments, interrupteurs, flèches des listes et boutons
+`[Échap] Fermer` / `[Entrée] Appliquer`. Les réglages sont sauvegardés dans
+`settings.conf` (`ws_sprites=0|1|2`, `audio_enabled=0|1`). Le mode Sprites BSO
+modifie la configuration widescreen du PPU à chaud (sans perdre les autres clés
+du `.bso`).
+
+## Fenêtre 3 — Pipeline de recompilation AOT (65816 → C11)
+
+Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
+(thread dédié, l'interface reste réactive) et ouvre la modale :
+
+- **Progression réelle** : `sfcrecomp-recomp` expose
+  `RecompileProgress { percent, step, detail, blocks, instructions }` ; le
+  callback est appelé à l'analyse CFG, à la génération C11 par banque, à chaque
+  fichier C compilé (progression par fichier dans les chunks parallèles), à la
+  liaison puis à la fin. Barre de progression dégradée + ligne de détail.
+- **Étapes** cochées/actives/en attente : Analyse CFG 65816 (N blocs de base),
+  Génération C11 par banque (LoROM / HiROM), Compilation C -O2
+  (`libsfc_game.so` / `sfc_game.dll`), Liaison et vérification, Chargement
+  dynamique (dlopen).
+- **Télémétrie** : blocs C11 traduits, instructions C11, temps écoulé réel
+  (mis à jour pendant la compilation), optimisations `C11 -O2` / `ABI v3`.
+- **Logs** : bouton `Voir les logs` / `Masquer les logs` (journal des étapes,
+  erreurs et résultat).
+- **Annulation coopérative** : `Annuler`, `X` ou `Échap` positionne un drapeau
+  `AtomicBool` ; le callback interrompt la compilation entre fichiers/étapes
+  et renvoie « recompilation annulée ». Après succès, boutons `Fermer` /
+  `Voir les logs` ; la fiche se met à jour (`Statut AOT` et badge `C11`).
+- **Sortie** : `<config>/recompiled/<nom_rom>-<hash>/` (profil
+  `<rom>.overrides.json` découvert et appliqué comme en CLI). Le lancement du
+  backend recompilé depuis l'UI reste à brancher (UI-3).
+
+## Utilisation
 
 ```sh
 # Ouvre la bibliothèque et enregistre les dossiers dans library.conf
@@ -21,66 +107,73 @@ macOS) derrière une abstraction interne sans réécrire les écrans.
 ./target/release/sfcrecomp library
 ```
 
-Contrôles :
-- flèches : naviguer dans la grille / les réglages ;
-- `Entrée` ou double-clic : lancer la ROM sélectionnée (patch `.bps`/`.ips`
-  et `.bso` découverts automatiquement) ;
-- `Tab` : filtre `TOUS`/`USA`/`EUROPE`/`JAPON`/`AUTRES`/`FAVORIS` ;
-- taper du texte : recherche (événements texte SDL3, Backspace pour effacer) ;
-- `F` : favori ; `T` : tri A-Z / taille ; `S` ou clic « Réglages » : page
-  Réglages globaux (mêmes réglages que l'overlay `F1` : résolution interne,
-  filtre, aspect, fenêtre, plein écran, IPS) ;
-- `Échap` : efface la recherche si elle est non vide, sinon quitte ; en jeu,
-  `Échap` revient à la bibliothèque (la fermeture de fenêtre quitte
-  l'application) ;
-- manette : croix directionnelle, `A`/`Start` valider, `B` retour ;
-- `F11` : bascule plein écran.
+Contrôles bibliothèque : flèches / souris (sélection), `Entrée` ou double-clic
+(lancer), `Tab` (filtre), taper pour rechercher, `F` (favori), `T` (tri),
+`S` (réglages), `R` (recompiler la ROM sélectionnée), `Échap` (effacer la
+recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
+`B`).
 
-La bibliothèque est virtualisée (scan récursif `.sfc`/`.smc`, index en
-mémoire, rendu des seules cartes visibles) pour rester fluide avec les 11 337
-ROMs GoodSNES extraites. Les empreintes CRC32/SHA-1/SHA-256 ne sont pas
-calculées au scan (traitement différé) ; le panneau détails lit l'en-tête de la
-ROM sélectionnée. Aucune jaquette ni hash commercial n'est embarqué.
+## Configuration et variables d'environnement
 
-## Configuration
-
-- `library.conf` (à côté de `settings.conf` dans le dossier config
-  utilisateur : `~/.config/sfcrecomp/`, `%APPDATA%\sfcrecomp\`,
-  `~/Library/Application Support/sfcrecomp/`) :
-  - `dir=<chemin>` : dossiers de bibliothèque ;
-  - `fav=<chemin>` : favoris.
-- Les réglages vidéo globaux restent dans `settings.conf` ; les profils `.bso`
-  sont découverts à côté des ROMs (`<rom>.bso`) et appliqués au lancement.
-- `SFCRECOMP_UI_FRAMES=N` : arrêt automatique après N rafraîchissements (smoke
-  tests SDL `dummy`).
+- `library.conf` (à côté de `settings.conf` dans
+  `~/.config/sfcrecomp/`, `%APPDATA%\sfcrecomp\`,
+  `~/Library/Application Support/sfcrecomp/`) : `dir=<chemin>`,
+  `fav=<chemin>`.
+- `settings.conf` : réglages vidéo globaux + `ws_sprites` (0 safe, 1 unsafe,
+  2 clip) et `audio_enabled` (0/1).
+- Projets recompilés UI : `<config>/recompiled/<stem>-<hash>/` ; ils peuvent
+  être passés à `run --recompiled`.
+- Variables de développement/test :
+  - `SFCRECOMP_UI_FRAMES=N` : arrêt après N rafraîchissements (smoke SDL
+    `dummy`) ;
+  - `SFCRECOMP_UI_SCREENSHOT=/chemin.bmp` et
+    `SFCRECOMP_UI_SCREENSHOT_FRAME=N` (défaut 2) : capture BMP du tampon
+    (via `SDL_RenderReadPixels`/`SDL_SaveBMP`, symboles optionnels) pour la
+    bibliothèque et pour la session de jeu/overlay ;
+  - `SFCRECOMP_UI_START=settings|pipeline` : démarre sur la page Réglages ou
+    ouvre le pipeline et lance la recompilation de la ROM sélectionnée ;
+  - `SFCRECOMP_UI_MENU_OPEN=1`, `SFCRECOMP_UI_MENU_TAB=0..4`,
+    `SFCRECOMP_UI_MENU_ROW=N` : ouvre l'overlay F1 sur un onglet/ligne donnés
+    (captures de contrôle).
+- `SFCRECOMP_UI_FRAMES` et les captures ne sont pas nécessaires en usage
+  normal.
 
 ## Architecture
 
-- `crates/sfcrecomp-frontend/src/library.rs` : état de la bibliothèque, scan,
-  filtres/recherche, rendu immédiat (rects + police bitmap existante),
-  événements SDL3 (texte, souris, clavier, manette), lancement de jeu avec
-  patch/BSO/SRAM, retour à la bibliothèque.
-- `Frontend` existant réutilisé : fenêtre, renderer, réglages, audio, entrées,
-  boucle de jeu ; ajout des symboles optionnels `SDL_StartTextInput`/
-  `SDL_StopTextInput` et du drapeau `window_close` (fermeture fenêtre ≠ Échap).
+- `crates/sfcrecomp-frontend/src/library.rs` : peintre vectoriel immédiat
+  (`Ui` : rectangles arrondis, dégradés, cercles/anneaux, polygones, texte
+  bitmap multi-échelle), icônes, cartouche procédurale, état de la
+  bibliothèque, inspecteur C11, overlay F1, modale pipeline, scan/filtres/
+  préférences, lancement de jeu.
+- `crates/sfcrecomp-frontend/src/lib.rs` : fenêtre, renderer, texture de jeu,
+  police bitmap (minuscules + accents), réglages, audio, entrées, boucle de
+  jeu, hotkeys/overlay, capture optionnelle.
+- `crates/sfcrecomp-recomp/src/compile.rs` : API de progression/annulation
+  (`RecompileProgress`, `recompile_cart_with_*_and_progress`).
 - CLI : sous-commande `sfcrecomp library [DIRS]…`.
 
-## Découpage prévu
+## Découpage / état
 
 | Phase | Contenu | État |
 |---|---|---|
-| UI-1 MVP | Fenêtre SDL3, bibliothèque virtualisée, scan/import dossier, recherche/filtres/tri/favoris, réglages globaux, lancement de jeu, souris/clavier/manette | ✅ MVP initial |
-| UI-2 | Étendre les réglages par jeu (`.bso`/couches BG/sprites), patchs/DAT et SRAM dans la fiche, modes d'image avancés | à faire |
-| UI-3 | Assistant Recompilation (thread, progression/log, lancement backend recompilé), diagnostics, DAT local | à faire |
-| UI-4 | Finition HiDPI, icônes, retours visuels, packaging Linux/Windows/macOS (SDL3 embarqué), tests manuels | à faire |
+| UI-1 | Bibliothèque virtualisée, scan/import dossier, recherche/filtres/tri/favoris, réglages globaux, lancement jeu, souris/clavier/manette | ✅ |
+| Refonte maquettes | Bibliothèque + inspecteur C11 (badges, BSO/Patch/AOT), overlay F1 5 onglets, modale Pipeline AOT | ✅ |
+| UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés, lancement backend recompilé | partiel (overlay vidéo/entrées/audio/sprites + inspecteur) |
+| UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | partiel (bouton + pipeline + progression/logs/annulation) |
+| UI-4 | Finitions HiDPI, icônes, retours visuels, packaging Linux/Windows/macOS (SDL3 embarqué), tests manuels | à faire |
 
-## Limites UI-1 actuelles
+## Limites actuelles
 
 - Pas encore de sélecteur de dossier natif SDL3 (`SDL_ShowOpenFileDialog`) :
-  ajout des dossiers par la CLI `library DIR` (les dossiers sont persistés).
-- Pas de lancement du backend recompilé depuis l'UI (l'interpréteur est
-  utilisé ; l'assistant viendra en UI-3).
-- Pas de jaquettes, de tri par date ni de section « Récents » persistée.
-- Les réglages par jeu restent portés par les fichiers `.bso` ; l'éditeur
-  graphique par couche/sprites/fenêtres viendra en UI-2 avec A5/A2.
-- HiDPI : mise à l'échelle globale par facteur entier ; finitions en UI-4.
+  ajout des dossiers par la CLI `library DIR` (dossiers persistés).
+- Le bouton `Jouer` utilise l'interpréteur (le lancement du backend recompilé
+  depuis la fiche viendra en UI-3 ; le projet compilé est déjà utilisable via
+  `run --recompiled`).
+- Pas de jaquettes téléchargées, de tri par date ni de section « Récents » ;
+  les visuels de cartouches sont générés procéduralement.
+- Les réglages par jeu restent portés par les fichiers `.bso`/`.overrides.json` ;
+  l'éditeur graphique par couche/sprites/fenêtres viendra en UI-2.
+- Overlay F1 : navigation clavier/souris (pas encore de navigation manette
+  dédiée dans l'overlay).
+- HiDPI : mise à l'échelle globale par facteur `hauteur/734` (coordonnées
+  logiques) ; finitions en UI-4.

@@ -51,6 +51,20 @@ SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
   échantillon. Voir [docs/ROADMAP.md](docs/ROADMAP.md) et
   [docs/TESTING.md](docs/TESTING.md).
 
+Interface graphique (option A, UI maison SDL3 en Rust) :
+- fenêtre **Bibliothèque & inspecteur C11** : recherche, filtres
+  région/favoris, tri, grille virtualisée avec illustrations cartouche
+  procédurales, badges `C11`/`BSO 16:9`, fiche détaillée (mapping, checksum,
+  taille, BSO widescreen, patch, statut AOT), boutons `Jouer (Entrée)` et
+  `Recompiler (C11)` ;
+- **overlay F1 en jeu** translucide à 5 onglets (Vidéo, Entrées, Audio,
+  Recompilateur, Raccourcis) : résolution/filtre/aspect, mode sprites BSO,
+  ports manette/souris/multitap/SuperScope, audio, télémétrie IPS ;
+- **pipeline de recompilation AOT** : modale de suivi avec progression réelle
+  par étape/fichier, télémétrie, logs et annulation coopérative ;
+- contrôles clavier, souris et manette ; captures de contrôle
+  `SFCRECOMP_UI_SCREENSHOT` ; voir [docs/UI.md](docs/UI.md).
+
 M4 (recompilation hybride) :
 - `sfcrecomp recompile rom.sfc -o build/` analyse le CFG 65816 (reset/NMI/IRQ,
   appels directs, tables de saut encadrées, pile PHP/PLP), génère des blocs C11

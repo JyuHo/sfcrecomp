@@ -11,3 +11,4 @@ authors.workspace = true
 [dependencies]
 libloading.workspace = true
 sfcrecomp-core = { path = "../sfcrecomp-core" }
+sfcrecomp-recomp = { path = "../sfcrecomp-recomp" }

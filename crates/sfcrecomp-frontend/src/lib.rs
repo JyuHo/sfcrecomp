@@ -23,6 +23,7 @@ mod library;
 
 use libloading::Library;
 use sfcrecomp_core::cpu::HaltState;
+use sfcrecomp_core::widescreen::WsObj;
 use sfcrecomp_core::{InputDevice, Region, Snes, SuperScopeInput};
 
 const SDL_INIT_AUDIO: u32 = 0x0000_0010;
@@ -35,6 +36,7 @@ const SDL_TEXTUREACCESS_TARGET: c_int = 2;
 const SDL_PIXELFORMAT_XRGB8888: u32 = 0x1616_1804;
 const SDL_PIXELFORMAT_ARGB8888: u32 = 0x1636_2004;
 const SDL_EVENT_QUIT: u32 = 0x100;
+const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
 const SDL_WINDOW_FULLSCREEN: u64 = 0x0001;
 const SDL_WINDOW_RESIZABLE: u64 = 0x0020;
 const SDL_BLENDMODE_NONE: c_int = 0;
@@ -63,6 +65,7 @@ const SC_F1: c_int = 58;
 const SC_F2: c_int = 59;
 const SC_F3: c_int = 60;
 const SC_F11: c_int = 68;
+const SC_TAB: c_int = 43;
 
 // Masques de boutons souris SDL3 (SDL_GetMouseState / GetRelativeMouseState).
 const SDL_BUTTON_LMASK: u32 = 0x01;
@@ -100,6 +103,39 @@ struct AudioSpec {
     format: u32,
     channels: c_int,
     freq: c_int,
+}
+
+#[repr(C)]
+struct UiMouseButtonEvent {
+    ty: u32,
+    reserved: u32,
+    timestamp: u64,
+    window_id: u32,
+    which: u32,
+    button: u8,
+    down: u8,
+    clicks: u8,
+    padding: u8,
+    x: f32,
+    y: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OverlayAction {
+    Tab(usize),
+    Row(usize),
+    Set {
+        tab: usize,
+        row: usize,
+        value: usize,
+    },
+    Step {
+        tab: usize,
+        row: usize,
+        delta: i32,
+    },
+    Close,
+    Apply,
 }
 
 type FnInit = unsafe extern "C" fn(u32) -> u8;
@@ -149,6 +185,9 @@ type FnSetWindowFullscreen = unsafe extern "C" fn(*mut c_void, u64) -> u8;
 type FnGetWindowSizeInPixels = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> u8;
 type FnStartTextInput = unsafe extern "C" fn(*mut c_void) -> u8;
 type FnStopTextInput = unsafe extern "C" fn(*mut c_void);
+type FnRenderReadPixels = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+type FnSaveBmp = unsafe extern "C" fn(*mut c_void, *const c_char) -> u8;
+type FnDestroySurface = unsafe extern "C" fn(*mut c_void);
 
 struct Sdl {
     _lib: Library,
@@ -196,6 +235,9 @@ struct Sdl {
     get_window_size_in_pixels: FnGetWindowSizeInPixels,
     start_text_input: Option<FnStartTextInput>,
     stop_text_input: Option<FnStopTextInput>,
+    render_read_pixels: Option<FnRenderReadPixels>,
+    save_bmp: Option<FnSaveBmp>,
+    destroy_surface: Option<FnDestroySurface>,
 }
 
 impl Sdl {
@@ -251,6 +293,12 @@ impl Sdl {
             .map(|p| unsafe { std::mem::transmute::<*const (), FnStartTextInput>(p) });
         let stop_text_input = opt(b"SDL_StopTextInput\0")
             .map(|p| unsafe { std::mem::transmute::<*const (), FnStopTextInput>(p) });
+        let render_read_pixels = opt(b"SDL_RenderReadPixels\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnRenderReadPixels>(p) });
+        let save_bmp = opt(b"SDL_SaveBMP\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnSaveBmp>(p) });
+        let destroy_surface = opt(b"SDL_DestroySurface\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnDestroySurface>(p) });
         let sdl = Self {
             init: sym!(b"SDL_Init\0": FnInit),
             init_subsystem: sym!(b"SDL_InitSubSystem\0": FnInitSubSystem),
@@ -296,6 +344,9 @@ impl Sdl {
             get_window_size_in_pixels: sym!(b"SDL_GetWindowSizeInPixels\0": FnGetWindowSizeInPixels),
             start_text_input,
             stop_text_input,
+            render_read_pixels,
+            save_bmp,
+            destroy_surface,
             _lib: lib,
         };
         Ok(sdl)
@@ -327,6 +378,7 @@ impl FilterMode {
         FilterMode::Scanlines,
     ];
 
+    #[allow(dead_code)]
     fn label(self) -> &'static str {
         match self {
             FilterMode::Nearest => "NEAREST",
@@ -385,6 +437,7 @@ impl AspectMode {
         AspectMode::Native,
     ];
 
+    #[allow(dead_code)]
     fn label(self) -> &'static str {
         match self {
             AspectMode::Widescreen16x9 => "16:9 ACTIF",
@@ -451,6 +504,10 @@ struct Settings {
     aspect: AspectMode,
     fullscreen: bool,
     show_ips: bool,
+    /// Mode sprites BSO : 0 safe, 1 unsafe, 2 clip.
+    ws_sprites: u8,
+    /// Sortie audio active (mutable via le menu F1).
+    audio_enabled: bool,
 }
 
 impl Default for Settings {
@@ -462,6 +519,8 @@ impl Default for Settings {
             aspect: AspectMode::Widescreen16x9,
             fullscreen: false,
             show_ips: false,
+            ws_sprites: 0,
+            audio_enabled: true,
         }
     }
 }
@@ -494,6 +553,12 @@ impl Settings {
                 "show_ips" => {
                     s.show_ips = matches!(v, "1" | "true" | "oui" | "yes");
                 }
+                "ws_sprites" => {
+                    s.ws_sprites = v.parse::<u8>().map(|n| n.min(2)).unwrap_or(0);
+                }
+                "audio_enabled" => {
+                    s.audio_enabled = !matches!(v, "0" | "false" | "non" | "no");
+                }
                 _ => {}
             }
         }
@@ -502,13 +567,15 @@ impl Settings {
 
     fn serialize(&self) -> String {
         format!(
-            "internal_res={}\nfilter={}\nwindow_preset={}\naspect={}\nfullscreen={}\nshow_ips={}\n",
+            "internal_res={}\nfilter={}\nwindow_preset={}\naspect={}\nfullscreen={}\nshow_ips={}\nws_sprites={}\naudio_enabled={}\n",
             self.internal_res,
             self.filter.config_value(),
             self.window_preset,
             self.aspect.config_value(),
             if self.fullscreen { 1 } else { 0 },
-            if self.show_ips { 1 } else { 0 }
+            if self.show_ips { 1 } else { 0 },
+            self.ws_sprites,
+            if self.audio_enabled { 1 } else { 0 }
         )
     }
 
@@ -568,66 +635,102 @@ fn config_path() -> Option<PathBuf> {
 
 /// Police bitmap 5×7 intégrée (aucune dépendance SDL_ttf ni fichier externe).
 fn glyph_rows(c: char) -> [u8; 7] {
-    match c.to_ascii_uppercase() {
-        ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-        'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
-        'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
-        'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
-        'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
-        'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
-        'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
-        'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
-        'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
-        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
-        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
-        'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
-        'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
-        'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
-        'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
-        'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
-        'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
-        'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
-        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
-        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
-        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
-        'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
-        'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
-        'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
-        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
-        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
-        '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
-        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
-        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
-        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
-        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
-        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
-        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
-        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
-        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
-        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
-        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
-        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
-        '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
-        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
-        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
-        ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
-        '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
-        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
-        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
-        '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
-        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
-        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
-        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
-        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
-        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
-        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
-        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
-        ';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
-        _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    match c {
+        'a' => [0x00, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'b' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x1E],
+        'c' => [0x00, 0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E],
+        'd' => [0x01, 0x01, 0x0F, 0x11, 0x11, 0x11, 0x0F],
+        'e' => [0x00, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'f' => [0x06, 0x09, 0x08, 0x1C, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'h' => [0x10, 0x10, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0C, 0x04, 0x04, 0x04, 0x0E],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0C],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0C, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        'm' => [0x00, 0x00, 0x1A, 0x15, 0x15, 0x15, 0x15],
+        'n' => [0x00, 0x00, 0x1E, 0x11, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0E, 0x11, 0x11, 0x11, 0x0E],
+        'p' => [0x00, 0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10],
+        'q' => [0x00, 0x0F, 0x11, 0x11, 0x0F, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0F, 0x10, 0x0E, 0x01, 0x1E],
+        't' => [0x08, 0x08, 0x1C, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0D],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0A, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0A],
+        'x' => [0x00, 0x00, 0x11, 0x0A, 0x04, 0x0A, 0x11],
+        'y' => [0x00, 0x11, 0x11, 0x11, 0x0F, 0x01, 0x0E],
+        'z' => [0x00, 0x00, 0x1F, 0x02, 0x04, 0x08, 0x1F],
+        'é' => [0x02, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'è' => [0x08, 0x00, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'ê' => [0x0A, 0x04, 0x0E, 0x11, 0x1F, 0x10, 0x0E],
+        'à' => [0x08, 0x00, 0x0E, 0x01, 0x0F, 0x11, 0x0F],
+        'ç' => [0x00, 0x0E, 0x10, 0x10, 0x11, 0x0E, 0x04],
+        '\'' => [0x00, 0x04, 0x04, 0x08, 0x00, 0x00, 0x00],
+        '"' => [0x0A, 0x0A, 0x0A, 0x00, 0x00, 0x00, 0x00],
+        '|' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        _ => match c.to_ascii_uppercase() {
+            ' ' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+            'A' => [0x0E, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'B' => [0x1E, 0x11, 0x11, 0x1E, 0x11, 0x11, 0x1E],
+            'C' => [0x0E, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0E],
+            'D' => [0x1E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x1E],
+            'E' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x1F],
+            'F' => [0x1F, 0x10, 0x10, 0x1E, 0x10, 0x10, 0x10],
+            'G' => [0x0E, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0F],
+            'H' => [0x11, 0x11, 0x11, 0x1F, 0x11, 0x11, 0x11],
+            'I' => [0x0E, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            'J' => [0x07, 0x02, 0x02, 0x02, 0x02, 0x12, 0x0C],
+            'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+            'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1F],
+            'M' => [0x11, 0x1B, 0x15, 0x15, 0x11, 0x11, 0x11],
+            'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
+            'O' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'P' => [0x1E, 0x11, 0x11, 0x1E, 0x10, 0x10, 0x10],
+            'Q' => [0x0E, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0D],
+            'R' => [0x1E, 0x11, 0x11, 0x1E, 0x14, 0x12, 0x11],
+            'S' => [0x0F, 0x10, 0x10, 0x0E, 0x01, 0x01, 0x1E],
+            'T' => [0x1F, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+            'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+            'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0A, 0x04],
+            'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1B, 0x11],
+            'X' => [0x11, 0x11, 0x0A, 0x04, 0x0A, 0x11, 0x11],
+            'Y' => [0x11, 0x11, 0x0A, 0x04, 0x04, 0x04, 0x04],
+            'Z' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1F],
+            '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+            '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+            '2' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1F],
+            '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+            '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+            '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+            '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+            '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+            '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+            '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+            ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+            '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+            '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+            '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1F],
+            '/' => [0x01, 0x01, 0x02, 0x04, 0x08, 0x10, 0x10],
+            '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+            ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+            ',' => [0x00, 0x00, 0x00, 0x00, 0x06, 0x04, 0x08],
+            '=' => [0x00, 0x00, 0x1F, 0x00, 0x1F, 0x00, 0x00],
+            '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
+            '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+            '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+            '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+            '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+            '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+            '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+            '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+            '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+            '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+            ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+            ';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
+            _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+        },
     }
 }
 
@@ -676,6 +779,9 @@ pub struct Frontend {
     settings: Settings,
     menu_open: bool,
     menu_selected: usize,
+    menu_tab: usize,
+    menu_hits: Vec<(f32, f32, f32, f32, OverlayAction)>,
+    ui_click: Option<(f32, f32)>,
     prev_hotkeys: u16,
     ips: f32,
     ips_frames: u32,
@@ -695,6 +801,7 @@ pub struct Frontend {
     audio_stream: *mut c_void,
     audio_buf: Vec<i16>,
     audio_pending: VecDeque<i16>,
+    ui_frame_count: u64,
 }
 
 impl Frontend {
@@ -774,6 +881,9 @@ impl Frontend {
             settings,
             menu_open: false,
             menu_selected: 0,
+            menu_tab: 0,
+            menu_hits: Vec::new(),
+            ui_click: None,
             prev_hotkeys: 0,
             ips: 0.0,
             ips_frames: 0,
@@ -791,6 +901,7 @@ impl Frontend {
             audio_stream: std::ptr::null_mut(),
             audio_buf: Vec::new(),
             audio_pending: VecDeque::new(),
+            ui_frame_count: 0,
         };
         frontend.try_open_gamepads();
         frontend.try_open_audio();
@@ -895,6 +1006,7 @@ impl Frontend {
         const H_LEFT: u16 = 1 << 7;
         const H_RIGHT: u16 = 1 << 8;
         const H_ENTER: u16 = 1 << 9;
+        const H_TAB: u16 = 1 << 10;
         let mut cur = 0u16;
         for (sc, bit) in [
             (SC_F1, H_F1),
@@ -907,6 +1019,7 @@ impl Frontend {
             (SC_LEFT, H_LEFT),
             (SC_RIGHT, H_RIGHT),
             (SC_RETURN, H_ENTER),
+            (SC_TAB, H_TAB),
         ] {
             if self.key_down(sc) {
                 cur |= bit;
@@ -916,27 +1029,80 @@ impl Frontend {
         self.prev_hotkeys = cur;
         if edges & H_F1 != 0 {
             self.menu_open = !self.menu_open;
+            if self.menu_open {
+                self.menu_tab = 0;
+                self.menu_selected = 0;
+                self.menu_hits.clear();
+            }
         }
         if self.menu_open {
-            if edges & (H_ESC | H_ENTER) != 0 && edges & H_F1 == 0 {
-                self.menu_open = false;
+            let mut close = false;
+            if let Some((cx, cy)) = self.ui_click.take() {
+                let hits = self.menu_hits.clone();
+                for (x, y, w, h, action) in hits {
+                    if cx >= x && cx < x + w && cy >= y && cy < y + h {
+                        match action {
+                            OverlayAction::Tab(tab) => {
+                                self.menu_tab = tab.min(4);
+                                self.menu_selected = 0;
+                            }
+                            OverlayAction::Row(row) => {
+                                if row < Self::overlay_row_count(self.menu_tab) {
+                                    self.menu_selected = row;
+                                }
+                            }
+                            OverlayAction::Set { tab, row, value } => {
+                                if tab == self.menu_tab {
+                                    self.menu_selected = row;
+                                    self.overlay_set(tab, row, value);
+                                }
+                            }
+                            OverlayAction::Step { tab, row, delta } => {
+                                if tab == self.menu_tab {
+                                    self.menu_selected = row;
+                                    self.overlay_adjust(tab, row, delta);
+                                }
+                            }
+                            OverlayAction::Close => close = true,
+                            OverlayAction::Apply => {
+                                self.settings.save();
+                                close = true;
+                            }
+                        }
+                        break;
+                    }
+                }
             }
-            if self.menu_open {
+            if edges & H_ESC != 0 || (edges & H_ENTER != 0 && edges & H_F1 == 0) {
+                close = true;
+            }
+            if close {
+                self.menu_open = false;
+                self.settings.save();
+            } else {
+                let rows = Self::overlay_row_count(self.menu_tab).max(1);
+                if edges & H_TAB != 0 {
+                    self.menu_tab = (self.menu_tab + 1) % 5;
+                    self.menu_selected = 0;
+                }
                 if edges & H_UP != 0 {
-                    self.menu_selected = (self.menu_selected + 5) % 6;
+                    self.menu_selected = (self.menu_selected + rows - 1) % rows;
                 }
                 if edges & H_DOWN != 0 {
-                    self.menu_selected = (self.menu_selected + 1) % 6;
+                    self.menu_selected = (self.menu_selected + 1) % rows;
                 }
                 if edges & H_LEFT != 0 {
-                    self.adjust_setting(-1);
+                    self.overlay_adjust(self.menu_tab, self.menu_selected, -1);
                 }
                 if edges & H_RIGHT != 0 {
-                    self.adjust_setting(1);
+                    self.overlay_adjust(self.menu_tab, self.menu_selected, 1);
                 }
             }
-        } else if edges & H_ESC != 0 {
-            self.quit = true;
+        } else {
+            self.ui_click = None;
+            if edges & H_ESC != 0 {
+                self.quit = true;
+            }
         }
         if edges & H_F11 != 0 {
             self.toggle_fullscreen();
@@ -1091,6 +1257,10 @@ impl Frontend {
         // Toujours vider le buffer du cœur, même sans périphérique audio.
         self.audio_buf.clear();
         snes.drain_audio(&mut self.audio_buf);
+        if !self.settings.audio_enabled {
+            self.audio_pending.clear();
+            return;
+        }
         if self.audio_stream.is_null() {
             return;
         }
@@ -1147,6 +1317,12 @@ impl Frontend {
             if ty == SDL_EVENT_QUIT {
                 self.quit = true;
                 self.window_close = true;
+            } else if ty == SDL_EVENT_MOUSE_BUTTON_DOWN {
+                let e =
+                    unsafe { std::ptr::read_unaligned(ev.as_ptr() as *const UiMouseButtonEvent) };
+                if e.button == 1 && e.down != 0 {
+                    self.ui_click = Some((e.x, e.y));
+                }
             }
         }
     }
@@ -1266,15 +1442,15 @@ impl Frontend {
         self.fill_rects_rgba(&rects, color.0, color.1, color.2, 255, false);
     }
 
-    fn draw_ui(&self, win_w: i32, win_h: i32) {
-        let fs = if win_w >= 1400 {
-            3
-        } else if win_w >= 600 {
-            2
-        } else {
-            1
-        };
+    fn draw_ui(&mut self, win_w: i32, win_h: i32) {
         if self.settings.show_ips {
+            let fs = if win_w >= 1400 {
+                3
+            } else if win_w >= 600 {
+                2
+            } else {
+                1
+            };
             let (iw, ih) = preset_dims(self.settings.internal_res);
             let text = format!("{:.1} IPS  {}X{}", self.ips, iw, ih);
             let pad = 4 * fs;
@@ -1292,121 +1468,7 @@ impl Frontend {
             self.draw_text(&text, bx + pad, by + pad, fs, (255, 255, 255));
         }
         if self.menu_open {
-            let (iw, ih) = preset_dims(self.settings.internal_res);
-            let (int_label, _, _) =
-                RES_PRESETS[self.settings.internal_res.min(RES_PRESETS.len() - 1)];
-            let (ww, wh) = preset_dims(self.settings.window_preset);
-            let items = [
-                ("RESOLUTION INTERNE", format!("{} {}X{}", int_label, iw, ih)),
-                ("FILTRE", self.settings.filter.label().to_string()),
-                ("ASPECT", self.settings.aspect.label().to_string()),
-                ("TAILLE FENETRE", format!("{}X{}", ww, wh)),
-                (
-                    "PLEIN ECRAN",
-                    if self.settings.fullscreen {
-                        "OUI"
-                    } else {
-                        "NON"
-                    }
-                    .to_string(),
-                ),
-                (
-                    "AFFICHER IPS",
-                    if self.settings.show_ips { "OUI" } else { "NON" }.to_string(),
-                ),
-            ];
-            let title = "REGLAGES";
-            let footer = "FLECHES: REGLER   F1/ECHAP: FERMER";
-            let pad = 8 * fs;
-            let row_h = 11 * fs;
-            let header_h = 7 * fs + 10 * fs;
-            let footer_h = 7 * fs + 10 * fs;
-            let max_label = items
-                .iter()
-                .map(|(l, _)| text_width(l, fs))
-                .max()
-                .unwrap_or(0);
-            let max_val = items
-                .iter()
-                .map(|(_, v)| text_width(v, fs))
-                .max()
-                .unwrap_or(0);
-            let col_gap = 12 * fs;
-            let footer_w = text_width(footer, fs);
-            let title_w = text_width(title, fs);
-            let inner_w = (max_label + col_gap + max_val).max(footer_w).max(title_w);
-            let panel_w = (inner_w + 2 * pad).min(win_w - 16).max(64);
-            let panel_h = (pad + header_h + items.len() as i32 * row_h + footer_h + pad)
-                .min(win_h - 16)
-                .max(64);
-            let px = ((win_w - panel_w) / 2).max(0);
-            let py = ((win_h - panel_h) / 2).max(0);
-            // Bordure puis fond translucide.
-            self.fill_rects_rgba(
-                &[FRect {
-                    x: px as f32 - 2.0,
-                    y: py as f32 - 2.0,
-                    w: panel_w as f32 + 4.0,
-                    h: panel_h as f32 + 4.0,
-                }],
-                80,
-                95,
-                130,
-                255,
-                true,
-            );
-            self.fill_rects_rgba(
-                &[FRect {
-                    x: px as f32,
-                    y: py as f32,
-                    w: panel_w as f32,
-                    h: panel_h as f32,
-                }],
-                12,
-                14,
-                24,
-                235,
-                true,
-            );
-            let tx = px + ((panel_w - title_w) / 2).max(pad / 2);
-            self.draw_text(title, tx, py + pad, fs, (255, 220, 90));
-            let mut y = py + pad + header_h;
-            for (i, (label, val)) in items.iter().enumerate() {
-                let selected = i == self.menu_selected;
-                if selected {
-                    self.fill_rects_rgba(
-                        &[FRect {
-                            x: (px + pad / 2) as f32,
-                            y: (y - 2 * fs) as f32,
-                            w: (panel_w - pad) as f32,
-                            h: (7 * fs + 4 * fs) as f32,
-                        }],
-                        50,
-                        70,
-                        120,
-                        210,
-                        true,
-                    );
-                }
-                let lc = if selected {
-                    (255, 240, 140)
-                } else {
-                    (235, 235, 235)
-                };
-                self.draw_text(label, px + pad, y, fs, lc);
-                let vx = (px + panel_w - pad - text_width(val, fs))
-                    .max(px + pad + max_label + col_gap / 2);
-                let vc = if selected {
-                    (140, 240, 255)
-                } else {
-                    (180, 220, 235)
-                };
-                self.draw_text(val, vx, y, fs, vc);
-                y += row_h;
-            }
-            let fy = py + panel_h - pad - 7 * fs;
-            let fx = px + ((panel_w - footer_w) / 2).max(pad / 2);
-            self.draw_text(footer, fx, fy, fs, (190, 200, 215));
+            self.draw_game_menu_overlay(win_w, win_h);
         }
     }
 
@@ -1578,6 +1640,21 @@ impl Frontend {
                 self.fill_rects_rgba(&lines, 0, 0, 0, 85, true);
             }
             self.draw_ui(ww, wh);
+            self.ui_frame_count += 1;
+            if let Some(path) = std::env::var_os("SFCRECOMP_UI_SCREENSHOT") {
+                let target = std::env::var("SFCRECOMP_UI_SCREENSHOT_FRAME")
+                    .ok()
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .unwrap_or(2);
+                if self.ui_frame_count == target {
+                    let path = PathBuf::from(path);
+                    if let Err(e) = self.ui_screenshot(&path) {
+                        eprintln!("sfcrecomp: capture d'écran impossible : {e}");
+                    } else {
+                        eprintln!("sfcrecomp: capture d'écran écrite : {}", path.display());
+                    }
+                }
+            }
             let _ = (self.sdl.render_present)(self.renderer);
         }
     }
@@ -1597,13 +1674,43 @@ impl Frontend {
             Region::Ntsc => Duration::from_nanos(16_639_264),
             Region::Pal => Duration::from_nanos(19_997_115),
         };
+        if std::env::var_os("SFCRECOMP_UI_MENU_OPEN").is_some() {
+            self.menu_open = true;
+            self.menu_tab = std::env::var("SFCRECOMP_UI_MENU_TAB")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0)
+                .min(4);
+            self.menu_selected = std::env::var("SFCRECOMP_UI_MENU_ROW")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .unwrap_or(0);
+        }
         let mut next_frame = Instant::now() + frame_period;
+        let mut applied_devices = self.port_devices;
+        let mut applied_ws_sprites = self.settings.ws_sprites;
         while !self.quit {
             self.poll_events();
             self.handle_hotkeys();
             snes.bus
                 .ppu
                 .set_widescreen(self.settings.aspect == AspectMode::Widescreen16x9);
+            if applied_devices != self.port_devices {
+                for (port, device) in self.port_devices.iter().enumerate() {
+                    snes.set_port_device(port, *device);
+                }
+                applied_devices = self.port_devices;
+            }
+            if applied_ws_sprites != self.settings.ws_sprites {
+                let mut cfg = snes.bus.ppu.widescreen_config().clone();
+                cfg.sprites = match self.settings.ws_sprites {
+                    1 => WsObj::Unsafe,
+                    2 => WsObj::Clip,
+                    _ => WsObj::Safe,
+                };
+                snes.bus.ppu.set_widescreen_config(cfg);
+                applied_ws_sprites = self.settings.ws_sprites;
+            }
             let kb = if self.menu_open { 0 } else { self.read_keys() };
             let pads = self.poll_gamepads();
             let mut mouse_rel: Option<(i16, i16, u32)> = None;
@@ -1955,6 +2062,18 @@ mod tests {
             pointer_to_framebuffer_rect(612.0, 50.0, 256, 239, &dst),
             (-1, -1)
         );
+    }
+
+    #[test]
+    fn settings_ws_sprites_and_audio_roundtrip() {
+        let raw = "ws_sprites=2\naudio_enabled=0\n";
+        let s = Settings::parse(raw);
+        assert_eq!(s.ws_sprites, 2);
+        assert!(!s.audio_enabled);
+        let s2 = Settings::parse(&s.serialize());
+        assert_eq!(s, s2);
+        assert_eq!(Settings::default().ws_sprites, 0);
+        assert!(Settings::default().audio_enabled);
     }
 
     #[test]

@@ -1,15 +1,20 @@
 //! Interface graphique « option A » : UI immédiate SDL3 en Rust.
 //!
-//! MVP UI-1 : bibliothèque virtualisée (scan récursif, recherche, filtres
-//! région/favoris, tri), panneau détails, page Réglages (réglages globaux
-//! existants), lancement d'un jeu dans la même fenêtre et retour à la
-//! bibliothèque sur Échap. Aucune dépendance nouvelle : on réutilise le
-//! chargeur SDL3 dynamique, la police bitmap et les réglages du frontend.
+//! Bibliothèque virtualisée (scan récursif, recherche, filtres
+//! région/favoris, tri), fiche détails avec lancement de jeu, récompilation C11
+//! en arrière-plan, page Réglages (réglages globaux existants) et retour à la
+//! bibliothèque sur Échap. Aucune dépendance nouvelle : chargeur SDL3
+//! dynamique, police bitmap intégrée (minuscules + accents courants), rendu
+//! vectoriel par rectangles ; les jaquettes sont des illustrations SNES
+//! procédurales (aucune image copyrightée dans le dépôt).
 
 use std::collections::BTreeSet;
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use sfcrecomp_core::Snes;
@@ -17,12 +22,13 @@ use sfcrecomp_core::cartridge::Cartridge;
 use sfcrecomp_core::rom_patch::{apply_patch, discover_patch};
 use sfcrecomp_core::widescreen::{discover_bso, parse_bso};
 
-use super::{Frontend, InputDevice, SDL_EVENT_QUIT};
+use super::{FRect, Frontend, InputDevice, SDL_EVENT_QUIT, glyph_rows};
 
 // Scancodes SDL3 utilisés par la bibliothèque.
 const SC_F: c_int = 9;
 const SC_S: c_int = 22;
 const SC_T: c_int = 23;
+const SC_R: c_int = 21;
 const SC_RETURN: c_int = 40;
 const SC_ESCAPE: c_int = 41;
 const SC_BACKSPACE: c_int = 42;
@@ -65,6 +71,32 @@ struct UiMouseButtonEvent {
     y: f32,
 }
 
+// Palette de l'interface (sombre, proche de la maquette validée).
+const C_BG: (u8, u8, u8) = (13, 17, 24);
+const C_HEADER: (u8, u8, u8) = (17, 21, 30);
+const C_SIDEBAR: (u8, u8, u8) = (15, 19, 27);
+const C_BORDER: (u8, u8, u8) = (31, 38, 51);
+const C_PANEL: (u8, u8, u8) = (19, 24, 35);
+const C_PANEL_BORDER: (u8, u8, u8) = (36, 44, 60);
+const C_CARD: (u8, u8, u8) = (23, 28, 40);
+const C_CARD_HOVER: (u8, u8, u8) = (27, 34, 48);
+const C_MUTED: (u8, u8, u8) = (142, 154, 174);
+const C_DIM: (u8, u8, u8) = (108, 121, 142);
+const C_ACCENT: (u8, u8, u8) = (86, 126, 255);
+const C_GOLD: (u8, u8, u8) = (247, 197, 92);
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TextStyle {
+    sx: f32,
+    sy: f32,
+}
+
+const STYLE_BODY: TextStyle = TextStyle { sx: 2.0, sy: 2.0 };
+const STYLE_HEADING: TextStyle = TextStyle { sx: 2.0, sy: 3.0 };
+const STYLE_SMALL: TextStyle = TextStyle { sx: 1.5, sy: 2.0 };
+
+type PipelineCard = (&'static str, String, &'static str, (u8, u8, u8));
+
 fn fold_ascii(c: char) -> char {
     match c {
         'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'A',
@@ -82,9 +114,49 @@ fn fold_ascii(c: char) -> char {
     }
 }
 
-/// Convertit un texte en ASCII affichable par la police bitmap 5×7.
+/// Convertit un texte en ASCII majuscule affichable par la police bitmap.
 fn ascii_display(s: &str) -> String {
     s.chars().map(fold_ascii).collect()
+}
+
+/// Conserve la casse et les accents courants pris en charge par la police.
+fn display_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            'é' | 'è' | 'ê' | 'à' | 'ç' => out.push(c),
+            '…' => out.push_str("..."),
+            '—' | '–' | '·' => out.push('-'),
+            '’' | '‘' => out.push('\''),
+            '“' | '”' => out.push('"'),
+            '«' => out.push_str("<<"),
+            '»' => out.push_str(">>"),
+            '→' => out.push_str("->"),
+            '←' => out.push_str("<-"),
+            '×' => out.push('x'),
+            'Œ' => out.push_str("OE"),
+            'œ' => out.push_str("oe"),
+            'Æ' => out.push_str("AE"),
+            'æ' => out.push_str("ae"),
+            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => out.push('A'),
+            'Ç' => out.push('C'),
+            'È' | 'É' | 'Ê' | 'Ë' => out.push('E'),
+            'Ì' | 'Í' | 'Î' | 'Ï' => out.push('I'),
+            'Ñ' => out.push('N'),
+            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => out.push('O'),
+            'Ù' | 'Ú' | 'Û' | 'Ü' => out.push('U'),
+            'Ý' | 'Ÿ' => out.push('Y'),
+            'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
+            'í' | 'î' | 'ï' => out.push('i'),
+            'ñ' => out.push('n'),
+            'ó' | 'ô' | 'õ' | 'ö' => out.push('o'),
+            'ú' | 'û' | 'ü' => out.push('u'),
+            'ý' | 'ÿ' => out.push('y'),
+            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
+            _ => out.push('?'),
+        }
+    }
+    out
 }
 
 fn search_key(s: &str) -> String {
@@ -129,10 +201,13 @@ fn region_from_name(name: &str) -> &'static str {
 #[derive(Debug, Clone)]
 struct LibraryEntry {
     path: PathBuf,
+    #[allow(dead_code)]
     name_ascii: String,
+    name_display: String,
     search_key: String,
     region: &'static str,
     size: u64,
+    seed: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -231,6 +306,15 @@ fn walk_roms(dir: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
     }
 }
 
+fn path_seed(path: &Path) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in path.to_string_lossy().as_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 fn scan_library(dirs: &[PathBuf]) -> Vec<LibraryEntry> {
     let mut paths = BTreeSet::new();
     for dir in dirs {
@@ -248,7 +332,9 @@ fn scan_library(dirs: &[PathBuf]) -> Vec<LibraryEntry> {
             let region = region_from_name(&stem);
             Some(LibraryEntry {
                 name_ascii: ascii_display(&stem),
+                name_display: display_text(&stem),
                 search_key: search_key(&stem),
+                seed: path_seed(&path),
                 path,
                 region,
                 size: metadata.len(),
@@ -265,14 +351,27 @@ fn scan_library(dirs: &[PathBuf]) -> Vec<LibraryEntry> {
 
 fn format_size(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
-        format!("{:.1} MO", bytes as f64 / (1024.0 * 1024.0))
+        format!("{:.1} Mo", bytes as f64 / (1024.0 * 1024.0))
     } else if bytes >= 1024 {
-        format!("{} KO", bytes / 1024)
+        format!("{} Ko", bytes / 1024)
     } else {
-        format!("{bytes} O")
+        format!("{bytes} o")
     }
 }
 
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+#[allow(dead_code)]
 fn wrap_title(name: &str, max_chars: usize) -> (String, String) {
     let chars: Vec<char> = name.chars().collect();
     if chars.len() <= max_chars {
@@ -289,21 +388,195 @@ fn wrap_title(name: &str, max_chars: usize) -> (String, String) {
     (l1, l2)
 }
 
+/// Découpe un titre en plusieurs lignes (mots entiers), avec ellipse sur la
+/// dernière ligne si nécessaire.
+fn wrap_words(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
+    let max_chars = max_chars.max(3);
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let push_word = |word: &str, lines: &mut Vec<String>, current: &mut String| {
+        if word.is_empty() {
+            return;
+        }
+        let candidate_len = if current.is_empty() {
+            word.chars().count()
+        } else {
+            current.chars().count() + 1 + word.chars().count()
+        };
+        if candidate_len <= max_chars {
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(word);
+        } else {
+            if !current.is_empty() {
+                lines.push(std::mem::take(current));
+            }
+            if word.chars().count() <= max_chars {
+                *current = word.to_string();
+            } else {
+                // Mot trop long : découpe dure.
+                let mut rest = word;
+                while rest.chars().count() > max_chars {
+                    let cut: String = rest.chars().take(max_chars).collect();
+                    lines.push(cut);
+                    rest = &rest[max_chars..];
+                }
+                *current = rest.to_string();
+            }
+        }
+    };
+    for word in text.split_whitespace() {
+        push_word(word, &mut lines, &mut current);
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.len() > max_lines {
+        lines.truncate(max_lines);
+        if let Some(last) = lines.last_mut() {
+            while last.chars().count() + 3 > max_chars && last.chars().count() > 1 {
+                last.pop();
+            }
+            *last = last.trim_end().to_string();
+            last.push_str("...");
+        }
+    }
+    lines
+}
+
 #[derive(Debug, Default)]
 struct DetailInfo {
     title: String,
+    file_name: String,
     mapping: String,
     region: String,
     checksum: String,
     bso: bool,
+    bso_summary: String,
     patch: String,
+    patch_active: bool,
+    aot_compiled: bool,
     error: Option<String>,
+    seed: u64,
+}
+
+fn bso_width_label(width: u16) -> String {
+    match width {
+        48 => "16:9".to_string(),
+        64 => "2:1".to_string(),
+        96 => "21:9".to_string(),
+        128 => "24:9".to_string(),
+        w if w > 200 => {
+            let ratio = w / 100;
+            let frac = w % 100;
+            if frac == 0 {
+                format!("{ratio}:1")
+            } else {
+                format!("{}.{}:1", ratio, frac / 10)
+            }
+        }
+        w => format!("{w} col."),
+    }
+}
+
+fn bso_summary_from_config(cfg: &sfcrecomp_core::widescreen::WidescreenConfig) -> (bool, String) {
+    use sfcrecomp_core::widescreen::WsMode;
+    match cfg.mode {
+        WsMode::None => (false, "Désactivé".to_string()),
+        WsMode::Mode7 => (true, format!("Mode 7 ({})", bso_width_label(cfg.width))),
+        WsMode::All => (
+            true,
+            format!("Toutes scènes ({})", bso_width_label(cfg.width)),
+        ),
+    }
+}
+
+fn compiled_project_dir(rom: &Path) -> Option<PathBuf> {
+    let config = crate::config_path()?;
+    let base = config.parent()?.join("recompiled");
+    let raw_stem = rom.file_stem().and_then(|s| s.to_str()).unwrap_or("rom");
+    let stem: String = raw_stem
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(40)
+        .collect();
+    let h = path_seed(rom) as u32;
+    Some(base.join(format!("{stem}-{h:08x}")))
+}
+
+fn has_compiled_project(rom: &Path) -> bool {
+    compiled_project_dir(rom)
+        .map(|d| d.join("manifest.json").is_file())
+        .unwrap_or(false)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LibView {
     Library,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Hit {
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    idx: usize,
+}
+
+impl Hit {
+    fn new(x: f32, y: f32, w: f32, h: f32, idx: usize) -> Self {
+        Self {
+            x0: x,
+            y0: y,
+            x1: x + w,
+            y1: y + h,
+            idx,
+        }
+    }
+
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
+    }
+}
+
+#[derive(Debug, Clone)]
+struct RecompileOutcome {
+    library: String,
+    compiler: String,
+}
+
+enum RecompileMsg {
+    Progress(sfcrecomp_recomp::RecompileProgress),
+    Done(Result<RecompileOutcome, String>),
+}
+
+struct RecompileJob {
+    rx: Receiver<RecompileMsg>,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    #[allow(dead_code)]
+    rom: PathBuf,
+    #[allow(dead_code)]
+    name: String,
+    progress: sfcrecomp_recomp::RecompileProgress,
+    logs: Vec<String>,
+    finished: Option<Result<RecompileOutcome, String>>,
+    elapsed: Option<f32>,
+}
+
+impl RecompileJob {
+    fn is_running(&self) -> bool {
+        self.finished.is_none()
+    }
 }
 
 struct LibraryState {
@@ -313,22 +586,42 @@ struct LibraryState {
     selected: usize,
     scroll_row: usize,
     search: String,
+    search_display: String,
+    search_focused: bool,
+    pending_text: String,
     filter: usize, // 0 Tous, 1 USA, 2 Europe, 3 Japon, 4 Autres, 5 Favoris
     sort_by_size: bool,
     view: LibView,
     settings_selected: usize,
     status: String,
+    status_error: bool,
+    status_until: Option<Instant>,
     detail: Option<DetailInfo>,
     detail_for: Option<usize>,
-    hit_cards: Vec<(i32, i32, i32, i32, usize)>,
-    hit_sidebar: Vec<(i32, i32, i32, i32, usize)>,
-    ui_scale: i32,
+    hit_cards: Vec<Hit>,
+    hit_sidebar: Vec<Hit>,
+    hit_play: Option<Hit>,
+    hit_recompile: Option<Hit>,
+    hit_sort: Option<Hit>,
+    hit_search: Option<Hit>,
+    hit_settings_icon: Option<Hit>,
+    hit_settings_rows: Vec<Hit>,
+    ui_k: f32,
+    ui_w: f32,
     grid_cols: usize,
     grid_rows: usize,
     pending_click: Option<(f32, f32)>,
     last_click: Option<(Instant, usize)>,
+    hover: Option<(f32, f32)>,
     prev_keys: u32,
     prev_pad: u16,
+    recompile_job: Option<RecompileJob>,
+    pipeline_open: bool,
+    pipeline_show_logs: bool,
+    hit_pipeline_close: Option<Hit>,
+    hit_pipeline_cancel: Option<Hit>,
+    hit_pipeline_logs: Option<Hit>,
+    frames: u64,
 }
 
 impl LibraryState {
@@ -340,25 +633,51 @@ impl LibraryState {
             selected: 0,
             scroll_row: 0,
             search: String::new(),
+            search_display: String::new(),
+            search_focused: false,
+            pending_text: String::new(),
             filter: 0,
             sort_by_size: false,
             view: LibView::Library,
             settings_selected: 0,
             status: String::new(),
+            status_error: false,
+            status_until: None,
             detail: None,
             detail_for: None,
             hit_cards: Vec::new(),
             hit_sidebar: Vec::new(),
-            ui_scale: 1,
+            hit_play: None,
+            hit_recompile: None,
+            hit_sort: None,
+            hit_search: None,
+            hit_settings_icon: None,
+            hit_settings_rows: Vec::new(),
+            ui_k: 1.0,
+            ui_w: 1312.0,
             grid_cols: 3,
-            grid_rows: 4,
+            grid_rows: 2,
             pending_click: None,
             last_click: None,
+            hover: None,
             prev_keys: 0,
             prev_pad: 0,
+            recompile_job: None,
+            pipeline_open: false,
+            pipeline_show_logs: false,
+            hit_pipeline_close: None,
+            hit_pipeline_cancel: None,
+            hit_pipeline_logs: None,
+            frames: 0,
         };
         st.rebuild();
         st
+    }
+
+    fn set_status(&mut self, msg: impl Into<String>, error: bool) {
+        self.status = msg.into();
+        self.status_error = error;
+        self.status_until = Some(Instant::now() + Duration::from_secs(8));
     }
 
     fn rebuild(&mut self) {
@@ -420,7 +739,848 @@ impl LibraryState {
         }
         counts
     }
+
+    fn is_favorite(&self, path: &Path) -> bool {
+        self.prefs
+            .favorites
+            .contains(&path.to_string_lossy().into_owned())
+    }
 }
+
+// ---------------------------------------------------------------------------
+// Peintre vectoriel immédiat (rectangles, arrondis, dégradés, texte bitmap)
+// ---------------------------------------------------------------------------
+
+struct Ui<'a> {
+    fe: &'a Frontend,
+    k: f32,
+}
+
+fn lerp_color(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
+    let t = t.clamp(0.0, 1.0);
+    (
+        (a.0 as f32 + (b.0 as f32 - a.0 as f32) * t).round() as u8,
+        (a.1 as f32 + (b.1 as f32 - a.1 as f32) * t).round() as u8,
+        (a.2 as f32 + (b.2 as f32 - a.2 as f32) * t).round() as u8,
+    )
+}
+
+fn corner_inset(radius: f32, dist: f32) -> f32 {
+    if radius <= 0.0 || dist >= radius {
+        return 0.0;
+    }
+    let d = radius - dist.max(0.0);
+    radius - (radius * radius - d * d).max(0.0).sqrt()
+}
+
+fn clamp_radii(w: f32, h: f32, r: [f32; 4]) -> [f32; 4] {
+    let max_r = (w.min(h) / 2.0).max(0.0);
+    [
+        r[0].clamp(0.0, max_r),
+        r[1].clamp(0.0, max_r),
+        r[2].clamp(0.0, max_r),
+        r[3].clamp(0.0, max_r),
+    ]
+}
+
+fn rounded_spans(x: f32, y: f32, w: f32, h: f32, r: [f32; 4], out: &mut Vec<FRect>) {
+    let r = clamp_radii(w, h, r);
+    let rows = h.ceil().max(1.0) as i32;
+    for row in 0..rows {
+        let y0 = row as f32;
+        let y1 = ((row + 1) as f32).min(h);
+        if y1 <= y0 {
+            continue;
+        }
+        let cy = (y0 + y1) * 0.5;
+        let il = corner_inset(r[0], cy).max(corner_inset(r[3], h - cy));
+        let ir = corner_inset(r[1], cy).max(corner_inset(r[2], h - cy));
+        let x0 = x + il;
+        let x1 = x + w - ir;
+        if x1 > x0 {
+            out.push(FRect {
+                x: x0,
+                y: y + y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            });
+        }
+    }
+}
+
+fn text_rects(text: &str, x: f32, y: f32, style: TextStyle) -> Vec<FRect> {
+    let mut rects = Vec::new();
+    let mut cx = x;
+    for ch in text.chars() {
+        if ch == ' ' {
+            cx += 4.0 * style.sx;
+            continue;
+        }
+        let rows = glyph_rows(ch);
+        for (ry, row) in rows.iter().enumerate() {
+            for col in 0..5 {
+                if row & (1 << (4 - col)) != 0 {
+                    rects.push(FRect {
+                        x: cx + col as f32 * style.sx,
+                        y: y + ry as f32 * style.sy,
+                        w: style.sx,
+                        h: style.sy,
+                    });
+                }
+            }
+        }
+        cx += 6.0 * style.sx;
+    }
+    rects
+}
+
+fn text_width(text: &str, style: TextStyle) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        w += if ch == ' ' { 4.0 } else { 6.0 } * style.sx;
+    }
+    if w > 0.0 { w - style.sx } else { 0.0 }
+}
+
+impl<'a> Ui<'a> {
+    fn new(fe: &'a Frontend, k: f32) -> Self {
+        Self { fe, k }
+    }
+
+    fn fill_logical(&self, rects: &[FRect], color: (u8, u8, u8), alpha: u8) {
+        if rects.is_empty() {
+            return;
+        }
+        let phys: Vec<FRect> = rects
+            .iter()
+            .filter_map(|r| {
+                let x0 = (r.x * self.k).round();
+                let y0 = (r.y * self.k).round();
+                let x1 = ((r.x + r.w) * self.k).round();
+                let y1 = ((r.y + r.h) * self.k).round();
+                let w = x1 - x0;
+                let h = y1 - y0;
+                if w > 0.0 && h > 0.0 {
+                    Some(FRect { x: x0, y: y0, w, h })
+                } else {
+                    None
+                }
+            })
+            .collect();
+        self.fe
+            .fill_rects_rgba(&phys, color.0, color.1, color.2, alpha, alpha < 255);
+    }
+
+    fn fill(&self, x: f32, y: f32, w: f32, h: f32, color: (u8, u8, u8)) {
+        self.fill_alpha(x, y, w, h, color, 255);
+    }
+
+    fn fill_alpha(&self, x: f32, y: f32, w: f32, h: f32, color: (u8, u8, u8), alpha: u8) {
+        self.fill_logical(&[FRect { x, y, w, h }], color, alpha);
+    }
+
+    fn rounded(&self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], color: (u8, u8, u8)) {
+        let mut spans = Vec::new();
+        rounded_spans(x, y, w, h, radii, &mut spans);
+        self.fill_logical(&spans, color, 255);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rounded_alpha(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        color: (u8, u8, u8),
+        alpha: u8,
+    ) {
+        let mut spans = Vec::new();
+        rounded_spans(x, y, w, h, radii, &mut spans);
+        self.fill_logical(&spans, color, alpha);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rounded_border(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        border_w: f32,
+        border: (u8, u8, u8),
+        fill: (u8, u8, u8),
+    ) {
+        self.rounded(x, y, w, h, radii, border);
+        let r = clamp_radii(w, h, radii);
+        let inner_r = [
+            (r[0] - border_w).max(0.0),
+            (r[1] - border_w).max(0.0),
+            (r[2] - border_w).max(0.0),
+            (r[3] - border_w).max(0.0),
+        ];
+        self.rounded(
+            x + border_w,
+            y + border_w,
+            w - 2.0 * border_w,
+            h - 2.0 * border_w,
+            inner_r,
+            fill,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gradient_v(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        top: (u8, u8, u8),
+        bottom: (u8, u8, u8),
+        steps: usize,
+    ) {
+        let steps = steps.max(1);
+        let r = clamp_radii(w, h, radii);
+        let rows = h.ceil().max(1.0) as i32;
+        let mut buckets: Vec<Vec<FRect>> = (0..steps).map(|_| Vec::new()).collect();
+        for row in 0..rows {
+            let y0 = row as f32;
+            let y1 = ((row + 1) as f32).min(h);
+            if y1 <= y0 {
+                continue;
+            }
+            let cy = (y0 + y1) * 0.5;
+            let il = corner_inset(r[0], cy).max(corner_inset(r[3], h - cy));
+            let ir = corner_inset(r[1], cy).max(corner_inset(r[2], h - cy));
+            let x0 = x + il;
+            let x1 = x + w - ir;
+            if x1 <= x0 {
+                continue;
+            }
+            let t = (cy / h.max(1.0)).clamp(0.0, 0.999);
+            let idx = ((t * steps as f32) as usize).min(steps - 1);
+            buckets[idx].push(FRect {
+                x: x0,
+                y: y + y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            });
+        }
+        for (i, rects) in buckets.iter().enumerate() {
+            if rects.is_empty() {
+                continue;
+            }
+            let t = (i as f32 + 0.5) / steps as f32;
+            self.fill_logical(rects, lerp_color(top, bottom, t), 255);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gradient_h(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radii: [f32; 4],
+        left: (u8, u8, u8),
+        right: (u8, u8, u8),
+        steps: usize,
+    ) {
+        let steps = steps.max(1);
+        let r = clamp_radii(w, h, radii);
+        let cols = w.ceil().max(1.0) as i32;
+        let mut buckets: Vec<Vec<FRect>> = (0..steps).map(|_| Vec::new()).collect();
+        for col in 0..cols {
+            let x0 = col as f32;
+            let x1 = ((col + 1) as f32).min(w);
+            if x1 <= x0 {
+                continue;
+            }
+            let cx = (x0 + x1) * 0.5;
+            let top_inset = corner_inset(r[0], cx).max(corner_inset(r[1], w - cx));
+            let bot_inset = corner_inset(r[3], cx).max(corner_inset(r[2], w - cx));
+            let y0 = y + top_inset;
+            let y1 = y + h - bot_inset;
+            if y1 <= y0 {
+                continue;
+            }
+            let t = (cx / w.max(1.0)).clamp(0.0, 0.999);
+            let idx = ((t * steps as f32) as usize).min(steps - 1);
+            buckets[idx].push(FRect {
+                x: x + x0,
+                y: y0,
+                w: x1 - x0,
+                h: y1 - y0,
+            });
+        }
+        for (i, rects) in buckets.iter().enumerate() {
+            if rects.is_empty() {
+                continue;
+            }
+            let t = (i as f32 + 0.5) / steps as f32;
+            self.fill_logical(rects, lerp_color(left, right, t), 255);
+        }
+    }
+
+    fn circle(&self, cx: f32, cy: f32, r: f32, color: (u8, u8, u8)) {
+        self.rounded(cx - r, cy - r, 2.0 * r, 2.0 * r, [r; 4], color);
+    }
+
+    fn ring(&self, cx: f32, cy: f32, radius: f32, thickness: f32, color: (u8, u8, u8)) {
+        let mut rects = Vec::new();
+        let r_out = radius;
+        let r_in = (radius - thickness).max(0.0);
+        let rows = (r_out * 2.0).ceil() as i32;
+        for row in 0..rows {
+            let dy = row as f32 + 0.5 - r_out;
+            if dy.abs() > r_out {
+                continue;
+            }
+            let xo = (r_out * r_out - dy * dy).max(0.0).sqrt();
+            let y = cy - r_out + row as f32;
+            if dy.abs() < r_in {
+                let xi = (r_in * r_in - dy * dy).max(0.0).sqrt();
+                if xo > xi + 0.05 {
+                    rects.push(FRect {
+                        x: cx - xo,
+                        y,
+                        w: xo - xi,
+                        h: 1.0,
+                    });
+                    rects.push(FRect {
+                        x: cx + xi,
+                        y,
+                        w: xo - xi,
+                        h: 1.0,
+                    });
+                }
+            } else {
+                rects.push(FRect {
+                    x: cx - xo,
+                    y,
+                    w: 2.0 * xo,
+                    h: 1.0,
+                });
+            }
+        }
+        self.fill_logical(&rects, color, 255);
+    }
+
+    fn line(&self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: (u8, u8, u8)) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt();
+        let steps_n = (len / (thickness * 0.5).max(0.75)).ceil().max(1.0) as i32;
+        let half = thickness * 0.5;
+        let mut rects = Vec::with_capacity(steps_n as usize);
+        for i in 0..=steps_n {
+            let t = i as f32 / steps_n as f32;
+            let px = x0 + dx * t;
+            let py = y0 + dy * t;
+            rects.push(FRect {
+                x: px - half,
+                y: py - half,
+                w: thickness,
+                h: thickness,
+            });
+        }
+        self.fill_logical(&rects, color, 255);
+    }
+
+    fn polygon(&self, pts: &[(f32, f32)], color: (u8, u8, u8)) {
+        if pts.len() < 3 {
+            return;
+        }
+        let min_y = pts
+            .iter()
+            .map(|p| p.1)
+            .fold(f32::INFINITY, f32::min)
+            .floor() as i32;
+        let max_y = pts
+            .iter()
+            .map(|p| p.1)
+            .fold(f32::NEG_INFINITY, f32::max)
+            .ceil() as i32;
+        let mut rects = Vec::new();
+        for row in min_y..max_y {
+            let cy = row as f32 + 0.5;
+            let mut xs = Vec::new();
+            for i in 0..pts.len() {
+                let (x1, y1) = pts[i];
+                let (x2, y2) = pts[(i + 1) % pts.len()];
+                if (y1 <= cy && y2 > cy) || (y2 <= cy && y1 > cy) {
+                    let t = (cy - y1) / (y2 - y1);
+                    xs.push(x1 + t * (x2 - x1));
+                }
+            }
+            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let mut i = 0;
+            while i + 1 < xs.len() {
+                let x0 = xs[i];
+                let x1 = xs[i + 1];
+                if x1 > x0 {
+                    rects.push(FRect {
+                        x: x0,
+                        y: row as f32,
+                        w: x1 - x0,
+                        h: 1.0,
+                    });
+                }
+                i += 2;
+            }
+        }
+        self.fill_logical(&rects, color, 255);
+    }
+
+    fn text(&self, x: f32, y: f32, text: &str, style: TextStyle, color: (u8, u8, u8)) -> f32 {
+        let clean = display_text(text);
+        let rects = text_rects(&clean, x, y, style);
+        self.fill_logical(&rects, color, 255);
+        text_width(&clean, style)
+    }
+
+    fn text_center(&self, cx: f32, y: f32, text: &str, style: TextStyle, color: (u8, u8, u8)) {
+        let clean = display_text(text);
+        let w = text_width(&clean, style);
+        self.text(cx - w * 0.5, y, &clean, style, color);
+    }
+
+    fn text_right(&self, right: f32, y: f32, text: &str, style: TextStyle, color: (u8, u8, u8)) {
+        let clean = display_text(text);
+        let w = text_width(&clean, style);
+        self.text(right - w, y, &clean, style, color);
+    }
+
+    fn fit_text(text: &str, style: TextStyle, max_width: f32) -> String {
+        let clean = display_text(text);
+        if text_width(&clean, style) <= max_width {
+            return clean;
+        }
+        let max_chars = ((max_width / (6.0 * style.sx)).floor() as usize).max(4);
+        let mut chars: Vec<char> = clean.chars().collect();
+        if chars.len() > max_chars {
+            chars.truncate(max_chars.saturating_sub(3));
+            chars.push('.');
+            chars.push('.');
+            chars.push('.');
+        }
+        chars.into_iter().collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Icônes et illustrations procédurales
+// ---------------------------------------------------------------------------
+
+fn icon_logo(ui: &Ui, x: f32, y: f32) {
+    ui.gradient_h(
+        x + 9.0,
+        y,
+        15.0,
+        15.0,
+        [3.5; 4],
+        (255, 138, 172),
+        (255, 196, 133),
+        6,
+    );
+    ui.gradient_h(
+        x,
+        y + 8.0,
+        16.0,
+        16.0,
+        [3.5; 4],
+        (108, 208, 255),
+        (108, 118, 255),
+        6,
+    );
+    ui.circle(x + 8.0, y + 16.0, 2.6, (20, 28, 48));
+}
+
+fn icon_search(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    ui.ring(cx, cy, 7.0, 1.8, color);
+    ui.line(cx + 4.6, cy + 4.6, cx + 9.0, cy + 9.0, 2.0, color);
+}
+
+fn icon_gear(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::TAU / 8.0;
+        let (s, c) = a.sin_cos();
+        ui.line(
+            cx + c * 6.0,
+            cy + s * 6.0,
+            cx + c * 9.2,
+            cy + s * 9.2,
+            2.2,
+            color,
+        );
+    }
+    ui.ring(cx, cy, 6.8, 2.0, color);
+}
+
+fn icon_user(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8), bg: (u8, u8, u8)) {
+    ui.ring(cx, cy - 5.0, 4.2, 1.8, color);
+    ui.ring(cx, cy + 8.0, 8.0, 2.0, color);
+    ui.fill(cx - 9.0, cy - 2.0, 18.0, 9.0, bg);
+}
+
+fn icon_grid(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    for (dx, dy) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)] {
+        ui.rounded_border(cx + dx, cy + dy, 6.5, 6.5, [1.8; 4], 1.6, color, C_SIDEBAR);
+    }
+}
+
+fn icon_globe(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    ui.ring(cx, cy, 8.2, 1.6, color);
+    ui.line(cx - 7.4, cy, cx + 7.4, cy, 1.4, color);
+    ui.line(cx, cy - 8.0, cx, cy + 8.0, 1.4, color);
+    ui.line(cx - 4.2, cy - 5.0, cx + 4.2, cy - 5.0, 1.2, color);
+    ui.line(cx - 4.2, cy + 5.0, cx + 4.2, cy + 5.0, 1.2, color);
+}
+
+fn icon_eu(ui: &Ui, cx: f32, cy: f32) {
+    ui.rounded(cx - 10.0, cy - 6.5, 20.0, 13.0, [2.5; 4], (46, 86, 196));
+    for i in 0..5 {
+        let a = i as f32 * std::f32::consts::TAU / 5.0 - std::f32::consts::FRAC_PI_2;
+        let (s, c) = a.sin_cos();
+        ui.circle(cx + c * 4.4, cy + s * 3.2, 1.05, (255, 226, 92));
+    }
+}
+
+fn icon_jp(ui: &Ui, cx: f32, cy: f32) {
+    ui.rounded_border(
+        cx - 10.0,
+        cy - 6.5,
+        20.0,
+        13.0,
+        [2.5; 4],
+        1.4,
+        (200, 208, 220),
+        (240, 243, 248),
+    );
+    ui.circle(cx, cy, 3.4, (224, 72, 78));
+}
+
+fn icon_folder(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    let mut rects = Vec::new();
+    rounded_spans(
+        cx - 9.5,
+        cy - 5.0,
+        8.0,
+        5.0,
+        [2.0, 2.0, 0.0, 0.0],
+        &mut rects,
+    );
+    ui.fill_logical(&rects, color, 255);
+    ui.rounded_border(
+        cx - 10.0,
+        cy - 3.0,
+        20.0,
+        11.5,
+        [2.5; 4],
+        1.7,
+        color,
+        C_SIDEBAR,
+    );
+}
+
+fn star_points(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
+    let mut pts = Vec::with_capacity(10);
+    for i in 0..10 {
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+        let rr = if i % 2 == 0 { r } else { r * 0.46 };
+        pts.push((cx + a.cos() * rr, cy + a.sin() * rr));
+    }
+    pts
+}
+
+fn icon_star(
+    ui: &Ui,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    filled: bool,
+    color: (u8, u8, u8),
+    bg: (u8, u8, u8),
+) {
+    let outer = star_points(cx, cy, r);
+    if filled {
+        ui.polygon(&outer, color);
+    } else {
+        ui.polygon(&outer, color);
+        let inner = star_points(cx, cy, r * 0.66);
+        ui.polygon(&inner, bg);
+    }
+}
+
+fn icon_play(ui: &Ui, cx: f32, cy: f32, size: f32, color: (u8, u8, u8)) {
+    let h = size;
+    let w = size * 0.92;
+    ui.polygon(
+        &[
+            (cx - w * 0.38, cy - h * 0.55),
+            (cx - w * 0.38, cy + h * 0.55),
+            (cx + w * 0.62, cy),
+        ],
+        color,
+    );
+}
+
+fn icon_code(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    let s = 5.2;
+    ui.line(cx - s - 1.0, cy - s, cx - s - 6.0, cy, 1.8, color);
+    ui.line(cx - s - 6.0, cy, cx - s - 1.0, cy + s, 1.8, color);
+    ui.line(cx + 1.5, cy - 6.5, cx - 1.5, cy + 6.5, 1.8, color);
+    ui.line(cx + s + 1.0, cy - s, cx + s + 6.0, cy, 1.8, color);
+    ui.line(cx + s + 6.0, cy, cx + s + 1.0, cy + s, 1.8, color);
+}
+
+fn icon_sort(ui: &Ui, x: f32, cy: f32, color: (u8, u8, u8)) {
+    ui.line(x, cy - 5.0, x + 12.0, cy - 5.0, 1.8, color);
+    ui.line(x, cy - 0.5, x + 9.0, cy - 0.5, 1.8, color);
+    ui.line(x, cy + 4.0, x + 5.5, cy + 4.0, 1.8, color);
+}
+
+fn icon_chevron_down(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    ui.line(cx - 4.0, cy - 2.0, cx, cy + 2.5, 1.8, color);
+    ui.line(cx, cy + 2.5, cx + 4.0, cy - 2.0, 1.8, color);
+}
+
+fn icon_chevron_left(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    ui.line(cx + 2.0, cy - 4.0, cx - 2.5, cy, 1.8, color);
+    ui.line(cx - 2.5, cy, cx + 2.0, cy + 4.0, 1.8, color);
+}
+
+fn icon_chevron_right(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    ui.line(cx - 2.0, cy - 4.0, cx + 2.5, cy, 1.8, color);
+    ui.line(cx + 2.5, cy, cx - 2.0, cy + 4.0, 1.8, color);
+}
+
+fn icon_arrows(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
+    // Flèche haut + flèche bas côte à côte.
+    ui.polygon(
+        &[(cx - 5.0, cy), (cx - 1.5, cy - 4.5), (cx + 2.0, cy)],
+        color,
+    );
+    ui.polygon(
+        &[(cx - 2.0, cy), (cx + 1.5, cy + 4.5), (cx + 5.0, cy)],
+        color,
+    );
+}
+
+fn art_palette(seed: u64) -> [(u8, u8, u8); 5] {
+    const PALETTES: [[(u8, u8, u8); 5]; 8] = [
+        [
+            (56, 104, 190),
+            (168, 208, 248),
+            (52, 138, 76),
+            (240, 218, 96),
+            (22, 32, 54),
+        ],
+        [
+            (244, 146, 64),
+            (252, 218, 134),
+            (116, 56, 110),
+            (255, 236, 170),
+            (48, 22, 54),
+        ],
+        [
+            (24, 122, 152),
+            (126, 224, 224),
+            (26, 78, 110),
+            (250, 214, 86),
+            (12, 34, 52),
+        ],
+        [
+            (86, 58, 162),
+            (196, 152, 250),
+            (40, 44, 108),
+            (252, 160, 208),
+            (24, 18, 48),
+        ],
+        [
+            (108, 160, 52),
+            (212, 238, 144),
+            (40, 92, 52),
+            (250, 232, 122),
+            (18, 42, 28),
+        ],
+        [
+            (190, 64, 72),
+            (250, 168, 150),
+            (84, 32, 56),
+            (250, 226, 140),
+            (42, 16, 32),
+        ],
+        [
+            (32, 88, 204),
+            (120, 200, 255),
+            (24, 52, 132),
+            (255, 190, 80),
+            (12, 24, 62),
+        ],
+        [
+            (54, 150, 120),
+            (188, 240, 200),
+            (38, 82, 86),
+            (248, 202, 98),
+            (16, 36, 42),
+        ],
+    ];
+    let p = &PALETTES[(seed as usize) % PALETTES.len()];
+    *p
+}
+
+fn draw_cartridge(ui: &Ui, cx: f32, cy: f32, w: f32, h: f32, seed: u64) {
+    let palette = art_palette(seed);
+    let x = cx - w * 0.5;
+    let y = cy - h * 0.5;
+    // Ombre portée.
+    ui.rounded_alpha(
+        x - w * 0.04,
+        y + h * 0.06,
+        w * 1.08,
+        h * 1.02,
+        [w * 0.07; 4],
+        (0, 0, 0),
+        70,
+    );
+    // Corps de cartouche SNES stylisé.
+    ui.rounded_border(
+        x,
+        y,
+        w,
+        h,
+        [w * 0.075; 4],
+        (w * 0.012).clamp(1.0, 2.5),
+        (78, 84, 96),
+        (190, 195, 204),
+    );
+    ui.gradient_v(
+        x + w * 0.045,
+        y + h * 0.05,
+        w * 0.91,
+        h * 0.90,
+        [w * 0.05; 4],
+        (226, 229, 234),
+        (166, 171, 181),
+        10,
+    );
+    // Rainures du haut.
+    ui.rounded(
+        x + w * 0.18,
+        y + h * 0.09,
+        w * 0.64,
+        h * 0.10,
+        [2.0; 4],
+        (128, 134, 145),
+    );
+    ui.rounded(
+        x + w * 0.25,
+        y + h * 0.115,
+        w * 0.50,
+        h * 0.035,
+        [1.5; 4],
+        (176, 181, 190),
+    );
+    // Étiquette illustrée (scène procédurale, aucune image tierce).
+    let lx = x + w * 0.16;
+    let ly = y + h * 0.25;
+    let lw = w * 0.68;
+    let lh = h * 0.56;
+    ui.rounded_border(
+        lx,
+        ly,
+        lw,
+        lh,
+        [2.5; 4],
+        (1.5f32).clamp(1.0, 2.0),
+        (58, 63, 74),
+        palette[0],
+    );
+    let ix = lx + 1.5;
+    let iy = ly + 1.5;
+    let iw = lw - 3.0;
+    let ih = lh - 3.0;
+    ui.gradient_v(ix, iy, iw, ih, [1.5; 4], palette[0], palette[1], 8);
+    // Soleil / lune.
+    let sun_x = ix + iw * (0.68 + ((seed >> 8) & 3) as f32 * 0.04);
+    let sun_y = iy + ih * 0.28;
+    ui.circle(sun_x, sun_y, (iw * 0.10).min(ih * 0.16), palette[3]);
+    // Montagnes / relief.
+    let horizon = iy + ih * 0.58;
+    ui.polygon(
+        &[
+            (ix, horizon),
+            (ix + iw * 0.24, iy + ih * 0.34),
+            (ix + iw * 0.42, horizon),
+            (ix + iw * 0.58, iy + ih * 0.30),
+            (ix + iw * 0.80, horizon),
+            (ix + iw, iy + ih * 0.44),
+            (ix + iw, iy + ih),
+            (ix, iy + ih),
+        ],
+        palette[2],
+    );
+    ui.fill(ix, iy + ih * 0.74, iw, ih * 0.26, palette[2]);
+    // Détails façon tuiles/plateformes.
+    let tile = (iw * 0.10).max(3.0);
+    let cols = ((iw - 12.0) / (tile + 2.0)).floor().max(1.0) as usize;
+    let mut bits = seed.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15;
+    for c in 0..cols.min(5) {
+        bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let h_tiles = 1 + (bits >> 40) as usize % 2;
+        let tx = ix + 4.0 + c as f32 * (tile + 2.5);
+        for t in 0..h_tiles {
+            let ty = iy + ih - 4.0 - (t + 1) as f32 * (tile * 0.55 + 1.5);
+            ui.rounded_border(
+                tx,
+                ty,
+                tile,
+                tile * 0.55,
+                [1.0; 4],
+                1.0,
+                palette[4],
+                palette[3],
+            );
+        }
+    }
+    // Petit bandeau HUD en haut de l'étiquette.
+    ui.fill_alpha(ix, iy, iw, ih * 0.14, palette[4], 165);
+    ui.fill(
+        ix + 4.0,
+        iy + ih * 0.05,
+        iw * 0.18,
+        ih * 0.045,
+        (245, 248, 255),
+    );
+    ui.fill(
+        ix + 4.0 + iw * 0.22,
+        iy + ih * 0.05,
+        iw * 0.10,
+        ih * 0.045,
+        (255, 214, 108),
+    );
+    // Reflet supérieur du boîtier.
+    ui.gradient_v(
+        x + w * 0.05,
+        y + h * 0.05,
+        w * 0.90,
+        h * 0.16,
+        [w * 0.05, w * 0.05, 0.0, 0.0],
+        (255, 255, 255),
+        (210, 214, 221),
+        4,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Frontend : outils UI
+// ---------------------------------------------------------------------------
 
 impl Frontend {
     fn ui_start_text(&self) {
@@ -439,50 +1599,6 @@ impl Frontend {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn ui_fill(&self, s: i32, x: i32, y: i32, w: i32, h: i32, rgb: (u8, u8, u8), a: u8) {
-        self.fill_rects_rgba(
-            &[super::FRect {
-                x: (x * s) as f32,
-                y: (y * s) as f32,
-                w: (w * s) as f32,
-                h: (h * s) as f32,
-            }],
-            rgb.0,
-            rgb.1,
-            rgb.2,
-            a,
-            a < 255,
-        );
-    }
-
-    fn ui_text(&self, s: i32, _style: i32, text: &str, x: i32, y: i32, rgb: (u8, u8, u8)) {
-        self.draw_text(&ascii_display(text), x * s, y * s, s, rgb);
-    }
-
-    fn ui_text_small(&self, s: i32, style: i32, text: &str, x: i32, y: i32, rgb: (u8, u8, u8)) {
-        let _ = style;
-        let scale = s.max(1);
-        let x_px = (x * s) as f32;
-        let y_px = (y * s) as f32;
-        let clean = ascii_display(text);
-        let mut rects = Vec::new();
-        super::push_text(&mut rects, &clean, 0, 0, scale);
-        if rects.is_empty() {
-            return;
-        }
-        let mut shifted = Vec::with_capacity(rects.len());
-        for r in rects {
-            shifted.push(super::FRect {
-                x: x_px + r.x,
-                y: y_px + r.y,
-                w: r.w,
-                h: r.h,
-            });
-        }
-        self.fill_rects_rgba(&shifted, rgb.0, rgb.1, rgb.2, 255, false);
-    }
-
     fn ui_window_pixels(&self) -> (i32, i32) {
         let mut w = 0i32;
         let mut h = 0i32;
@@ -492,6 +1608,48 @@ impl Frontend {
         } else {
             let (pw, ph) = super::preset_dims(self.settings.window_preset);
             (pw.max(1), ph.max(1))
+        }
+    }
+
+    fn ui_mouse_logical(&self, k: f32) -> Option<(f32, f32)> {
+        let f = self.sdl.get_mouse_state?;
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        unsafe {
+            let _ = f(&mut x, &mut y);
+        }
+        Some((x / k.max(0.1), y / k.max(0.1)))
+    }
+
+    /// Enregistre le tampon courant en BMP (outil de contrôle visuel :
+    /// `SFCRECOMP_UI_SCREENSHOT=/chemin/ecran.bmp`).
+    pub(super) fn ui_screenshot(&self, path: &Path) -> Result<(), String> {
+        let read = self
+            .sdl
+            .render_read_pixels
+            .ok_or_else(|| "SDL_RenderReadPixels indisponible".to_string())?;
+        let save = self
+            .sdl
+            .save_bmp
+            .ok_or_else(|| "SDL_SaveBMP indisponible".to_string())?;
+        let destroy = self
+            .sdl
+            .destroy_surface
+            .ok_or_else(|| "SDL_DestroySurface indisponible".to_string())?;
+        let c_path = CString::new(path.to_string_lossy().as_bytes())
+            .map_err(|_| "chemin de capture invalide".to_string())?;
+        unsafe {
+            let surface = read(self.renderer, std::ptr::null());
+            if surface.is_null() {
+                return Err(format!("SDL_RenderReadPixels: {}", self.sdl.err()));
+            }
+            let ok = save(surface, c_path.as_ptr());
+            let err = if ok == 0 { Some(self.sdl.err()) } else { None };
+            destroy(surface);
+            match err {
+                Some(e) => Err(format!("SDL_SaveBMP: {e}")),
+                None => Ok(()),
+            }
         }
     }
 
@@ -506,36 +1664,51 @@ impl Frontend {
             return;
         };
         let entry = &state.entries[idx];
+        let file_name = entry
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("?")
+            .to_string();
+        let (bso_active, bso_summary) = match discover_bso(&entry.path) {
+            Some(path) => match fs::read_to_string(&path) {
+                Ok(text) => bso_summary_from_config(&parse_bso(&text).config),
+                Err(_) => (true, "Profil illisible".to_string()),
+            },
+            None => (false, "Non".to_string()),
+        };
+        let (patch_active, patch_summary) = match discover_patch(&entry.path) {
+            Some(m) => {
+                let stem = m
+                    .path
+                    .file_stem()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("patch");
+                (true, format!("{} {}", display_text(stem), m.format))
+            }
+            None => (false, "Aucun".to_string()),
+        };
         let mut detail = DetailInfo {
-            title: entry.name_ascii.clone(),
+            title: entry.name_display.clone(),
+            file_name: display_text(&file_name).to_ascii_uppercase(),
             mapping: "-".to_string(),
             region: match entry.region {
-                "USA" => "USA (NTSC)".to_string(),
-                "EUROPE" => "EUROPE (PAL/NTSC)".to_string(),
-                "JAPON" => "JAPON (NTSC)".to_string(),
-                _ => "AUTRE".to_string(),
+                "USA" => "NTSC".to_string(),
+                "JAPON" => "NTSC".to_string(),
+                "EUROPE" => "PAL".to_string(),
+                _ => "-".to_string(),
             },
             checksum: "-".to_string(),
-            bso: discover_bso(&entry.path).is_some(),
-            patch: discover_patch(&entry.path)
-                .map(|m| {
-                    format!(
-                        "{} ({})",
-                        m.path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("patch"),
-                        m.format
-                    )
-                })
-                .unwrap_or_else(|| "aucun".to_string()),
+            bso: bso_active,
+            bso_summary,
+            patch: patch_summary,
+            patch_active,
+            aot_compiled: has_compiled_project(&entry.path),
             error: None,
+            seed: entry.seed,
         };
         match Cartridge::from_file(&entry.path) {
             Ok(cart) => {
-                if !cart.title.is_empty() {
-                    detail.title = ascii_display(&cart.title);
-                }
                 detail.mapping = cart.mapping.to_string();
                 detail.region = match cart.region {
                     sfcrecomp_core::Region::Ntsc => "NTSC".to_string(),
@@ -554,130 +1727,1016 @@ impl Frontend {
         state.detail = Some(detail);
     }
 
-    fn draw_library(&self, state: &mut LibraryState) {
-        let (ww, wh) = self.ui_window_pixels();
-        let s = ((ww as f32 / 640.0).min(wh as f32 / 360.0))
-            .max(1.0)
-            .round() as i32;
-        state.ui_scale = s;
-        let lw = (ww / s).max(320);
-        let lh = (wh / s).max(180);
-        let bg = (14u8, 17u8, 24u8);
-        let panel = (24u8, 28u8, 39u8);
-        let panel2 = (31u8, 37u8, 52u8);
-        let text = (232u8, 236u8, 243u8);
-        let muted = (156u8, 168u8, 187u8);
-        let accent = (84u8, 145u8, 255u8);
-        let gold = (255u8, 220u8, 90u8);
-        unsafe {
-            let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, super::SDL_BLENDMODE_NONE);
-            let _ = (self.sdl.set_draw_color)(self.renderer, bg.0, bg.1, bg.2, 255);
-            let _ = (self.sdl.render_clear)(self.renderer);
+    fn load_cartridge_for_rom(&self, rom: &Path) -> Result<Cartridge, String> {
+        let data = fs::read(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
+        if let Some(patch) = discover_patch(rom) {
+            let patch_data = fs::read(&patch.path)
+                .map_err(|e| format!("lecture patch {}: {e}", patch.path.display()))?;
+            let patched = apply_patch(&data, &patch_data)
+                .map_err(|e| format!("{} (patch {}) : {e}", rom.display(), patch.path.display()))?;
+            Cartridge::from_bytes(patched.rom)
+                .map_err(|e| format!("{} (après patch): {e}", rom.display()))
+        } else {
+            Cartridge::from_bytes(data).map_err(|e| format!("{}: {e}", rom.display()))
         }
+    }
 
-        // Barre supérieure.
-        self.ui_fill(s, 0, 0, lw, 22, panel, 255);
-        self.ui_text(s, 2, "SFCRecomp", 6, 5, gold);
-        self.ui_text_small(s, 5, "BIBLIOTHEQUE", 62, 5, muted);
-        let total = format!("{} ROMS", state.entries.len());
-        let tw = super::text_width(&ascii_display(&total), s);
-        self.draw_text(&ascii_display(&total), ww - tw - 6 * s, 5 * s, s, muted);
-
-        if state.view == LibView::Settings {
-            self.draw_settings_page(state, s, lw, lh, panel, panel2, text, muted, accent, gold);
-            self.ui_fill(s, 0, lh - 18, lw, 18, panel, 255);
-            self.ui_text_small(
-                s,
-                1,
-                "FLECHES: REGLER  ECHAP/S: RETOUR  F11: PLEIN ECRAN",
-                6,
-                lh - 12,
-                muted,
-            );
+    fn start_recompile_job(&mut self, state: &mut LibraryState) {
+        if state
+            .recompile_job
+            .as_ref()
+            .map(|j| j.is_running())
+            .unwrap_or(false)
+        {
+            state.pipeline_open = true;
             return;
         }
+        let Some(entry) = state.current_entry() else {
+            return;
+        };
+        let rom = entry.path.clone();
+        let display_name = entry.name_display.clone();
+        let cart = match self.load_cartridge_for_rom(&rom) {
+            Ok(c) => c,
+            Err(e) => {
+                state.set_status(format!("Recompilation impossible : {e}"), true);
+                return;
+            }
+        };
+        let Some(out_dir) = compiled_project_dir(&rom) else {
+            state.set_status(
+                "Recompilation impossible : dossier config introuvable",
+                true,
+            );
+            return;
+        };
+        let profile = sfcrecomp_recomp::discover_override_profile(&rom);
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        let rom_for_log = rom.clone();
+        std::thread::spawn(move || {
+            let res = sfcrecomp_recomp::recompile_cart_with_overrides_and_progress(
+                &cart,
+                &out_dir,
+                profile.as_deref(),
+                |p| {
+                    if cancel_thread.load(Ordering::Relaxed) {
+                        return false;
+                    }
+                    let _ = tx.send(RecompileMsg::Progress(p));
+                    true
+                },
+            );
+            let mapped = res.map(|report| RecompileOutcome {
+                library: report.library_path.display().to_string(),
+                compiler: report.compiler,
+            });
+            if cancel_thread.load(Ordering::Relaxed) {
+                let _ = tx.send(RecompileMsg::Done(Err("recompilation annulée".to_string())));
+            } else {
+                let _ = tx.send(RecompileMsg::Done(mapped));
+            }
+            let _ = rom_for_log;
+        });
+        let progress = sfcrecomp_recomp::RecompileProgress {
+            detail: "Préparation de la recompilation…".to_string(),
+            ..Default::default()
+        };
+        state.recompile_job = Some(RecompileJob {
+            rx,
+            cancel,
+            started: Instant::now(),
+            rom,
+            name: display_name,
+            progress,
+            logs: Vec::new(),
+            finished: None,
+            elapsed: None,
+        });
+        state.pipeline_open = true;
+        state.pipeline_show_logs = false;
+        state.status.clear();
+        state.status_until = None;
+    }
 
-        let sb_w = 124i32;
-        let det_w = 190i32;
-        let main_x = sb_w;
-        let main_w = (lw - sb_w - det_w).max(180);
-        let det_x = lw - det_w;
+    fn poll_recompile_job(state: &mut LibraryState) {
+        let mut msgs = Vec::new();
+        let mut disconnected = false;
+        if let Some(job) = state.recompile_job.as_ref() {
+            loop {
+                match job.rx.try_recv() {
+                    Ok(msg) => msgs.push(msg),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        let mut status_update: Option<(String, bool)> = None;
+        let mut close_pipeline = false;
+        let mut cancel_done = false;
+        if let Some(job) = state.recompile_job.as_mut() {
+            for msg in msgs {
+                match msg {
+                    RecompileMsg::Progress(p) => {
+                        if job.logs.last().map(String::as_str) != Some(p.detail.as_str()) {
+                            job.logs.push(p.detail.clone());
+                            if job.logs.len() > 200 {
+                                job.logs.remove(0);
+                            }
+                        }
+                        job.progress = p;
+                    }
+                    RecompileMsg::Done(res) => {
+                        if job.elapsed.is_none() {
+                            job.elapsed = Some(job.started.elapsed().as_secs_f32());
+                        }
+                        if let Ok(out) = &res {
+                            job.progress.percent = 100;
+                            job.progress.step = 4;
+                            job.logs.push(format!(
+                                "Bibliothèque prête : {} (compilateur {})",
+                                out.library, out.compiler
+                            ));
+                            status_update =
+                                Some((format!("Projet C compilé : {}", out.library), false));
+                        } else if let Err(e) = &res {
+                            job.logs.push(format!("Erreur : {e}"));
+                            if e.contains("annulée") {
+                                cancel_done = true;
+                            } else {
+                                status_update = Some((format!("Échec recompilation : {e}"), true));
+                            }
+                        }
+                        job.finished = Some(res);
+                    }
+                }
+            }
+            if disconnected && job.finished.is_none() {
+                job.finished = Some(Err("thread de recompilation interrompu".to_string()));
+                job.elapsed = Some(job.started.elapsed().as_secs_f32());
+                status_update = Some(("Échec recompilation : thread interrompu".to_string(), true));
+            }
+        }
+        if cancel_done {
+            close_pipeline = true;
+            status_update = Some(("Recompilation annulée".to_string(), false));
+        }
+        if close_pipeline {
+            state.recompile_job = None;
+            state.pipeline_open = false;
+        }
+        if status_update.is_some() {
+            state.detail_for = None;
+        }
+        if let Some((msg, err)) = status_update {
+            state.set_status(msg, err);
+        }
+    }
 
-        // Barre latérale.
-        self.ui_fill(s, 0, 22, sb_w, lh - 40, (19, 22, 32), 255);
-        self.ui_text_small(s, 5, "BIBLIOTHEQUE", 6, 30, gold);
+    fn close_or_cancel_pipeline(state: &mut LibraryState) {
+        let running = state
+            .recompile_job
+            .as_ref()
+            .map(|j| j.is_running())
+            .unwrap_or(false);
+        if running {
+            if let Some(job) = state.recompile_job.as_ref() {
+                job.cancel.store(true, Ordering::Relaxed);
+            }
+            state.recompile_job = None;
+            state.pipeline_open = false;
+            state.set_status("Recompilation annulée", false);
+        } else {
+            state.recompile_job = None;
+            state.pipeline_open = false;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Rendu bibliothèque / réglages
+    // -----------------------------------------------------------------------
+
+    fn draw_library(&self, state: &mut LibraryState) {
+        let (ww, wh) = self.ui_window_pixels();
+        let k = (wh as f32 / 734.0).max(0.35);
+        let lw = ww as f32 / k;
+        let lh = wh as f32 / k;
+        state.ui_k = k;
+        state.ui_w = lw;
+        let ui = Ui::new(self, k);
+
+        unsafe {
+            let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, super::SDL_BLENDMODE_NONE);
+            let _ = (self.sdl.set_draw_color)(self.renderer, C_BG.0, C_BG.1, C_BG.2, 255);
+            let _ = (self.sdl.render_clear)(self.renderer);
+        }
+        ui.fill(0.0, 0.0, lw, lh, C_BG);
+
+        let header_h = 75.0;
+        let footer_h = 42.0;
+        let footer_top = lh - footer_h;
+        let sb_w = if lw >= 1180.0 {
+            252.0
+        } else if lw >= 980.0 {
+            210.0
+        } else {
+            184.0
+        };
+        let det_w = if lw >= 1180.0 {
+            320.0
+        } else if lw >= 980.0 {
+            272.0
+        } else {
+            0.0
+        };
+        let main_x = sb_w + 20.0;
+        let det_x = lw - 24.0 - det_w;
+        let main_w = (det_x - 24.0 - main_x).max(220.0);
+
+        self.draw_header(&ui, state, lw, header_h);
+        self.draw_sidebar(&ui, state, sb_w, header_h, footer_top, lw, det_w);
+
+        if state.view == LibView::Settings {
+            self.draw_settings_page(&ui, state, main_x, lw, header_h, footer_top);
+            self.draw_footer(&ui, state, lw, footer_top, lh, true);
+        } else {
+            self.draw_main_grid(
+                &ui, state, main_x, det_x, header_h, footer_top, main_w, det_w,
+            );
+            if det_w > 0.0 {
+                self.draw_details(&ui, state, det_x, det_w, header_h, footer_top);
+            }
+            self.draw_footer(&ui, state, lw, footer_top, lh, false);
+        }
+
+        if !state.status.is_empty() && !state.pipeline_open {
+            self.draw_toast(&ui, state, main_x, det_x, lw, footer_top, det_w);
+        }
+        if state.pipeline_open {
+            self.draw_pipeline_modal(&ui, state);
+        }
+    }
+
+    fn draw_pipeline_modal(&self, ui: &Ui, state: &mut LibraryState) {
+        let (ww, wh) = self.ui_window_pixels();
+        let k = (wh as f32 / 734.0).max(0.35);
+        let lw = ww as f32 / k;
+        let lh = wh as f32 / k;
+        // Fond assombri.
+        ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 132);
+        let panel_w = (lw - 140.0).clamp(700.0, 820.0);
+        let panel_h = 462.0;
+        let px = ((lw - panel_w) * 0.5).max(12.0);
+        let py = ((lh - panel_h) * 0.5).max(16.0);
+        ui.rounded_alpha(
+            px + 3.0,
+            py + 8.0,
+            panel_w,
+            panel_h,
+            [20.0; 4],
+            (0, 0, 0),
+            120,
+        );
+        ui.rounded_border(
+            px,
+            py,
+            panel_w,
+            panel_h,
+            [16.0; 4],
+            1.4,
+            (58, 70, 94),
+            (18, 24, 35),
+        );
+        ui.text(
+            px + 28.0,
+            py + 20.0,
+            "PIPELINE DE RECOMPILATION AOT",
+            STYLE_HEADING,
+            (246, 249, 255),
+        );
+        ui.text(
+            px + 28.0,
+            py + 51.0,
+            "Code source SNES 65816 vers C11 natif",
+            STYLE_SMALL,
+            (132, 146, 168),
+        );
+        let close_cx = px + panel_w - 30.0;
+        let close_cy = py + 30.0;
+        ui.line(
+            close_cx - 5.0,
+            close_cy - 5.0,
+            close_cx + 5.0,
+            close_cy + 5.0,
+            1.8,
+            (158, 172, 194),
+        );
+        ui.line(
+            close_cx + 5.0,
+            close_cy - 5.0,
+            close_cx - 5.0,
+            close_cy + 5.0,
+            1.8,
+            (158, 172, 194),
+        );
+        state.hit_pipeline_close = Some(Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0));
+        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (40, 49, 66));
+
+        let job = state.recompile_job.as_ref();
+        let running = job.map(|j| j.is_running()).unwrap_or(false);
+        let finished_ok = job
+            .and_then(|j| j.finished.as_ref())
+            .map(|r| r.is_ok())
+            .unwrap_or(false);
+        let finished_err = job
+            .and_then(|j| j.finished.as_ref())
+            .map(|r| r.is_err())
+            .unwrap_or(false);
+        let progress = job.map(|j| j.progress.clone()).unwrap_or_default();
+        let percent = if finished_ok {
+            100u8
+        } else {
+            progress.percent.min(100)
+        };
+        let step = if finished_ok { 4u8 } else { progress.step };
+        let elapsed = job
+            .and_then(|j| j.elapsed)
+            .or_else(|| job.map(|j| j.started.elapsed().as_secs_f32()))
+            .unwrap_or(0.0);
+        let blocks = progress.blocks;
+        let instructions = progress.instructions;
+
+        let left_x = px + 28.0;
+        let left_w = panel_w * 0.54;
+        let (status_text, status_color) = if !running && job.is_none() {
+            ("Prêt à recompiler".to_string(), (226, 234, 246))
+        } else if finished_ok {
+            ("Recompilation terminée (100%)".to_string(), (132, 224, 172))
+        } else if finished_err {
+            ("Échec de la recompilation".to_string(), (244, 132, 124))
+        } else {
+            (
+                format!("Compilation en cours... ({percent}%)"),
+                (238, 243, 251),
+            )
+        };
+        ui.text(left_x, py + 98.0, &status_text, STYLE_BODY, status_color);
+        let bar_x = left_x;
+        let bar_y = py + 124.0;
+        let bar_w = left_w;
+        ui.rounded(bar_x, bar_y, bar_w, 8.0, [4.0; 4], (34, 42, 58));
+        if percent > 0 {
+            let fill_w = (bar_w * percent as f32 / 100.0).max(6.0).min(bar_w);
+            ui.gradient_h(
+                bar_x,
+                bar_y,
+                fill_w,
+                8.0,
+                [4.0; 4],
+                (108, 116, 255),
+                (78, 190, 244),
+                10,
+            );
+        }
+        let detail_line = if running {
+            format!(
+                "{} ({percent}%) - {}",
+                progress.detail,
+                progress_step_detail(step)
+            )
+        } else if finished_ok {
+            format!("{} ({percent}%) - {:.1} s", progress.detail, elapsed)
+        } else if let Some(Err(e)) = job.and_then(|j| j.finished.as_ref()) {
+            format!("{} ({percent}%) - {e}", progress.detail)
+        } else {
+            "Sélectionnez Recompiler (C11) pour lancer le pipeline.".to_string()
+        };
+        let fitted = Ui::fit_text(&detail_line, STYLE_SMALL, left_w);
+        ui.text(left_x, py + 142.0, &fitted, STYLE_SMALL, (128, 142, 164));
+
+        let area_y = py + 172.0;
+        let area_h = panel_h - 172.0 - 68.0;
+        if state.pipeline_show_logs {
+            ui.rounded_border(
+                left_x,
+                area_y,
+                left_w,
+                area_h,
+                [10.0; 4],
+                1.0,
+                (39, 47, 64),
+                (13, 18, 28),
+            );
+            ui.text(
+                left_x + 12.0,
+                area_y + 9.0,
+                "LOGS",
+                STYLE_SMALL,
+                (128, 162, 255),
+            );
+            let lines: Vec<String> = job
+                .map(|j| j.logs.iter().rev().take(13).rev().cloned().collect())
+                .unwrap_or_default();
+            if lines.is_empty() {
+                ui.text(
+                    left_x + 12.0,
+                    area_y + 30.0,
+                    "Aucun log pour l'instant.",
+                    STYLE_SMALL,
+                    (116, 129, 150),
+                );
+            } else {
+                let max_w = left_w - 24.0;
+                for (i, line) in lines.iter().enumerate() {
+                    let fit = Ui::fit_text(line, STYLE_SMALL, max_w);
+                    ui.text(
+                        left_x + 12.0,
+                        area_y + 28.0 + i as f32 * 17.0,
+                        &fit,
+                        STYLE_SMALL,
+                        (190, 203, 222),
+                    );
+                }
+            }
+        } else {
+            let step_labels = [
+                if blocks > 0 {
+                    format!("Analyse CFG 65816 ({} blocs de base)", format_count(blocks))
+                } else {
+                    "Analyse CFG 65816".to_string()
+                },
+                "Génération C11 par banque (LoROM / HiROM)".to_string(),
+                format!(
+                    "Compilation C -O2 ({})",
+                    if cfg!(target_os = "windows") {
+                        "sfc_game.dll"
+                    } else if cfg!(target_os = "macos") {
+                        "libsfc_game.dylib"
+                    } else {
+                        "libsfc_game.so"
+                    }
+                ),
+                "Liaison et vérification de la bibliothèque".to_string(),
+                "Chargement dynamique (dlopen)".to_string(),
+            ];
+            for (i, label) in step_labels.iter().enumerate() {
+                let y = area_y + i as f32 * 31.0;
+                let is_done =
+                    finished_ok || (step > i as u8) || (finished_err && progress.step > i as u8);
+                let is_active = running && step == i as u8;
+                let icon_cx = left_x + 8.0;
+                let icon_cy = y + 6.0;
+                if is_done {
+                    ui.line(
+                        icon_cx - 4.0,
+                        icon_cy,
+                        icon_cx - 1.0,
+                        icon_cy + 3.5,
+                        1.8,
+                        (110, 220, 158),
+                    );
+                    ui.line(
+                        icon_cx - 1.0,
+                        icon_cy + 3.5,
+                        icon_cx + 5.0,
+                        icon_cy - 3.5,
+                        1.8,
+                        (110, 220, 158),
+                    );
+                } else if is_active {
+                    ui.ring(icon_cx, icon_cy, 5.0, 1.7, (126, 160, 255));
+                } else {
+                    ui.rounded_border(
+                        icon_cx - 4.5,
+                        icon_cy - 4.5,
+                        9.0,
+                        9.0,
+                        [2.0; 4],
+                        1.4,
+                        (86, 99, 122),
+                        (24, 30, 42),
+                    );
+                }
+                let fit = Ui::fit_text(label, STYLE_SMALL, left_w - 26.0);
+                ui.text(
+                    left_x + 20.0,
+                    y,
+                    &fit,
+                    STYLE_SMALL,
+                    if is_done {
+                        (214, 224, 238)
+                    } else if is_active {
+                        (242, 246, 255)
+                    } else {
+                        (140, 153, 174)
+                    },
+                );
+                if is_active && step == 2 {
+                    ui.text(
+                        left_x + 20.0,
+                        y + 15.0,
+                        "Compilation des modules natifs...",
+                        STYLE_SMALL,
+                        (112, 126, 148),
+                    );
+                }
+            }
+        }
+
+        // Colonne droite : télémétrie + aperçu de code.
+        let right_x = px + panel_w - 28.0 - 280.0;
+        let card_w = 134.0;
+        let card_h = 68.0;
+        let cards: [PipelineCard; 4] = [
+            (
+                "Blocs C11",
+                if blocks > 0 {
+                    format_count(blocks)
+                } else {
+                    "—".to_string()
+                },
+                "traduits",
+                (126, 222, 166),
+            ),
+            (
+                "Instructions",
+                if instructions > 0 {
+                    format_count(instructions)
+                } else {
+                    "—".to_string()
+                },
+                "C11",
+                (128, 164, 255),
+            ),
+            (
+                "Temps écoulé",
+                format!("{elapsed:.1} s"),
+                if running { "en cours" } else { "total" },
+                (150, 164, 186),
+            ),
+            (
+                "Optimisations",
+                "C11 -O2".to_string(),
+                "ABI v3",
+                (150, 164, 186),
+            ),
+        ];
+        for (i, (title, value, sub, sub_color)) in cards.iter().enumerate() {
+            let cx = right_x + (i % 2) as f32 * (card_w + 12.0);
+            let cy = py + 98.0 + (i / 2) as f32 * (card_h + 10.0);
+            ui.rounded_border(
+                cx,
+                cy,
+                card_w,
+                card_h,
+                [10.0; 4],
+                1.0,
+                (43, 51, 68),
+                (27, 33, 47),
+            );
+            ui.text(cx + 11.0, cy + 8.0, title, STYLE_SMALL, (130, 143, 164));
+            let value_fit = Ui::fit_text(value, STYLE_BODY, card_w - 22.0);
+            ui.text(
+                cx + 11.0,
+                cy + 24.0,
+                &value_fit,
+                STYLE_BODY,
+                (242, 246, 253),
+            );
+            ui.text(cx + 11.0, cy + 49.0, sub, STYLE_SMALL, *sub_color);
+        }
+        let code_x = right_x;
+        let code_y = py + 98.0 + 2.0 * (card_h + 10.0) + 2.0;
+        let code_w = card_w * 2.0 + 12.0;
+        let code_h = area_y + area_h - code_y;
+        ui.rounded_border(
+            code_x,
+            code_y,
+            code_w,
+            code_h,
+            [10.0; 4],
+            1.0,
+            (39, 47, 64),
+            (13, 18, 28),
+        );
+        let code_lines = [
+            ("static void sfc_blk_80_8000(", (150, 198, 255)),
+            ("    SfcCpuState *cpu,", (200, 214, 232)),
+            ("    SfcRuntimeApi *rt) {", (200, 214, 232)),
+            ("    sfc_exec_readop(cpu, rt,", (200, 214, 232)),
+            ("        SFC_OP_LDA,", (200, 214, 232)),
+            ("        SFC_MODE_IMM);", (200, 214, 232)),
+            ("}", (200, 214, 232)),
+        ];
+        for (i, (line, color)) in code_lines.iter().enumerate() {
+            let fit = Ui::fit_text(line, STYLE_SMALL, code_w - 20.0);
+            ui.text(
+                code_x + 10.0,
+                code_y + 10.0 + i as f32 * 16.0,
+                &fit,
+                STYLE_SMALL,
+                *color,
+            );
+        }
+
+        // Pied : séparateur + boutons.
+        let footer_y = py + panel_h - 58.0;
+        ui.fill(px + 20.0, footer_y, panel_w - 40.0, 1.0, (40, 49, 66));
+        let btn_y = footer_y + 13.0;
+        let logs_label = if state.pipeline_show_logs {
+            "Masquer les logs"
+        } else {
+            "Voir les logs"
+        };
+        let logs_w = text_width(&display_text(logs_label), STYLE_SMALL) + 28.0;
+        let logs_x = px + panel_w - 26.0 - logs_w;
+        ui.rounded_border(
+            logs_x,
+            btn_y,
+            logs_w,
+            32.0,
+            [8.0; 4],
+            1.1,
+            (56, 67, 88),
+            (32, 39, 54),
+        );
+        ui.text_center(
+            logs_x + logs_w * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            logs_label,
+            STYLE_SMALL,
+            (224, 231, 243),
+        );
+        state.hit_pipeline_logs = Some(Hit::new(logs_x, btn_y, logs_w, 32.0, 0));
+        let cancel_label = if running { "Annuler" } else { "Fermer" };
+        let cancel_w = text_width(&display_text(cancel_label), STYLE_SMALL) + 28.0;
+        let cancel_x = logs_x - 10.0 - cancel_w;
+        ui.rounded_border(
+            cancel_x,
+            btn_y,
+            cancel_w,
+            32.0,
+            [8.0; 4],
+            1.1,
+            (56, 67, 88),
+            (32, 39, 54),
+        );
+        ui.text_center(
+            cancel_x + cancel_w * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            cancel_label,
+            STYLE_SMALL,
+            (224, 231, 243),
+        );
+        state.hit_pipeline_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
+    }
+
+    fn draw_header(&self, ui: &Ui, state: &mut LibraryState, lw: f32, header_h: f32) {
+        ui.fill(0.0, 0.0, lw, header_h, C_HEADER);
+        ui.fill(0.0, header_h - 1.0, lw, 1.0, C_BORDER);
+        icon_logo(ui, 24.0, 23.0);
+        ui.text(64.0, 25.0, "sfcrecomp", STYLE_HEADING, (240, 244, 252));
+        ui.fill(194.0, 22.0, 1.0, 30.0, (45, 53, 70));
+        if lw >= 1040.0 {
+            ui.text(212.0, 25.0, "Bibliothèque", STYLE_HEADING, (238, 242, 250));
+        }
+
+        let count_text = format!("{} ROMS", format_count(state.entries.len()));
+        let pill_text_w = text_width(&display_text(&count_text), STYLE_BODY);
+        let pill_w = pill_text_w + 32.0;
+        let pill_h = 30.0;
+        let pill_x = lw - 108.0 - pill_w;
+        let pill_y = (header_h - pill_h) * 0.5;
+        ui.rounded(pill_x, pill_y, pill_w, pill_h, [15.0; 4], (31, 37, 51));
+        ui.text(
+            pill_x + 16.0,
+            pill_y + (pill_h - STYLE_BODY.sy * 7.0) * 0.5,
+            &count_text,
+            STYLE_BODY,
+            (230, 236, 246),
+        );
+
+        let gear_cx = lw - 34.0;
+        let user_cx = lw - 78.0;
+        let icon_cy = header_h * 0.5;
+        icon_user(ui, user_cx, icon_cy, (160, 171, 190), C_HEADER);
+        icon_gear(ui, gear_cx, icon_cy, (160, 171, 190));
+        state.hit_settings_icon = Some(Hit::new(gear_cx - 15.0, icon_cy - 15.0, 30.0, 30.0, 0));
+
+        // Barre de recherche.
+        let search_y = 16.0;
+        let search_h = 43.0;
+        let search_right = pill_x - 30.0;
+        let search_w = (lw * 0.335)
+            .clamp(240.0, 460.0)
+            .min(search_right - 420.0)
+            .max(200.0);
+        let search_x = (search_right - search_w).max(420.0);
+        let hovered = state
+            .hover
+            .map(|(hx, hy)| {
+                hx >= search_x
+                    && hx < search_x + search_w
+                    && hy >= search_y
+                    && hy < search_y + search_h
+            })
+            .unwrap_or(false);
+        let border_col = if state.search_focused {
+            C_ACCENT
+        } else if hovered {
+            (58, 72, 98)
+        } else {
+            (42, 51, 68)
+        };
+        ui.rounded_border(
+            search_x,
+            search_y,
+            search_w,
+            search_h,
+            [10.0; 4],
+            1.3,
+            border_col,
+            (21, 27, 39),
+        );
+        icon_search(
+            ui,
+            search_x + 22.0,
+            search_y + search_h * 0.5,
+            if state.search_focused {
+                (196, 208, 228)
+            } else {
+                (126, 140, 164)
+            },
+        );
+        let text_x = search_x + 42.0;
+        let text_max_w = search_w - 58.0;
+        let text_y = search_y + (search_h - STYLE_BODY.sy * 7.0) * 0.5;
+        let shown = if state.search_display.is_empty() {
+            if state.search.is_empty() {
+                format!(
+                    "Rechercher parmi {} ROMs...",
+                    format_count(state.entries.len())
+                )
+            } else {
+                state.search.clone()
+            }
+        } else {
+            state.search_display.clone()
+        };
+        let fitted = Ui::fit_text(&shown, STYLE_BODY, text_max_w);
+        let show_placeholder = state.search.is_empty();
+        let color = if show_placeholder {
+            (118, 131, 154)
+        } else {
+            (238, 243, 251)
+        };
+        let tw = ui.text(text_x, text_y, &fitted, STYLE_BODY, color);
+        if state.search_focused {
+            let blink_on = (state.frames / 24) % 2 == 0;
+            if blink_on || !state.search.is_empty() {
+                ui.fill(
+                    text_x + tw + 2.0,
+                    text_y,
+                    1.6,
+                    STYLE_BODY.sy * 7.0,
+                    (140, 170, 255),
+                );
+            }
+        }
+        state.hit_search = Some(Hit::new(search_x, search_y, search_w, search_h, 0));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_sidebar(
+        &self,
+        ui: &Ui,
+        state: &mut LibraryState,
+        sb_w: f32,
+        header_h: f32,
+        footer_top: f32,
+        lw: f32,
+        _det_w: f32,
+    ) {
+        ui.fill(0.0, header_h, sb_w, footer_top - header_h, C_SIDEBAR);
+        ui.fill(
+            sb_w - 1.0,
+            header_h,
+            1.0,
+            footer_top - header_h,
+            (24, 30, 41),
+        );
+
         let counts = state.region_counts();
-        let filters: [(&str, usize); 6] = [
-            ("TOUS", state.entries.len()),
-            ("USA", counts[0]),
-            ("EUROPE", counts[1]),
-            ("JAPON", counts[2]),
-            ("AUTRES", counts[3]),
-            ("FAVORIS", state.prefs.favorites.len()),
+        let fav_count = state
+            .entries
+            .iter()
+            .filter(|e| state.is_favorite(&e.path))
+            .count();
+        let items: [(&str, &str, String); 6] = [
+            ("Tous", "grid", format_count(state.entries.len())),
+            ("USA", "globe", format_count(counts[0])),
+            ("Europe", "eu", format_count(counts[1])),
+            ("Japon", "jp", format_count(counts[2])),
+            ("Autres", "folder", format_count(counts[3])),
+            ("Favoris", "star", format_count(fav_count)),
         ];
         state.hit_sidebar.clear();
-        let mut y = 42;
-        for (i, (label, count)) in filters.iter().enumerate() {
-            let selected = state.filter == i;
+        let item_x = 12.0;
+        let item_w = sb_w - 24.0;
+        let item_h = 42.0;
+        let step = 50.0;
+        let icon_cx = item_x + 26.0;
+        let label_x = item_x + 48.0;
+        let mut y = 97.0;
+        for (i, (label, icon, count)) in items.iter().enumerate() {
+            let selected = state.view == LibView::Library && state.filter == i;
+            let hovered = state
+                .hover
+                .map(|(hx, hy)| hx >= item_x && hx < item_x + item_w && hy >= y && hy < y + item_h)
+                .unwrap_or(false);
             if selected {
-                self.ui_fill(s, 4, y - 2, sb_w - 8, 12, (44, 76, 130), 255);
+                ui.gradient_h(
+                    item_x,
+                    y,
+                    item_w,
+                    item_h,
+                    [12.0; 4],
+                    (78, 124, 247),
+                    (113, 98, 244),
+                    10,
+                );
+            } else if hovered {
+                ui.rounded(item_x, y, item_w, item_h, [12.0; 4], (24, 30, 43));
             }
-            self.ui_text_small(s, 1, label, 9, y, if selected { gold } else { text });
-            let c = format!("{count}");
-            let cw_virtual = c.chars().count() as i32 * 6;
-            self.ui_text_small(
-                s,
-                1,
-                &c,
-                sb_w - 8 - cw_virtual,
-                y,
-                if selected { gold } else { muted },
+            let fg = if selected {
+                (255, 255, 255)
+            } else {
+                (190, 199, 214)
+            };
+            let count_color = if selected {
+                (206, 218, 255)
+            } else {
+                (124, 137, 158)
+            };
+            let cy = y + item_h * 0.5;
+            match *icon {
+                "grid" => icon_grid(ui, icon_cx, cy, fg),
+                "globe" => icon_globe(ui, icon_cx, cy, fg),
+                "eu" => icon_eu(ui, icon_cx, cy),
+                "jp" => icon_jp(ui, icon_cx, cy),
+                "folder" => icon_folder(ui, icon_cx, cy, fg),
+                "star" => icon_star(ui, icon_cx, cy, 8.2, false, fg, C_SIDEBAR),
+                _ => {}
+            }
+            let text_y = y + (item_h - STYLE_BODY.sy * 7.0) * 0.5;
+            ui.text(label_x, text_y, label, STYLE_BODY, fg);
+            ui.text_right(
+                item_x + item_w - 14.0,
+                text_y,
+                count,
+                STYLE_BODY,
+                count_color,
             );
-            state.hit_sidebar.push((4, y - 2, sb_w - 4, y + 12, i));
-            y += 15;
+            state
+                .hit_sidebar
+                .push(Hit::new(item_x, y, item_w, item_h, i));
+            y += step;
         }
-        y += 6;
-        self.ui_text_small(s, 5, "OUTILS", 6, y, gold);
-        y += 12;
-        let settings_sel = false;
-        self.ui_text_small(
-            s,
-            1,
-            "REGLAGES (S)",
-            9,
-            y,
-            if settings_sel { gold } else { text },
+        // Divider + réglages.
+        let div_y = y + 4.0;
+        ui.fill(item_x + 8.0, div_y, item_w - 16.0, 1.0, (36, 44, 58));
+        let settings_y = div_y + 14.0;
+        let settings_selected = state.view == LibView::Settings;
+        let hovered = state
+            .hover
+            .map(|(hx, hy)| {
+                hx >= item_x && hx < item_x + item_w && hy >= settings_y && hy < settings_y + item_h
+            })
+            .unwrap_or(false);
+        if settings_selected {
+            ui.gradient_h(
+                item_x,
+                settings_y,
+                item_w,
+                item_h,
+                [12.0; 4],
+                (76, 120, 242),
+                (108, 94, 238),
+                10,
+            );
+        } else if hovered {
+            ui.rounded(item_x, settings_y, item_w, item_h, [12.0; 4], (24, 30, 43));
+        }
+        let fg = if settings_selected {
+            (255, 255, 255)
+        } else {
+            (190, 199, 214)
+        };
+        icon_gear(ui, icon_cx, settings_y + item_h * 0.5, fg);
+        let text_y = settings_y + (item_h - STYLE_BODY.sy * 7.0) * 0.5;
+        ui.text(label_x, text_y, "Réglages", STYLE_BODY, fg);
+        ui.text_right(
+            item_x + item_w - 14.0,
+            text_y,
+            "S",
+            STYLE_BODY,
+            if settings_selected {
+                (206, 218, 255)
+            } else {
+                (124, 137, 158)
+            },
         );
-        let _ = settings_sel;
+        state
+            .hit_sidebar
+            .push(Hit::new(item_x, settings_y, item_w, item_h, 6));
+        let _ = lw;
+    }
 
-        // Recherche et tri.
-        let search_box = if state.search.is_empty() {
-            "RECHERCHE: TAPEZ POUR FILTRER...".to_string()
-        } else {
-            format!("RECHERCHE: {}_", state.search.to_ascii_uppercase())
-        };
-        self.ui_fill(s, main_x + 4, 26, main_w - 8, 15, panel2, 255);
-        self.ui_text_small(
-            s,
-            1,
-            &search_box,
-            main_x + 9,
-            30,
-            if state.search.is_empty() { muted } else { gold },
+    #[allow(clippy::too_many_arguments)]
+    fn draw_main_grid(
+        &self,
+        ui: &Ui,
+        state: &mut LibraryState,
+        main_x: f32,
+        det_x: f32,
+        header_h: f32,
+        footer_top: f32,
+        main_w: f32,
+        _det_w: f32,
+    ) {
+        let _ = header_h;
+        let filter_titles = ["TOUS", "USA", "EUROPE", "JAPON", "AUTRES", "FAVORIS"];
+        let title = filter_titles[state.filter.min(5)];
+        let title_y = 107.0;
+        let tw = ui.text(main_x, title_y, title, STYLE_HEADING, (240, 244, 252));
+        ui.text(
+            main_x + tw + 16.0,
+            title_y + 7.0,
+            &format!("{} ROMS", format_count(state.filtered.len())),
+            STYLE_BODY,
+            (142, 154, 174),
         );
+
+        // Tri (pilule cliquable).
         let sort_label = if state.sort_by_size {
-            "TRI: TAILLE (T)"
+            "Tri : Taille (T)"
         } else {
-            "TRI: A-Z (T)"
+            "Tri : A-Z (T)"
         };
-        // Grille.
-        let grid_top = 46i32;
-        let grid_h = lh - 18 - grid_top;
-        let gap = 4i32;
-        let cols = ((main_w - gap) / 108).max(1) as usize;
-        let card_w = ((main_w - gap * (cols as i32 + 1)) / cols as i32).max(72);
-        let card_h = 58i32;
-        let rows = ((grid_h - gap) / (card_h + gap)).max(1) as usize;
+        let sort_clean = display_text(sort_label);
+        let sort_w = text_width(&sort_clean, STYLE_SMALL) + 52.0;
+        let sort_h = 34.0;
+        let sort_x = det_x - 24.0 - sort_w;
+        let sort_y = 101.0;
+        let sort_hover = state
+            .hover
+            .map(|(hx, hy)| {
+                hx >= sort_x && hx < sort_x + sort_w && hy >= sort_y && hy < sort_y + sort_h
+            })
+            .unwrap_or(false);
+        ui.rounded_border(
+            sort_x,
+            sort_y,
+            sort_w,
+            sort_h,
+            [9.0; 4],
+            1.2,
+            if sort_hover {
+                (72, 88, 120)
+            } else {
+                (45, 54, 72)
+            },
+            (25, 31, 44),
+        );
+        icon_sort(ui, sort_x + 14.0, sort_y + sort_h * 0.5, (168, 179, 198));
+        ui.text(
+            sort_x + 34.0,
+            sort_y + (sort_h - STYLE_SMALL.sy * 7.0) * 0.5,
+            &sort_clean,
+            STYLE_SMALL,
+            (205, 214, 230),
+        );
+        icon_chevron_down(
+            ui,
+            sort_x + sort_w - 16.0,
+            sort_y + sort_h * 0.5,
+            (150, 163, 184),
+        );
+        state.hit_sort = Some(Hit::new(sort_x, sort_y, sort_w, sort_h, 0));
+
+        // Grille virtualisée.
+        let grid_top = 160.0;
+        let gap = 16.0;
+        let card_h = 250.0;
+        let min_card = 188.0;
+        let cols = (((main_w + gap) / (min_card + gap)).floor() as usize).clamp(1, 4);
+        let card_w = (main_w - gap * (cols as f32 - 1.0)) / cols as f32;
+        let grid_h = footer_top - grid_top - 16.0;
+        let rows = (((grid_h + gap) / (card_h + gap)).floor() as usize).max(1);
         state.grid_cols = cols;
         state.grid_rows = rows;
         let sel_row = state.selected / cols;
@@ -687,230 +2746,838 @@ impl Frontend {
             state.scroll_row = sel_row + 1 - rows;
         }
         state.hit_cards.clear();
-        let title_chars = ((card_w - 8) / 6).max(4) as usize;
         let start = state.scroll_row * cols;
         let end = (start + rows * cols).min(state.filtered.len());
+
         for pos in start..end {
             let grid_pos = pos - start;
             let col = grid_pos % cols;
             let row = grid_pos / cols;
-            let x = main_x + gap + col as i32 * (card_w + gap);
-            let cy = grid_top + gap + row as i32 * (card_h + gap);
+            let x = main_x + col as f32 * (card_w + gap);
+            let y = grid_top + row as f32 * (card_h + gap);
             let entry = &state.entries[state.filtered[pos]];
             let selected = pos == state.selected;
+            let hovered = state
+                .hover
+                .map(|(hx, hy)| hx >= x && hx < x + card_w && hy >= y && hy < y + card_h)
+                .unwrap_or(false);
+
             if selected {
-                self.ui_fill(s, x - 1, cy - 1, card_w + 2, card_h + 2, accent, 255);
-            }
-            self.ui_fill(
-                s,
-                x,
-                cy,
-                card_w,
-                card_h,
-                if selected { (34, 49, 82) } else { panel },
-                255,
-            );
-            let (l1, l2) = wrap_title(&entry.name_ascii, title_chars);
-            self.ui_text(s, 2, &l1, x + 4, cy + 6, if selected { gold } else { text });
-            if !l2.is_empty() {
-                self.ui_text(
-                    s,
-                    2,
-                    &l2,
-                    x + 4,
-                    cy + 19,
-                    if selected { gold } else { text },
+                ui.rounded_alpha(
+                    x - 4.0,
+                    y - 4.0,
+                    card_w + 8.0,
+                    card_h + 8.0,
+                    [18.0; 4],
+                    C_ACCENT,
+                    42,
+                );
+                ui.rounded_alpha(
+                    x - 2.0,
+                    y - 2.0,
+                    card_w + 4.0,
+                    card_h + 4.0,
+                    [16.0; 4],
+                    C_ACCENT,
+                    85,
                 );
             }
-            let meta = format!("{}  {}", entry.region, format_size(entry.size));
-            let meta: String = meta.chars().take(title_chars).collect();
-            self.ui_text_small(s, 1, &meta, x + 4, cy + card_h - 12, muted);
-            if state
-                .prefs
-                .favorites
-                .contains(&entry.path.to_string_lossy().into_owned())
-            {
-                self.ui_text_small(s, 1, "*", x + card_w - 9, cy + 4, gold);
+            let border = if selected {
+                (104, 135, 255)
+            } else if hovered {
+                (58, 72, 98)
+            } else {
+                (36, 44, 60)
+            };
+            let bg = if selected {
+                (25, 32, 50)
+            } else if hovered {
+                C_CARD_HOVER
+            } else {
+                C_CARD
+            };
+            ui.rounded_border(
+                x,
+                y,
+                card_w,
+                card_h,
+                [14.0; 4],
+                if selected { 2.0 } else { 1.2 },
+                border,
+                bg,
+            );
+
+            // Zone illustration.
+            let art_h = 158.0;
+            let art_x = x + 2.0;
+            let art_y = y + 2.0;
+            let art_w = card_w - 4.0;
+            ui.gradient_v(
+                art_x,
+                art_y,
+                art_w,
+                art_h,
+                [12.0, 12.0, 0.0, 0.0],
+                (34, 42, 60),
+                (21, 26, 38),
+                10,
+            );
+            ui.rounded_alpha(
+                art_x + art_w * 0.24,
+                art_y + art_h * 0.12,
+                art_w * 0.52,
+                art_h * 0.76,
+                [art_w * 0.26; 4],
+                (94, 112, 150),
+                32,
+            );
+            ui.rounded_alpha(
+                art_x + art_w * 0.31,
+                art_y + art_h * 0.20,
+                art_w * 0.38,
+                art_h * 0.58,
+                [art_w * 0.19; 4],
+                (140, 162, 204),
+                28,
+            );
+            let cw = art_w * 0.64;
+            let ch = cw * 0.82;
+            draw_cartridge(
+                ui,
+                art_x + art_w * 0.5,
+                art_y + art_h * 0.51,
+                cw,
+                ch,
+                entry.seed,
+            );
+            if state.is_favorite(&entry.path) {
+                icon_star(
+                    ui,
+                    x + card_w - 20.0,
+                    y + 20.0,
+                    7.5,
+                    true,
+                    C_GOLD,
+                    (34, 42, 60),
+                );
             }
-            state.hit_cards.push((x, cy, x + card_w, cy + card_h, pos));
+
+            // Titre (2 lignes max).
+            let title_x = x + 14.0;
+            let title_y = y + art_h + 12.0;
+            let max_chars = (((card_w - 28.0) / (6.0 * STYLE_BODY.sx)).floor() as usize).max(4);
+            let lines = wrap_words(&entry.name_display, max_chars, 2);
+            for (i, line) in lines.iter().enumerate() {
+                ui.text(
+                    title_x,
+                    title_y + i as f32 * 19.0,
+                    line,
+                    STYLE_BODY,
+                    if selected {
+                        (248, 250, 255)
+                    } else {
+                        (226, 232, 242)
+                    },
+                );
+            }
+
+            // Badges (C11 / BSO pour les ROMs équipées, sinon région) + taille.
+            let badge_y = y + card_h - 16.0 - 22.0;
+            let compiled = has_compiled_project(&entry.path);
+            let bso_present = discover_bso(&entry.path).is_some();
+            if compiled || bso_present {
+                let mut bx = title_x;
+                if compiled {
+                    bx += draw_badge(ui, bx, badge_y, "C11", (22, 62, 48), (126, 224, 168)) + 5.0;
+                }
+                if bso_present {
+                    let _ = draw_badge(ui, bx, badge_y, "BSO 16:9", (20, 56, 62), (94, 222, 224));
+                }
+            } else {
+                draw_badge(
+                    ui,
+                    title_x,
+                    badge_y,
+                    entry.region,
+                    (40, 47, 62),
+                    (178, 190, 210),
+                );
+            }
+            ui.text_right(
+                x + card_w - 14.0,
+                badge_y + (22.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                &format_size(entry.size),
+                STYLE_SMALL,
+                (150, 162, 182),
+            );
+            state.hit_cards.push(Hit::new(x, y, card_w, card_h, pos));
         }
+
         if state.filtered.is_empty() {
-            self.ui_text(
-                s,
-                2,
-                "AUCUNE ROM — AJOUTEZ UN DOSSIER: SFCRecomp library /chemin/roms",
-                main_x + 10,
-                grid_top + 24,
-                muted,
+            let msg = if state.entries.is_empty() {
+                "Aucune ROM — ajoutez un dossier : sfcrecomp library /chemin/roms"
+            } else {
+                "Aucune ROM ne correspond aux filtres"
+            };
+            ui.rounded_border(
+                main_x + 8.0,
+                grid_top + 16.0,
+                main_w - 16.0,
+                120.0,
+                [14.0; 4],
+                1.2,
+                C_PANEL_BORDER,
+                C_PANEL,
+            );
+            ui.text_center(
+                main_x + main_w * 0.5,
+                grid_top + 56.0,
+                msg,
+                STYLE_BODY,
+                C_MUTED,
+            );
+            ui.text_center(
+                main_x + main_w * 0.5,
+                grid_top + 82.0,
+                "Tapez votre recherche ou changez de filtre avec Tab.",
+                STYLE_SMALL,
+                C_DIM,
             );
         }
-        // Barre de défilement indicative.
+
+        // Barre de défilement fine.
         if state.filtered.len() > rows * cols {
             let total_rows = state.filtered.len().div_ceil(cols);
-            let track_h = grid_h - 8;
-            let thumb_h = ((rows as f32 / total_rows as f32) * track_h as f32).max(10.0) as i32;
-            let max_scroll = total_rows.saturating_sub(rows).max(1);
-            let thumb_y = grid_top
-                + 4
-                + ((state.scroll_row as f32 / max_scroll as f32) * (track_h - thumb_h) as f32)
-                    as i32;
-            self.ui_fill(
-                s,
-                main_x + main_w - 4,
-                grid_top + 4,
-                3,
-                track_h,
-                panel2,
-                255,
-            );
-            self.ui_fill(s, main_x + main_w - 4, thumb_y, 3, thumb_h, accent, 255);
+            let track_x = main_x + main_w + 6.0;
+            let track_y = grid_top;
+            let track_h = grid_h;
+            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (28, 34, 48));
+            let thumb_h = ((rows as f32 / total_rows as f32) * track_h).max(28.0);
+            let max_scroll = total_rows.saturating_sub(rows).max(1) as f32;
+            let thumb_y = track_y
+                + (state.scroll_row as f32 / max_scroll).clamp(0.0, 1.0) * (track_h - thumb_h);
+            ui.rounded(track_x, thumb_y, 4.0, thumb_h, [2.0; 4], C_ACCENT);
         }
-        self.ui_text_small(s, 1, sort_label, main_x + 4, lh - 50, muted);
-        if !state.status.is_empty() {
-            let msg: String = ascii_display(&state.status)
-                .chars()
-                .take(((main_w - 16) / 6).max(8) as usize)
-                .collect();
-            self.ui_text_small(s, 1, &msg, main_x + 4, lh - 36, (255, 130, 120));
-        }
+    }
 
-        // Panneau détails.
-        self.ui_fill(s, det_x, 22, det_w, lh - 40, (19, 22, 32), 255);
-        self.ui_text_small(s, 5, "DETAILS", det_x + 8, 30, gold);
-        if let Some(d) = &state.detail {
-            let max_chars = ((det_w - 16) / 6).max(8) as usize;
-            let (t1, t2) = wrap_title(&d.title, max_chars);
-            self.ui_text(s, 2, &t1, det_x + 8, 44, text);
-            if !t2.is_empty() {
-                self.ui_text(s, 2, &t2, det_x + 8, 57, text);
-            }
-            let mut ly = 78;
-            let lines = [
-                format!("MAPPING: {}", d.mapping),
-                format!("REGION : {}", d.region),
-                format!(
-                    "TAILLE : {}",
-                    state
-                        .current_entry()
-                        .map(|e| format_size(e.size))
-                        .unwrap_or_default()
-                ),
-                format!("CHECK  : {}", d.checksum),
-                format!("B.S.O  : {}", if d.bso { "OUI" } else { "NON" }),
-                format!("PATCH  : {}", d.patch),
-            ];
-            for line in lines {
-                let short: String = line
-                    .chars()
-                    .take(((det_w - 16) / 6).max(8) as usize)
-                    .collect();
-                self.ui_text_small(s, 1, &short, det_x + 8, ly, muted);
-                ly += 12;
-            }
-            if let Some(err) = &d.error {
-                self.ui_text_small(s, 1, "ERREUR ROM", det_x + 8, ly + 4, (255, 130, 120));
-                let short: String = ascii_display(err).chars().take(25).collect();
-                self.ui_text_small(s, 1, &short, det_x + 8, ly + 16, (255, 130, 120));
-            }
-            if let Some(e) = state.current_entry() {
-                let path_str = ascii_display(&e.path.to_string_lossy());
-                let tail: String = path_str
-                    .chars()
-                    .rev()
-                    .take(25)
-                    .collect::<String>()
-                    .chars()
-                    .rev()
-                    .collect();
-                self.ui_text_small(s, 1, &tail, det_x + 8, lh - 42, muted);
-            }
-        } else {
-            self.ui_text_small(s, 1, "AUCUNE SELECTION", det_x + 8, 46, muted);
-        }
+    #[allow(clippy::too_many_arguments)]
+    fn draw_details(
+        &self,
+        ui: &Ui,
+        state: &mut LibraryState,
+        det_x: f32,
+        det_w: f32,
+        header_h: f32,
+        footer_top: f32,
+    ) {
+        let _ = header_h;
+        let x = det_x;
+        let y = 97.0;
+        let w = det_w;
+        let h = footer_top - y - 16.0;
+        ui.rounded_alpha(x + 2.0, y + 4.0, w, h, [16.0; 4], (0, 0, 0), 70);
+        ui.rounded_border(x, y, w, h, [16.0; 4], 1.2, C_PANEL_BORDER, C_PANEL);
 
-        // Pied de page.
-        self.ui_fill(s, 0, lh - 18, lw, 18, panel, 255);
-        self.ui_text_small(
-            s,
-            1,
-            "FLECHES: CHOISIR  ENTREE: JOUER  TAB: FILTRE  F: FAVORI  T: TRI  S: REGLAGES  ECHAP: QUITTER",
-            6,
-            lh - 12,
-            muted,
+        let preview_h = 178.0;
+        ui.gradient_v(
+            x + 1.5,
+            y + 1.5,
+            w - 3.0,
+            preview_h,
+            [15.0, 15.0, 0.0, 0.0],
+            (40, 48, 66),
+            (22, 27, 39),
+            12,
         );
+        ui.rounded_alpha(
+            x + w * 0.5 - 85.0,
+            y + 18.0,
+            170.0,
+            preview_h - 28.0,
+            [85.0; 4],
+            (112, 132, 172),
+            28,
+        );
+        ui.rounded_alpha(
+            x + w * 0.5 - 58.0,
+            y + 30.0,
+            116.0,
+            preview_h - 48.0,
+            [58.0; 4],
+            (160, 180, 220),
+            24,
+        );
+        let seed = state
+            .detail
+            .as_ref()
+            .map(|d| d.seed)
+            .or_else(|| state.current_entry().map(|e| e.seed))
+            .unwrap_or(1);
+        let cw = w * 0.47;
+        let ch = cw * 0.84;
+        draw_cartridge(ui, x + w * 0.5, y + 92.0, cw, ch, seed);
+
+        let Some(detail) = state.detail.as_ref() else {
+            ui.text_center(
+                x + w * 0.5,
+                y + preview_h + 48.0,
+                "Aucune sélection",
+                STYLE_BODY,
+                C_MUTED,
+            );
+            return;
+        };
+
+        // Titre + nom de fichier.
+        let title_x = x + 20.0;
+        let title_y = y + preview_h + 17.0;
+        let max_chars = (((w - 40.0) / (6.0 * STYLE_HEADING.sx)).floor() as usize).max(4);
+        let lines = wrap_words(&detail.title, max_chars, 2);
+        for (i, line) in lines.iter().enumerate() {
+            ui.text(
+                title_x,
+                title_y + i as f32 * 25.0,
+                line,
+                STYLE_HEADING,
+                (246, 249, 255),
+            );
+        }
+        let filename_y = title_y + lines.len() as f32 * 25.0 + 3.0;
+        let file_fit = Ui::fit_text(&detail.file_name, STYLE_SMALL, w - 40.0);
+        ui.text(title_x, filename_y, &file_fit, STYLE_SMALL, (120, 133, 156));
+
+        // Boutons (calculés depuis le bas du panneau).
+        let secondary_y = y + h - 16.0 - 44.0;
+        let primary_y = secondary_y - 10.0 - 44.0;
+
+        // Encart d'informations.
+        let info_y = filename_y + 24.0;
+        let info_h = (primary_y - 14.0 - info_y).max(120.0);
+        ui.rounded_border(
+            title_x,
+            info_y,
+            w - 40.0,
+            info_h,
+            [12.0; 4],
+            1.0,
+            (43, 52, 69),
+            (26, 32, 46),
+        );
+        let row_h = ((info_h - 10.0) / 7.0).max(19.0);
+        let label_x = title_x + 14.0;
+        let value_right = x + w - 20.0 - 14.0;
+        let size_text = state
+            .current_entry()
+            .map(|e| format_size(e.size))
+            .unwrap_or_else(|| "-".to_string());
+        let rows: [(&str, String); 7] = [
+            ("Mapping", detail.mapping.clone()),
+            ("Région", detail.region.clone()),
+            ("Taille", size_text),
+            ("Checksum", detail.checksum.clone()),
+            ("BSO Widescreen", detail.bso_summary.clone()),
+            ("Patch", detail.patch.clone()),
+            (
+                "Statut AOT",
+                if detail.aot_compiled {
+                    "Compilé (ABI v3)".to_string()
+                } else {
+                    "Non compilé".to_string()
+                },
+            ),
+        ];
+        for (i, (label, value)) in rows.iter().enumerate() {
+            let row_y = info_y + 5.0 + i as f32 * row_h;
+            let text_y = row_y + (row_h - STYLE_SMALL.sy * 7.0) * 0.5;
+            ui.text(label_x, text_y, label, STYLE_SMALL, (130, 143, 164));
+            let pill_y = row_y + (row_h - 20.0) * 0.5;
+            match *label {
+                "Mapping" => {
+                    draw_badge_right(
+                        ui,
+                        value_right,
+                        pill_y,
+                        value.to_uppercase().as_str(),
+                        (43, 51, 67),
+                        (206, 216, 232),
+                    );
+                }
+                "Checksum" => {
+                    if value == "invalide" {
+                        draw_badge_right(
+                            ui,
+                            value_right,
+                            pill_y,
+                            "Invalide",
+                            (74, 53, 30),
+                            (248, 186, 98),
+                        );
+                    } else if value == "valide" {
+                        draw_badge_right(
+                            ui,
+                            value_right,
+                            pill_y,
+                            "Valide",
+                            (24, 60, 46),
+                            (126, 222, 166),
+                        );
+                    } else {
+                        ui.text_right(value_right - 4.0, text_y, "-", STYLE_BODY, (160, 172, 192));
+                    }
+                }
+                "BSO Widescreen" => {
+                    if detail.bso {
+                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        draw_badge_right(
+                            ui,
+                            value_right,
+                            pill_y,
+                            &fit,
+                            (20, 56, 62),
+                            (94, 222, 224),
+                        );
+                    } else {
+                        ui.text_right(
+                            value_right - 4.0,
+                            text_y,
+                            "Non",
+                            STYLE_BODY,
+                            (222, 230, 242),
+                        );
+                    }
+                }
+                "Patch" => {
+                    if detail.patch_active {
+                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        draw_badge_right(
+                            ui,
+                            value_right,
+                            pill_y,
+                            &fit,
+                            (50, 35, 82),
+                            (194, 162, 255),
+                        );
+                    } else {
+                        ui.text_right(
+                            value_right - 4.0,
+                            text_y,
+                            "Aucun",
+                            STYLE_BODY,
+                            (222, 230, 242),
+                        );
+                    }
+                }
+                "Statut AOT" => {
+                    if detail.aot_compiled {
+                        draw_badge_right(
+                            ui,
+                            value_right,
+                            pill_y,
+                            "Compilé (ABI v3)",
+                            (24, 60, 46),
+                            (126, 222, 166),
+                        );
+                    } else {
+                        ui.text_right(
+                            value_right - 4.0,
+                            text_y,
+                            "Non compilé",
+                            STYLE_SMALL,
+                            (140, 153, 174),
+                        );
+                    }
+                }
+                _ => {
+                    ui.text_right(
+                        value_right - 4.0,
+                        text_y,
+                        value,
+                        STYLE_BODY,
+                        (230, 236, 246),
+                    );
+                }
+            }
+        }
+        if let Some(err) = &detail.error {
+            let short = Ui::fit_text(&format!("Erreur ROM : {err}"), STYLE_SMALL, w - 40.0);
+            ui.fill(
+                title_x + 1.0,
+                info_y + info_h - 16.0,
+                w - 42.0,
+                15.0,
+                (26, 32, 46),
+            );
+            ui.text(
+                title_x + 6.0,
+                info_y + info_h - 15.0,
+                &short,
+                STYLE_SMALL,
+                (246, 138, 130),
+            );
+        }
+
+        // Bouton principal : Jouer.
+        let btn_x = x + 16.0;
+        let btn_w = w - 32.0;
+        let play_hover = state
+            .hit_play
+            .map(|h| {
+                state
+                    .hover
+                    .map(|(hx, hy)| h.contains(hx, hy))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        if play_hover {
+            ui.gradient_h(
+                btn_x,
+                primary_y,
+                btn_w,
+                44.0,
+                [11.0; 4],
+                (102, 146, 255),
+                (132, 120, 255),
+                12,
+            );
+        } else {
+            ui.gradient_h(
+                btn_x,
+                primary_y,
+                btn_w,
+                44.0,
+                [11.0; 4],
+                (78, 126, 252),
+                (110, 101, 246),
+                12,
+            );
+        }
+        let play_label = "Jouer (Entrée)";
+        let play_label_w = text_width(&display_text(play_label), STYLE_HEADING);
+        let content_w = 16.0 + 10.0 + play_label_w;
+        let content_x = btn_x + (btn_w - content_w) * 0.5;
+        let btn_cy = primary_y + 22.0;
+        icon_play(ui, content_x + 8.0, btn_cy + 1.0, 16.0, (255, 255, 255));
+        ui.text(
+            content_x + 26.0,
+            primary_y + (44.0 - STYLE_HEADING.sy * 7.0) * 0.5,
+            play_label,
+            STYLE_HEADING,
+            (255, 255, 255),
+        );
+        state.hit_play = Some(Hit::new(btn_x, primary_y, btn_w, 44.0, 0));
+
+        // Bouton secondaire : Recompiler (C11).
+        let recompiling = state
+            .recompile_job
+            .as_ref()
+            .map(|j| j.is_running())
+            .unwrap_or(false);
+        let recomp_hover = state
+            .hit_recompile
+            .map(|h| {
+                state
+                    .hover
+                    .map(|(hx, hy)| h.contains(hx, hy))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
+        ui.rounded_border(
+            btn_x,
+            secondary_y,
+            btn_w,
+            44.0,
+            [11.0; 4],
+            1.2,
+            if recomp_hover {
+                (82, 98, 132)
+            } else {
+                (56, 67, 88)
+            },
+            if recomp_hover {
+                (40, 48, 66)
+            } else {
+                (33, 40, 55)
+            },
+        );
+        let recomp_label = if recompiling {
+            let dots = ((state.frames / 15) % 4) as usize;
+            format!("Recompilation{}", ".".repeat(dots))
+        } else {
+            "Recompiler (C11)".to_string()
+        };
+        let recomp_label_w = text_width(&display_text(&recomp_label), STYLE_HEADING);
+        let recomp_content_w = 18.0 + 10.0 + recomp_label_w;
+        let recomp_x = btn_x + (btn_w - recomp_content_w) * 0.5;
+        icon_code(ui, recomp_x + 9.0, secondary_y + 22.0, (224, 231, 243));
+        ui.text(
+            recomp_x + 30.0,
+            secondary_y + (44.0 - STYLE_HEADING.sy * 7.0) * 0.5,
+            &recomp_label,
+            STYLE_HEADING,
+            (230, 236, 246),
+        );
+        state.hit_recompile = Some(Hit::new(btn_x, secondary_y, btn_w, 44.0, 0));
     }
 
     #[allow(clippy::too_many_arguments)]
     fn draw_settings_page(
         &self,
+        ui: &Ui,
         state: &mut LibraryState,
-        s: i32,
-        lw: i32,
-        lh: i32,
-        panel: (u8, u8, u8),
-        panel2: (u8, u8, u8),
-        text: (u8, u8, u8),
-        muted: (u8, u8, u8),
-        accent: (u8, u8, u8),
-        gold: (u8, u8, u8),
+        main_x: f32,
+        lw: f32,
+        header_h: f32,
+        footer_top: f32,
     ) {
-        let (iw, ih) = super::preset_dims(self.settings.internal_res);
-        let (int_label, _, _) =
+        let _ = header_h;
+        let x = main_x;
+        let y = 97.0;
+        let w = lw - main_x - 24.0;
+        let h = footer_top - y - 16.0;
+        ui.rounded_alpha(x + 2.0, y + 4.0, w, h, [16.0; 4], (0, 0, 0), 70);
+        ui.rounded_border(x, y, w, h, [16.0; 4], 1.2, C_PANEL_BORDER, C_PANEL);
+        ui.text(
+            x + 28.0,
+            y + 22.0,
+            "Réglages",
+            STYLE_HEADING,
+            (246, 249, 255),
+        );
+        ui.text(
+            x + 28.0,
+            y + 54.0,
+            "Réglages vidéo globaux appliqués à tous les jeux.",
+            STYLE_SMALL,
+            (136, 149, 170),
+        );
+        let (iw, ih, int_label) =
             super::RES_PRESETS[self.settings.internal_res.min(super::RES_PRESETS.len() - 1)];
         let (ww, wh) = super::preset_dims(self.settings.window_preset);
+        let aspect = match self.settings.aspect {
+            super::AspectMode::Widescreen16x9 => "16:9",
+            super::AspectMode::Classic4x3 => "4:3",
+            super::AspectMode::Native => "Natif",
+        };
+        let filter = match self.settings.filter {
+            super::FilterMode::Nearest => "Nearest",
+            super::FilterMode::Linear => "Linéaire",
+            super::FilterMode::Scanlines => "Scanlines",
+        };
         let items: [(&str, String); 6] = [
-            ("RESOLUTION INTERNE", format!("{} {}X{}", int_label, iw, ih)),
-            ("FILTRE", self.settings.filter.label().to_string()),
-            ("ASPECT", self.settings.aspect.label().to_string()),
-            ("TAILLE FENETRE", format!("{}X{}", ww, wh)),
+            ("Résolution interne", format!("{int_label}  {iw}x{ih}")),
+            ("Filtre d'image", filter.to_string()),
+            ("Aspect", aspect.to_string()),
+            ("Taille de fenêtre", format!("{ww}x{wh}")),
             (
-                "PLEIN ECRAN",
+                "Plein écran",
                 if self.settings.fullscreen {
-                    "OUI"
+                    "Oui".to_string()
                 } else {
-                    "NON"
-                }
-                .to_string(),
+                    "Non".to_string()
+                },
             ),
             (
-                "AFFICHER IPS",
-                if self.settings.show_ips { "OUI" } else { "NON" }.to_string(),
+                "Afficher IPS",
+                if self.settings.show_ips {
+                    "Oui".to_string()
+                } else {
+                    "Non".to_string()
+                },
             ),
         ];
-        let pw = 360i32.min(lw - 20);
-        let ph = 220i32.min(lh - 20);
-        let px = (lw - pw) / 2;
-        let py = (lh - ph) / 2;
-        self.ui_fill(s, px - 1, py - 1, pw + 2, ph + 2, accent, 180);
-        self.ui_fill(s, px, py, pw, ph, panel, 245);
-        self.ui_text(s, 2, "REGLAGES", px + 12, py + 10, gold);
-        let mut y = py + 34;
-        for (i, (label, val)) in items.iter().enumerate() {
+        let rows_x = x + 24.0;
+        let rows_w = w - 48.0;
+        let row_h = 58.0;
+        let gap = 12.0;
+        let mut row_y = y + 88.0;
+        state.hit_settings_rows.clear();
+        for (i, (label, value)) in items.iter().enumerate() {
             let selected = i == state.settings_selected;
-            if selected {
-                self.ui_fill(s, px + 6, y - 3, pw - 12, 15, (44, 76, 130), 220);
-            }
-            self.ui_text_small(s, 1, label, px + 12, y, if selected { gold } else { text });
-            let vw_px = super::text_width(&ascii_display(val), s);
-            self.draw_text(
-                &ascii_display(val),
-                (px + pw) * s - vw_px - 12 * s,
-                y * s,
-                s,
-                if selected { gold } else { accent },
+            let hovered = state
+                .hover
+                .map(|(hx, hy)| {
+                    hx >= rows_x && hx < rows_x + rows_w && hy >= row_y && hy < row_y + row_h
+                })
+                .unwrap_or(false);
+            let (bg, border) = if selected {
+                ((27, 40, 71), (96, 126, 246))
+            } else if hovered {
+                ((28, 35, 51), (58, 72, 98))
+            } else {
+                ((25, 31, 45), (42, 51, 68))
+            };
+            ui.rounded_border(
+                rows_x,
+                row_y,
+                rows_w,
+                row_h,
+                [12.0; 4],
+                if selected { 1.8 } else { 1.1 },
+                border,
+                bg,
             );
-            y += 24;
+            if selected {
+                ui.rounded(
+                    rows_x + 10.0,
+                    row_y + 14.0,
+                    4.0,
+                    row_h - 28.0,
+                    [2.0; 4],
+                    C_ACCENT,
+                );
+            }
+            let text_y = row_y + (row_h - STYLE_BODY.sy * 7.0) * 0.5;
+            ui.text(
+                rows_x + 26.0,
+                text_y,
+                label,
+                STYLE_BODY,
+                if selected {
+                    (248, 250, 255)
+                } else {
+                    (214, 222, 236)
+                },
+            );
+            let value_color = if selected {
+                (170, 195, 255)
+            } else {
+                (144, 158, 182)
+            };
+            ui.text_right(
+                rows_x + rows_w - 54.0,
+                text_y,
+                value,
+                STYLE_BODY,
+                value_color,
+            );
+            let cy = row_y + row_h * 0.5;
+            icon_chevron_left(ui, rows_x + rows_w - 30.0, cy, value_color);
+            icon_chevron_right(ui, rows_x + rows_w - 14.0, cy, value_color);
+            state
+                .hit_settings_rows
+                .push(Hit::new(rows_x, row_y, rows_w, row_h, i));
+            row_y += row_h + gap;
         }
-        self.ui_text_small(
-            s,
-            1,
-            "FLECHES HAUT/BAS: CHOISIR  GAUCHE/DROITE: REGLER",
-            px + 12,
-            py + ph - 24,
-            muted,
+        ui.text(
+            x + 28.0,
+            y + h - 30.0,
+            "Flèches : choisir et modifier — Échap : retour à la bibliothèque",
+            STYLE_SMALL,
+            (112, 125, 147),
         );
-        let _ = panel2;
     }
+
+    fn draw_footer(
+        &self,
+        ui: &Ui,
+        _state: &mut LibraryState,
+        lw: f32,
+        footer_top: f32,
+        lh: f32,
+        settings: bool,
+    ) {
+        ui.fill(0.0, footer_top, lw, lh - footer_top, C_HEADER);
+        ui.fill(0.0, footer_top, lw, 1.0, C_BORDER);
+        let hints: &[(&str, &str)] = if settings {
+            &[
+                ("arrows", "Choisir"),
+                ("lr", "Modifier"),
+                ("Echap", "Retour"),
+                ("F11", "Plein écran"),
+            ]
+        } else {
+            &[
+                ("arrows", "Choisir"),
+                ("Entrée", "Jouer"),
+                ("Tab", "Filtre"),
+                ("F", "Favori"),
+                ("T", "Tri"),
+                ("S", "Réglages"),
+                ("Echap", "Quitter"),
+            ]
+        };
+        let key_y = footer_top + 9.0;
+        let key_h = 24.0;
+        let label_y = footer_top + (lh - footer_top - STYLE_BODY.sy * 7.0) * 0.5;
+        let mut x = 16.0;
+        for (key, label) in hints {
+            if x > lw - 40.0 {
+                break;
+            }
+            let key_w = if *key == "arrows" || *key == "lr" {
+                32.0
+            } else {
+                text_width(&display_text(key), STYLE_SMALL) + 16.0
+            };
+            ui.rounded_border(
+                x,
+                key_y,
+                key_w,
+                key_h,
+                [6.0; 4],
+                1.0,
+                (55, 66, 86),
+                (35, 42, 57),
+            );
+            if *key == "arrows" {
+                icon_arrows(ui, x + key_w * 0.5, key_y + key_h * 0.5, (204, 214, 231));
+            } else if *key == "lr" {
+                icon_chevron_left(ui, x + 11.0, key_y + key_h * 0.5, (204, 214, 231));
+                icon_chevron_right(ui, x + key_w - 11.0, key_y + key_h * 0.5, (204, 214, 231));
+            } else {
+                ui.text_center(
+                    x + key_w * 0.5,
+                    key_y + (key_h - STYLE_SMALL.sy * 7.0) * 0.5,
+                    key,
+                    STYLE_SMALL,
+                    (208, 218, 234),
+                );
+            }
+            x += key_w + 8.0;
+            x += ui.text(x, label_y, label, STYLE_BODY, (176, 188, 208)) + 20.0;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_toast(
+        &self,
+        ui: &Ui,
+        state: &LibraryState,
+        main_x: f32,
+        det_x: f32,
+        lw: f32,
+        footer_top: f32,
+        det_w: f32,
+    ) {
+        let max_w = if det_w > 0.0 {
+            det_x - 24.0 - main_x
+        } else {
+            lw - main_x - 24.0
+        };
+        let text = Ui::fit_text(&state.status, STYLE_SMALL, max_w - 32.0);
+        let tw = text_width(&text, STYLE_SMALL);
+        let w = (tw + 32.0).min(max_w);
+        let x = main_x + (max_w - w) * 0.5;
+        let y = footer_top - 18.0 - 32.0;
+        let border = if state.status_error {
+            (225, 116, 108)
+        } else {
+            (96, 130, 246)
+        };
+        ui.rounded_alpha(x + 1.0, y + 2.0, w, 32.0, [10.0; 4], (0, 0, 0), 90);
+        ui.rounded_border(x, y, w, 32.0, [10.0; 4], 1.2, border, (26, 33, 48));
+        ui.text(
+            x + 16.0,
+            y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            &text,
+            STYLE_SMALL,
+            (228, 235, 247),
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // Événements et entrées
+    // -----------------------------------------------------------------------
 
     fn poll_library_events(&mut self, state: &mut LibraryState) {
         let mut ev = [0u8; 256];
@@ -933,7 +3600,7 @@ impl Frontend {
                         if !e.text.is_null() {
                             let text = unsafe { CStr::from_ptr(e.text) }.to_string_lossy();
                             for ch in text.chars() {
-                                if state.search.len() >= 40 {
+                                if state.pending_text.len() >= 48 {
                                     break;
                                 }
                                 if ch.is_ascii_alphanumeric()
@@ -946,12 +3613,8 @@ impl Frontend {
                                         'é' | 'è' | 'ê' | 'ë' | 'à' | 'â' | 'ç' | 'ù' | 'û'
                                     )
                                 {
-                                    let c = fold_ascii(ch).to_ascii_lowercase();
-                                    state.search.push(c);
+                                    state.pending_text.push(ch);
                                 }
-                            }
-                            if !text.is_empty() {
-                                state.rebuild();
                             }
                         }
                     }
@@ -982,6 +3645,7 @@ impl Frontend {
             SC_F,
             SC_S,
             SC_T,
+            SC_R,
             SC_PAGEUP,
             SC_PAGEDOWN,
             SC_HOME,
@@ -1012,11 +3676,12 @@ impl Frontend {
         const B_F: u32 = 1 << 8;
         const B_S: u32 = 1 << 9;
         const B_T: u32 = 1 << 10;
-        const B_PAGEUP: u32 = 1 << 11;
-        const B_PAGEDOWN: u32 = 1 << 12;
-        const B_HOME: u32 = 1 << 13;
-        const B_END: u32 = 1 << 14;
-        const B_F11: u32 = 1 << 15;
+        const B_R: u32 = 1 << 11;
+        const B_PAGEUP: u32 = 1 << 12;
+        const B_PAGEDOWN: u32 = 1 << 13;
+        const B_HOME: u32 = 1 << 14;
+        const B_END: u32 = 1 << 15;
+        const B_F11: u32 = 1 << 16;
 
         let pads = self.poll_gamepads();
         let pad = pads[0];
@@ -1040,6 +3705,46 @@ impl Frontend {
         let confirm = edges & B_RETURN != 0 || pad_confirm;
         let back = edges & B_ESCAPE != 0 || pad_back;
 
+        let typed = std::mem::take(&mut state.pending_text);
+
+        if state.pipeline_open {
+            if let Some((mx, my)) = state.pending_click.take() {
+                let k = state.ui_k.max(0.1);
+                let vx = mx / k;
+                let vy = my / k;
+                if state
+                    .hit_pipeline_close
+                    .map(|h| h.contains(vx, vy))
+                    .unwrap_or(false)
+                    || state
+                        .hit_pipeline_cancel
+                        .map(|h| h.contains(vx, vy))
+                        .unwrap_or(false)
+                {
+                    Self::close_or_cancel_pipeline(state);
+                } else if state
+                    .hit_pipeline_logs
+                    .map(|h| h.contains(vx, vy))
+                    .unwrap_or(false)
+                {
+                    state.pipeline_show_logs = !state.pipeline_show_logs;
+                }
+            }
+            if back {
+                Self::close_or_cancel_pipeline(state);
+            } else if confirm {
+                let finished = state
+                    .recompile_job
+                    .as_ref()
+                    .map(|j| !j.is_running())
+                    .unwrap_or(true);
+                if finished {
+                    Self::close_or_cancel_pipeline(state);
+                }
+            }
+            return None;
+        }
+
         if state.view == LibView::Settings {
             if down {
                 state.settings_selected = (state.settings_selected + 1) % 6;
@@ -1051,16 +3756,82 @@ impl Frontend {
                 self.menu_selected = state.settings_selected;
                 self.adjust_setting(if right { 1 } else { -1 });
             }
-            if back || edges & B_S != 0 {
+            if back || edges & B_S != 0 || edges & B_ESCAPE != 0 {
                 state.view = LibView::Library;
+                state.search_focused = false;
                 self.settings.save();
+                return None;
+            }
+            if let Some((mx, my)) = state.pending_click.take() {
+                let k = state.ui_k.max(0.1);
+                let vx = mx / k;
+                let vy = my / k;
+                let sidebar = state.hit_sidebar.clone();
+                for hit in &sidebar {
+                    if hit.contains(vx, vy) {
+                        if hit.idx == 6 {
+                            state.view = LibView::Settings;
+                        } else {
+                            state.view = LibView::Library;
+                            state.filter = hit.idx;
+                            state.rebuild();
+                        }
+                        return None;
+                    }
+                }
+                let rows = state.hit_settings_rows.clone();
+                for hit in &rows {
+                    if hit.contains(vx, vy) {
+                        if state.settings_selected == hit.idx {
+                            self.menu_selected = hit.idx;
+                            self.adjust_setting(1);
+                        } else {
+                            state.settings_selected = hit.idx;
+                        }
+                        break;
+                    }
+                }
             }
             return None;
         }
 
+        // Recherche : saisie directe (sauf si le premier caractère est un
+        // raccourci et que rien n'est encore filtré) ou après clic dans le champ.
+        let mut hotkeys_allowed = !state.search_focused;
+        if !typed.is_empty() {
+            let lower = typed.to_ascii_lowercase();
+            let first = lower.chars().next().unwrap_or(' ');
+            let first_is_hotkey = matches!(first, 'f' | 's' | 't');
+            let accept = state.search_focused || !state.search.is_empty() || !first_is_hotkey;
+            if accept {
+                state.search_focused = true;
+                hotkeys_allowed = false;
+                for ch in typed.chars() {
+                    if state.search.len() >= 40 {
+                        break;
+                    }
+                    let folded = search_key(&ch.to_string());
+                    if !folded.is_empty() {
+                        state.search.push_str(&folded);
+                        let disp = display_text(&ch.to_string());
+                        state.search_display.push_str(&disp);
+                    }
+                }
+                state.rebuild();
+            }
+        }
+
         if back {
-            if !state.search.is_empty() {
+            if state.search_focused {
+                state.search_focused = false;
+                if !state.search.is_empty() {
+                    state.search.clear();
+                    state.search_display.clear();
+                    state.rebuild();
+                }
+            } else if !state.search.is_empty() {
                 state.search.clear();
+                state.search_display.clear();
                 state.rebuild();
             } else {
                 self.quit = true;
@@ -1069,6 +3840,7 @@ impl Frontend {
         }
         if edges & B_BACKSPACE != 0 && !state.search.is_empty() {
             state.search.pop();
+            state.search_display.pop();
             state.rebuild();
             return None;
         }
@@ -1077,17 +3849,18 @@ impl Frontend {
             state.rebuild();
             return None;
         }
-        if edges & B_S != 0 {
+        if hotkeys_allowed && edges & B_S != 0 {
             state.view = LibView::Settings;
             state.settings_selected = 0;
+            state.search_focused = false;
             return None;
         }
-        if edges & B_T != 0 {
+        if hotkeys_allowed && edges & B_T != 0 {
             state.sort_by_size = !state.sort_by_size;
             state.rebuild();
             return None;
         }
-        if edges & B_F != 0 {
+        if hotkeys_allowed && edges & B_F != 0 {
             if let Some(e) = state.current_entry() {
                 let key = e.path.to_string_lossy().into_owned();
                 if !state.prefs.favorites.remove(&key) {
@@ -1100,31 +3873,78 @@ impl Frontend {
             }
             return None;
         }
-        // Clic souris dans la grille ou la barre latérale.
+        if hotkeys_allowed && edges & B_R != 0 {
+            self.start_recompile_job(state);
+            return None;
+        }
+
+        // Clics souris.
         if let Some((mx, my)) = state.pending_click.take() {
-            let s = state.ui_scale.max(1) as f32;
-            let vx = (mx / s) as i32;
-            let vy = (my / s) as i32;
+            let k = state.ui_k.max(0.1);
+            let vx = mx / k;
+            let vy = my / k;
             let mut click_launch = false;
-            let sidebar = state.hit_sidebar.clone();
-            for &(x0, y0, x1, y1, idx) in &sidebar {
-                if vx >= x0 && vx < x1 && vy >= y0 && vy < y1 {
-                    state.filter = idx;
+            let mut on_search = false;
+            if let Some(hit) = state.hit_search {
+                if hit.contains(vx, vy) {
+                    state.search_focused = true;
+                    on_search = true;
+                }
+            }
+            if let Some(hit) = state.hit_settings_icon {
+                if hit.contains(vx, vy) {
+                    state.view = LibView::Settings;
+                    state.settings_selected = 0;
+                    state.search_focused = false;
+                    return None;
+                }
+            }
+            if !on_search {
+                state.search_focused = false;
+            }
+            if let Some(hit) = state.hit_sort {
+                if hit.contains(vx, vy) {
+                    state.sort_by_size = !state.sort_by_size;
                     state.rebuild();
-                    break;
+                    return None;
+                }
+            }
+            let sidebar = state.hit_sidebar.clone();
+            for hit in &sidebar {
+                if hit.contains(vx, vy) {
+                    if hit.idx == 6 {
+                        state.view = LibView::Settings;
+                        state.settings_selected = 0;
+                    } else {
+                        state.filter = hit.idx;
+                        state.rebuild();
+                    }
+                    return None;
+                }
+            }
+            if let Some(hit) = state.hit_play {
+                if hit.contains(vx, vy) {
+                    return state.current_entry().map(|e| e.path.clone());
+                }
+            }
+            if let Some(hit) = state.hit_recompile {
+                if hit.contains(vx, vy) {
+                    self.start_recompile_job(state);
+                    return None;
                 }
             }
             let cards = state.hit_cards.clone();
-            for &(x0, y0, x1, y1, pos) in &cards {
-                if vx >= x0 && vx < x1 && vy >= y0 && vy < y1 {
+            for hit in &cards {
+                if hit.contains(vx, vy) {
                     let now = Instant::now();
                     if let Some((t, prev)) = state.last_click {
-                        if prev == pos && now.duration_since(t) < Duration::from_millis(450) {
+                        if prev == hit.idx && now.duration_since(t) < Duration::from_millis(450) {
                             click_launch = true;
                         }
                     }
-                    state.last_click = Some((now, pos));
-                    state.selected = pos;
+                    state.last_click = Some((now, hit.idx));
+                    state.selected = hit.idx;
+                    state.detail_for = None;
                     if click_launch {
                         return state.current_entry().map(|e| e.path.clone());
                     }
@@ -1165,7 +3985,10 @@ impl Frontend {
             if edges & B_END != 0 {
                 sel = len - 1;
             }
-            state.selected = sel;
+            if sel != state.selected {
+                state.selected = sel;
+                state.detail_for = None;
+            }
             if confirm {
                 return state.current_entry().map(|e| e.path.clone());
             }
@@ -1173,22 +3996,473 @@ impl Frontend {
         None
     }
 
+    // -----------------------------------------------------------------------
+    // Overlay Réglages en jeu (F1) — onglets Vidéo / Entrées / Audio /
+    // Recompilateur / Raccourcis
+    // -----------------------------------------------------------------------
+
+    pub(super) fn overlay_row_count(tab: usize) -> usize {
+        match tab {
+            0 => 5,
+            1 => 2,
+            2 => 3,
+            3 => 3,
+            4 => 6,
+            _ => 0,
+        }
+    }
+
+    fn cycle_port_device(device: InputDevice, dir: i32) -> InputDevice {
+        const DEVICES: [InputDevice; 5] = [
+            InputDevice::Standard,
+            InputDevice::Mouse,
+            InputDevice::Multitap,
+            InputDevice::SuperScope,
+            InputDevice::None,
+        ];
+        let idx = DEVICES.iter().position(|d| *d == device).unwrap_or(0) as i32;
+        let next = (idx + dir).rem_euclid(DEVICES.len() as i32) as usize;
+        DEVICES[next]
+    }
+
+    pub(super) fn overlay_adjust(&mut self, tab: usize, row: usize, dir: i32) {
+        match tab {
+            0 => match row {
+                0 => {
+                    let n = super::RES_PRESETS.len() as i32;
+                    self.settings.internal_res =
+                        (self.settings.internal_res as i32 + dir).rem_euclid(n) as usize;
+                }
+                1 => {
+                    self.settings.filter = if dir >= 0 {
+                        self.settings.filter.next()
+                    } else {
+                        self.settings.filter.prev()
+                    };
+                }
+                2 => {
+                    self.settings.aspect = if dir >= 0 {
+                        self.settings.aspect.next()
+                    } else {
+                        self.settings.aspect.prev()
+                    };
+                }
+                3 => {
+                    self.settings.ws_sprites =
+                        (self.settings.ws_sprites as i32 + dir).rem_euclid(3) as u8;
+                }
+                4 => self.settings.show_ips = !self.settings.show_ips,
+                _ => return,
+            },
+            1 => match row {
+                0 | 1 => {
+                    self.port_devices[row] = Self::cycle_port_device(self.port_devices[row], dir);
+                }
+                _ => return,
+            },
+            2 => match row {
+                0 => self.settings.audio_enabled = !self.settings.audio_enabled,
+                _ => return,
+            },
+            _ => return,
+        }
+        self.settings.save();
+    }
+
+    pub(super) fn overlay_set(&mut self, tab: usize, row: usize, value: usize) {
+        match tab {
+            0 => match row {
+                0 => self.settings.internal_res = value.min(super::RES_PRESETS.len() - 1),
+                1 => {
+                    self.settings.filter = match value {
+                        0 => super::FilterMode::Nearest,
+                        1 => super::FilterMode::Linear,
+                        _ => super::FilterMode::Scanlines,
+                    };
+                }
+                2 => {
+                    self.settings.aspect = match value {
+                        0 => super::AspectMode::Widescreen16x9,
+                        1 => super::AspectMode::Classic4x3,
+                        _ => super::AspectMode::Native,
+                    };
+                }
+                3 => self.settings.ws_sprites = value.min(2) as u8,
+                4 => self.settings.show_ips = value != 0,
+                _ => return,
+            },
+            1 => match row {
+                0 | 1 => {
+                    const DEVICES: [InputDevice; 5] = [
+                        InputDevice::Standard,
+                        InputDevice::Mouse,
+                        InputDevice::Multitap,
+                        InputDevice::SuperScope,
+                        InputDevice::None,
+                    ];
+                    self.port_devices[row] = DEVICES[value.min(DEVICES.len() - 1)];
+                }
+                _ => return,
+            },
+            2 => match row {
+                0 => self.settings.audio_enabled = value != 0,
+                _ => return,
+            },
+            _ => return,
+        }
+        self.settings.save();
+    }
+
+    pub(super) fn draw_game_menu_overlay(&mut self, win_w: i32, win_h: i32) {
+        let k = (win_h as f32 / 734.0).max(0.35);
+        let lw = win_w as f32 / k;
+        let lh = win_h as f32 / k;
+        let settings = self.settings;
+        let port_devices = self.port_devices;
+        let menu_tab = self.menu_tab.min(4);
+        let menu_selected = self.menu_selected;
+        let mut hits: Vec<(f32, f32, f32, f32, super::OverlayAction)> = Vec::new();
+        {
+            let ui = Ui::new(self, k);
+            // Léger voile pour détacher le panneau du jeu (qui reste visible).
+            ui.fill_alpha(0.0, 0.0, lw, lh, (5, 8, 14), 46);
+            let panel_w = (lw - 120.0).clamp(620.0, 760.0);
+            let panel_h = 432.0;
+            let px = ((lw - panel_w) * 0.5).max(8.0);
+            let py = ((lh - panel_h) * 0.5).max(8.0);
+            ui.rounded_alpha(
+                px + 2.0,
+                py + 6.0,
+                panel_w,
+                panel_h,
+                [18.0; 4],
+                (0, 0, 0),
+                110,
+            );
+            ui.rounded_border(
+                px,
+                py,
+                panel_w,
+                panel_h,
+                [16.0; 4],
+                1.4,
+                (55, 66, 88),
+                (16, 21, 31),
+            );
+            ui.text(
+                px + 26.0,
+                py + 20.0,
+                "Réglages (F1)",
+                STYLE_HEADING,
+                (246, 249, 255),
+            );
+            // Bouton fermer (X).
+            let close_cx = px + panel_w - 28.0;
+            let close_cy = py + 30.0;
+            ui.line(
+                close_cx - 5.0,
+                close_cy - 5.0,
+                close_cx + 5.0,
+                close_cy + 5.0,
+                1.8,
+                (160, 173, 194),
+            );
+            ui.line(
+                close_cx + 5.0,
+                close_cy - 5.0,
+                close_cx - 5.0,
+                close_cy + 5.0,
+                1.8,
+                (160, 173, 194),
+            );
+            hits.push((
+                close_cx - 14.0,
+                close_cy - 14.0,
+                28.0,
+                28.0,
+                super::OverlayAction::Close,
+            ));
+
+            // Onglets.
+            let tabs = ["VIDEO", "ENTREES", "AUDIO", "RECOMPILATEUR", "RACCOURCIS"];
+            let mut tx = px + 26.0;
+            let tab_y = py + 64.0;
+            for (i, label) in tabs.iter().enumerate() {
+                let active = i == menu_tab;
+                let clean = display_text(label);
+                let tw = text_width(&clean, STYLE_BODY);
+                ui.text(
+                    tx,
+                    tab_y,
+                    &clean,
+                    STYLE_BODY,
+                    if active {
+                        (245, 248, 255)
+                    } else {
+                        (128, 142, 165)
+                    },
+                );
+                if active {
+                    ui.rounded(tx, tab_y + 21.0, tw, 2.0, [1.0; 4], C_ACCENT);
+                }
+                hits.push((
+                    tx - 6.0,
+                    tab_y - 8.0,
+                    tw + 12.0,
+                    34.0,
+                    super::OverlayAction::Tab(i),
+                ));
+                tx += tw + 26.0;
+            }
+            ui.fill(px + 20.0, py + 96.0, panel_w - 40.0, 1.0, (40, 49, 66));
+
+            // Lignes de l'onglet courant.
+            let labels: Vec<&str> = match menu_tab {
+                0 => vec![
+                    "Résolution interne 16:9",
+                    "Filtre d'image",
+                    "Format d'écran",
+                    "Mode Sprites BSO",
+                    "Afficher IPS / Télémétrie",
+                ],
+                1 => vec!["Entrée Port 1", "Entrée Port 2"],
+                2 => vec!["Sortie audio", "Fréquence S-DSP", "Tampon audio"],
+                3 => vec!["Backend", "ABI cible", "Optimisation"],
+                _ => vec!["F1", "F2", "F3", "F11", "Echap", "Z/X/A/S/C/Espace"],
+            };
+            let rows_top = py + 112.0;
+            let row_h = 42.0;
+            let left = px + 26.0;
+            let right = px + panel_w - 26.0;
+            for (row, label) in labels.iter().enumerate() {
+                let ry = rows_top + row as f32 * row_h;
+                let selected = row == menu_selected;
+                if selected {
+                    ui.rounded_alpha(
+                        px + 16.0,
+                        ry - 2.0,
+                        panel_w - 32.0,
+                        row_h - 4.0,
+                        [8.0; 4],
+                        (32, 43, 66),
+                        150,
+                    );
+                }
+                let text_y = ry + (row_h - STYLE_BODY.sy * 7.0) * 0.5;
+                ui.text(
+                    left,
+                    text_y,
+                    label,
+                    STYLE_BODY,
+                    if selected {
+                        (244, 247, 255)
+                    } else {
+                        (212, 221, 236)
+                    },
+                );
+                let control_y = ry + (row_h - 28.0) * 0.5;
+                match (menu_tab, row) {
+                    (0, 0) => {
+                        let opts = ["720p", "1080p", "1440p", "4K UHD"];
+                        overlay_segments(
+                            &ui,
+                            &mut hits,
+                            right,
+                            control_y,
+                            &opts,
+                            settings.internal_res.min(3),
+                            0,
+                            0,
+                            selected,
+                        );
+                    }
+                    (0, 1) => {
+                        let opts = ["Nearest", "Linéaire", "Scanlines CRT"];
+                        let sel = match settings.filter {
+                            super::FilterMode::Nearest => 0,
+                            super::FilterMode::Linear => 1,
+                            super::FilterMode::Scanlines => 2,
+                        };
+                        overlay_segments(
+                            &ui, &mut hits, right, control_y, &opts, sel, 0, 1, selected,
+                        );
+                    }
+                    (0, 2) => {
+                        let opts = ["16:9 Actif (352x224)", "4:3 Natif", "Natif 256x239"];
+                        let sel = match settings.aspect {
+                            super::AspectMode::Widescreen16x9 => 0,
+                            super::AspectMode::Classic4x3 => 1,
+                            super::AspectMode::Native => 2,
+                        };
+                        overlay_segments(
+                            &ui, &mut hits, right, control_y, &opts, sel, 0, 2, selected,
+                        );
+                    }
+                    (0, 3) => {
+                        let opts = ["Safe", "Unsafe", "Clip"];
+                        overlay_segments(
+                            &ui,
+                            &mut hits,
+                            right,
+                            control_y,
+                            &opts,
+                            settings.ws_sprites.min(2) as usize,
+                            0,
+                            3,
+                            selected,
+                        );
+                    }
+                    (0, 4) => {
+                        overlay_toggle(
+                            &ui,
+                            &mut hits,
+                            right,
+                            control_y,
+                            settings.show_ips,
+                            0,
+                            4,
+                            selected,
+                        );
+                    }
+                    (1, 0) | (1, 1) => {
+                        let port = row;
+                        let label = match port_devices[port] {
+                            InputDevice::Standard => "Manette Standard (XInput)",
+                            InputDevice::Mouse => "Souris SNES",
+                            InputDevice::Multitap => "Multitap (4 manettes)",
+                            InputDevice::SuperScope => "SuperScope",
+                            InputDevice::None => "Aucun",
+                        };
+                        overlay_pill_cycle(
+                            &ui, &mut hits, right, control_y, label, 1, port, selected,
+                        );
+                    }
+                    (2, 0) => {
+                        overlay_toggle(
+                            &ui,
+                            &mut hits,
+                            right,
+                            control_y,
+                            settings.audio_enabled,
+                            2,
+                            0,
+                            selected,
+                        );
+                    }
+                    (2, 1) => {
+                        ui.text_right(
+                            right - 8.0,
+                            text_y,
+                            "32 040 Hz",
+                            STYLE_SMALL,
+                            (150, 164, 186),
+                        );
+                    }
+                    (2, 2) => {
+                        ui.text_right(
+                            right - 8.0,
+                            text_y,
+                            "~64 ms (SDL3)",
+                            STYLE_SMALL,
+                            (150, 164, 186),
+                        );
+                    }
+                    (3, 0) => {
+                        ui.text_right(
+                            right - 8.0,
+                            text_y,
+                            "Interpréteur + C11",
+                            STYLE_SMALL,
+                            (150, 164, 186),
+                        );
+                    }
+                    (3, 1) => {
+                        ui.text_right(right - 8.0, text_y, "v3", STYLE_SMALL, (150, 164, 186));
+                    }
+                    (3, 2) => {
+                        ui.text_right(right - 8.0, text_y, "C11 -O2", STYLE_SMALL, (150, 164, 186));
+                    }
+                    (4, _) => {
+                        let desc = match row {
+                            0 => "Ouvrir / fermer ce menu",
+                            1 => "Télémétrie IPS",
+                            2 => "Filtre image",
+                            3 => "Plein écran",
+                            4 => "Quitter le jeu",
+                            _ => "Boutons SNES (AZERTY/QWERTY)",
+                        };
+                        ui.text_right(right - 8.0, text_y, desc, STYLE_SMALL, (150, 164, 186));
+                    }
+                    _ => {}
+                }
+                if !matches!(
+                    (menu_tab, row),
+                    (0, 0) | (0, 1) | (0, 2) | (0, 3) | (0, 4) | (1, 0) | (1, 1) | (2, 0)
+                ) {
+                    hits.push((
+                        px + 16.0,
+                        ry - 2.0,
+                        panel_w - 32.0,
+                        row_h - 4.0,
+                        super::OverlayAction::Row(row),
+                    ));
+                }
+            }
+
+            // Boutons bas : Fermer (Échap) / Appliquer (Entrée).
+            let btn_y = py + panel_h - 50.0;
+            let apply_label = "[Entrée] Appliquer";
+            let apply_w = text_width(&display_text(apply_label), STYLE_SMALL) + 30.0;
+            let apply_x = right - apply_w;
+            ui.gradient_h(
+                apply_x,
+                btn_y,
+                apply_w,
+                34.0,
+                [8.0; 4],
+                (78, 126, 252),
+                (110, 101, 246),
+                10,
+            );
+            ui.text_center(
+                apply_x + apply_w * 0.5,
+                btn_y + (34.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                apply_label,
+                STYLE_SMALL,
+                (255, 255, 255),
+            );
+            hits.push((apply_x, btn_y, apply_w, 34.0, super::OverlayAction::Apply));
+            let close_label = "[Echap] Fermer";
+            let close_w = text_width(&display_text(close_label), STYLE_SMALL) + 30.0;
+            let close_x = apply_x - 10.0 - close_w;
+            ui.rounded_border(
+                close_x,
+                btn_y,
+                close_w,
+                34.0,
+                [8.0; 4],
+                1.1,
+                (55, 66, 88),
+                (31, 38, 53),
+            );
+            ui.text_center(
+                close_x + close_w * 0.5,
+                btn_y + (34.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                close_label,
+                STYLE_SMALL,
+                (220, 228, 240),
+            );
+            hits.push((close_x, btn_y, close_w, 34.0, super::OverlayAction::Close));
+        }
+        self.menu_hits = hits;
+    }
+
     fn library_sram_path(rom: &Path) -> PathBuf {
         rom.with_extension("srm")
     }
 
     fn launch_library_game(&mut self, rom: &Path) -> Result<(), String> {
-        let data = fs::read(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
-        let cart = if let Some(patch) = discover_patch(rom) {
-            let patch_data = fs::read(&patch.path)
-                .map_err(|e| format!("lecture patch {}: {e}", patch.path.display()))?;
-            let patched = apply_patch(&data, &patch_data)
-                .map_err(|e| format!("{} (patch {}) : {e}", rom.display(), patch.path.display()))?;
-            Cartridge::from_bytes(patched.rom)
-                .map_err(|e| format!("{} (après patch): {e}", rom.display()))?
-        } else {
-            Cartridge::from_bytes(data).map_err(|e| format!("{}: {e}", rom.display()))?
-        };
+        let cart = self.load_cartridge_for_rom(rom)?;
         let mut snes = Snes::new(cart, None);
         snes.set_port_device(0, InputDevice::Standard);
         snes.set_port_device(1, InputDevice::Standard);
@@ -1235,6 +4509,11 @@ impl Frontend {
         prefs.save();
         let entries = scan_library(&prefs.dirs);
         let mut state = LibraryState::new(prefs, entries);
+        let start_mode = std::env::var("SFCRECOMP_UI_START").unwrap_or_default();
+        if start_mode.eq_ignore_ascii_case("settings") {
+            state.view = LibView::Settings;
+        }
+        let auto_pipeline = start_mode.eq_ignore_ascii_case("pipeline");
         self.quit = false;
         self.window_close = false;
         self.menu_open = false;
@@ -1243,29 +4522,58 @@ impl Frontend {
         let frame_limit = std::env::var("SFCRECOMP_UI_FRAMES")
             .ok()
             .and_then(|v| v.parse::<u64>().ok());
+        let screenshot_path = std::env::var_os("SFCRECOMP_UI_SCREENSHOT").map(PathBuf::from);
+        let screenshot_frame = std::env::var("SFCRECOMP_UI_SCREENSHOT_FRAME")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(2);
+        if auto_pipeline {
+            self.start_recompile_job(&mut state);
+        }
         let mut frame_no = 0u64;
         let mut next_frame = Instant::now() + Duration::from_millis(16);
         while !self.quit && !self.window_close {
+            state.frames = frame_no;
+            if let Some(until) = state.status_until {
+                if Instant::now() >= until {
+                    state.status.clear();
+                    state.status_until = None;
+                }
+            }
+            Self::poll_recompile_job(&mut state);
             self.poll_library_events(&mut state);
+            if frame_no > 0 {
+                state.hover = self.ui_mouse_logical(state.ui_k);
+            }
             let launch = if self.quit || self.window_close {
                 None
             } else {
                 self.handle_library_input(&mut state)
             };
             if let Some(path) = launch {
+                state.search_focused = false;
                 if let Err(e) = self.launch_library_game(&path) {
-                    state.status = e;
+                    state.set_status(e, true);
                     eprintln!("sfcrecomp: {}", state.status);
                 }
                 if self.window_close {
                     break;
                 }
                 self.quit = false;
-                // Recharge le détail au retour (le jeu a pu modifier la config).
                 state.detail_for = None;
+                state.prev_keys = 0;
             }
             self.refresh_library_detail(&mut state);
             self.draw_library(&mut state);
+            if let Some(path) = &screenshot_path {
+                if frame_no + 1 == screenshot_frame {
+                    if let Err(e) = self.ui_screenshot(path) {
+                        eprintln!("sfcrecomp: capture d'écran impossible : {e}");
+                    } else {
+                        eprintln!("sfcrecomp: capture d'écran écrite : {}", path.display());
+                    }
+                }
+            }
             unsafe {
                 let _ = (self.sdl.render_present)(self.renderer);
             }
@@ -1291,6 +4599,215 @@ impl Frontend {
     }
 }
 
+fn draw_badge(ui: &Ui, x: f32, y: f32, text: &str, bg: (u8, u8, u8), fg: (u8, u8, u8)) -> f32 {
+    let clean = display_text(text);
+    let tw = text_width(&clean, STYLE_SMALL);
+    let w = tw + 18.0;
+    ui.rounded(x, y, w, 22.0, [5.0; 4], bg);
+    ui.text(
+        x + 9.0,
+        y + (22.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+        &clean,
+        STYLE_SMALL,
+        fg,
+    );
+    w
+}
+
+fn draw_badge_right(
+    ui: &Ui,
+    right: f32,
+    y: f32,
+    text: &str,
+    bg: (u8, u8, u8),
+    fg: (u8, u8, u8),
+) -> f32 {
+    let clean = display_text(text);
+    let tw = text_width(&clean, STYLE_SMALL);
+    let w = tw + 16.0;
+    let x = right - w;
+    ui.rounded(x, y, w, 20.0, [5.0; 4], bg);
+    ui.text(
+        x + 8.0,
+        y + (20.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+        &clean,
+        STYLE_SMALL,
+        fg,
+    );
+    w
+}
+
+fn progress_step_detail(step: u8) -> &'static str {
+    match step {
+        0 => "Analyse CFG",
+        1 => "Génération C11",
+        2 => "Compilation C",
+        3 => "Liaison",
+        _ => "Bibliothèque prête",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overlay_segments(
+    ui: &Ui,
+    hits: &mut Vec<(f32, f32, f32, f32, super::OverlayAction)>,
+    right: f32,
+    y: f32,
+    options: &[&str],
+    selected: usize,
+    tab: usize,
+    row: usize,
+    row_selected: bool,
+) {
+    let h = 28.0;
+    let gap = 6.0;
+    let widths: Vec<f32> = options
+        .iter()
+        .map(|o| text_width(&display_text(o), STYLE_SMALL) + 20.0)
+        .collect();
+    let total: f32 = widths.iter().sum::<f32>() + gap * (options.len().saturating_sub(1) as f32);
+    let mut x = right - total;
+    for (i, opt) in options.iter().enumerate() {
+        let w = widths[i];
+        if i == selected {
+            if row_selected {
+                ui.gradient_h(x, y, w, h, [7.0; 4], (62, 104, 226), (92, 84, 230), 8);
+            } else {
+                ui.rounded(x, y, w, h, [7.0; 4], (45, 74, 158));
+            }
+            ui.rounded_border(
+                x,
+                y,
+                w,
+                h,
+                [7.0; 4],
+                1.2,
+                (115, 145, 255),
+                if row_selected {
+                    (50, 80, 186)
+                } else {
+                    (45, 74, 158)
+                },
+            );
+        } else {
+            ui.rounded_border(x, y, w, h, [7.0; 4], 1.0, (50, 60, 80), (32, 39, 54));
+        }
+        ui.text_center(
+            x + w * 0.5,
+            y + (h - STYLE_SMALL.sy * 7.0) * 0.5,
+            opt,
+            STYLE_SMALL,
+            if i == selected {
+                (248, 250, 255)
+            } else {
+                (176, 189, 210)
+            },
+        );
+        hits.push((x, y, w, h, super::OverlayAction::Set { tab, row, value: i }));
+        x += w + gap;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overlay_toggle(
+    ui: &Ui,
+    hits: &mut Vec<(f32, f32, f32, f32, super::OverlayAction)>,
+    right: f32,
+    y: f32,
+    on: bool,
+    tab: usize,
+    row: usize,
+    _row_selected: bool,
+) {
+    let w = 40.0;
+    let h = 22.0;
+    let x = right - w - 6.0;
+    let cy = y + 14.0;
+    let (track, border) = if on {
+        ((74, 118, 246), (130, 156, 255))
+    } else {
+        ((38, 46, 62), (62, 74, 96))
+    };
+    ui.rounded_border(x, cy - h * 0.5, w, h, [11.0; 4], 1.0, border, track);
+    let knob_x = if on { x + w - 11.0 } else { x + 11.0 };
+    ui.circle(knob_x, cy, 7.5, (246, 249, 255));
+    hits.push((
+        x,
+        cy - h * 0.5,
+        w,
+        h,
+        super::OverlayAction::Set {
+            tab,
+            row,
+            value: usize::from(!on),
+        },
+    ));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn overlay_pill_cycle(
+    ui: &Ui,
+    hits: &mut Vec<(f32, f32, f32, f32, super::OverlayAction)>,
+    right: f32,
+    y: f32,
+    text: &str,
+    tab: usize,
+    row: usize,
+    row_selected: bool,
+) {
+    let h = 30.0;
+    let clean = display_text(text);
+    let tw = text_width(&clean, STYLE_SMALL);
+    let w = (tw + 52.0).max(210.0);
+    let x = right - w;
+    ui.rounded_border(
+        x,
+        y - 1.0,
+        w,
+        h,
+        [8.0; 4],
+        1.2,
+        if row_selected {
+            (92, 122, 240)
+        } else {
+            (52, 62, 82)
+        },
+        if row_selected {
+            (31, 44, 78)
+        } else {
+            (30, 37, 52)
+        },
+    );
+    ui.text_center(
+        x + w * 0.5,
+        y + (h - STYLE_SMALL.sy * 7.0) * 0.5 - 1.0,
+        &clean,
+        STYLE_SMALL,
+        (232, 238, 248),
+    );
+    icon_chevron_left(ui, x + 13.0, y + 13.0, (160, 174, 198));
+    icon_chevron_right(ui, x + w - 13.0, y + 13.0, (160, 174, 198));
+    let half = w * 0.5;
+    hits.push((
+        x,
+        y - 1.0,
+        half,
+        h,
+        super::OverlayAction::Step {
+            tab,
+            row,
+            delta: -1,
+        },
+    ));
+    hits.push((
+        x + half,
+        y - 1.0,
+        half,
+        h,
+        super::OverlayAction::Step { tab, row, delta: 1 },
+    ));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1303,7 +4820,11 @@ mod tests {
         assert_eq!(region_from_name("Hack (Beta)"), "AUTRES");
         assert_eq!(region_from_name("Jeu (F)"), "EUROPE");
         assert_eq!(ascii_display("Écran déjà vu"), "ECRAN DEJA VU");
+        assert_eq!(display_text("Réglages & Entrée"), "Réglages & Entrée");
+        assert_eq!(display_text("… — → ×"), "... - -> x");
         assert_eq!(search_key("ActRaiser (U)"), "actraiser (u)");
+        assert_eq!(format_count(11337), "11 337");
+        assert_eq!(format_size(196_608), "192 Ko");
     }
 
     #[test]
@@ -1345,6 +4866,9 @@ mod tests {
         assert_eq!(l1.chars().count(), 10);
         assert_eq!(l2.chars().count(), 10);
         assert!(l2.ends_with('.'));
+        let wrapped = wrap_words("10 Yard Fight (A&S NES Hack)", 15, 2);
+        assert_eq!(wrapped.len(), 2);
+        assert!(wrapped[0].starts_with("10 Yard"));
         let _ = fs::remove_dir_all(&dir);
     }
 }
