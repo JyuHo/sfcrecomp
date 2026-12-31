@@ -281,44 +281,62 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   SuperScope, préservation de configuration au reset), en-tête WAV 32 040 Hz,
   CLI `--port1/--port2`, mapping pointeur→framebuffer hi-res/standard et
   letterboxé, sérialisation des réglages vidéo.
-- **Widescreen PPU générique (16:9 actif, M5-A1/A3/A4)** : le mode d'aspect
-  `16:9 ACTIF` active `Ppu::set_widescreen(true)` (CLI headless :
+- **Widescreen PPU générique (16:9 actif, M5-A1/A2/A3/A4/A5)** : le mode
+  d'aspect `16:9 ACTIF` active `Ppu::set_widescreen(true)` (CLI headless :
   `--widescreen`) et un fichier `<rom>.bso` (ou `--bso`) charge une
-  `WidescreenConfig` par ROM. Sortie **352×224** en basse résolution
-  (48 colonnes ajoutées de chaque côté, référence SNESLab/bsnes-hd) et
-  **704×448** en hi-res/entrelacé, avec recadrage sur les lignes actives
-  (224, ou 239 si overscan). Les BG des marges sont échantillonnés hors
-  pipeline de fetch (helpers directs testés en parité avec le pipeline natif
-  pour modes 0–4/5–6, tuiles 8×8/16×16, tilemaps 32/64 tuiles et bornes de
-  carte). Politique par défaut (bsnes-hd « Widescreen: Mode 7 ») : seules
-  les scènes **Mode 7** sont étendues, `bg[]` y est ignoré ; en mode `w1`
-  (toutes scènes), chaque couche BG 0–6 suit sa politique `bg[layer]` :
-  `off`, `on`, `autoHor`/`autoHorVer` (coupé si tuiles 8×8 et scroll nul),
-  `crop`/`cropAuto` (8 px extrêmes masqués, noirs retirés + suite amorcée à
-  gauche), `disable` (couche masquée), `beforeLine`/`afterLine` (seuils de
-  ligne), avec rebouclage 32 tuiles seulement si l'extension est demandée et
-  fallback backdrop sinon ; les politiques ne s'appliquent qu'en trame
-  élargie (4:3 natif strictement inchangé).
+  `WidescreenConfig` par ROM. Géométrie **dynamique** issue de `W` (marge
+  0..=128, multiple de 8 ; `W ≤ 200` colonnes, `W > 200` ratio décimal
+  converti comme bsnes-hd `determineWsExt` avec `p`/`o`) : 352×224 par défaut
+  (48 colonnes), jusqu'à 512×224 en basse résolution, 1024×448 en hi-res et
+  1024×478 avec overscan ; framebuffers dimensionnés 1024×478×3. Les BG des
+  marges sont échantillonnés hors pipeline de fetch (helpers directs testés
+  en parité avec le pipeline natif pour modes 0–4/5–6, tuiles 8×8/16×16,
+  tilemaps 32/64 tuiles et bornes de carte). Politique par défaut (bsnes-hd
+  « Widescreen: Mode 7 ») : seules les scènes **Mode 7** sont étendues,
+  `bg[]` y est ignoré ; en mode `w1` (toutes scènes), chaque couche BG 0–6
+  suit sa politique `bg[layer]` : `off`, `on`, `autoHor`/`autoHorVer` (coupé
+  si tuiles 8×8 et scroll nul), `crop`/`cropAuto` (8 px extrêmes masqués,
+  noirs retirés + suite amorcée à gauche ; en hi-res, état par demi-pixel
+  testé sur le filtre), `disable` (couche masquée), `beforeLine`/`afterLine`
+  (seuils de ligne), avec rebouclage 32 tuiles seulement si l'extension est
+  demandée et fallback backdrop sinon ; les politiques ne s'appliquent qu'en
+  trame élargie (4:3 natif strictement inchangé).
   **Sprites dans les marges (M5-A3)** : buffers étendus à la zone visible
-  max `[-128, 384)` (marge max 128 pour A2) ; OAM X 9 bits décodé en anneau
-  widescreen (0–383 positifs, 384–511 → −128…−1) en trame élargie, décodage
-  signé historique (dont cas −256) conservé en 4:3 natif ; `s=0` safe
-  (sprite intersectant la zone native, pixels débordant dans les marges),
+  max `[-128, 384)` ; OAM X 9 bits décodé en anneau widescreen (0–383
+  positifs, 384–511 → −128…−1) en trame élargie, décodage signé historique
+  (dont cas −256) conservé en 4:3 natif ; `s=0` safe (sprite intersectant la
+  zone native, x=256 exclu par choix, pixels débordant dans les marges),
   `s=1` unsafe (tout sprite de la zone visible étendue), `s=2` clip (bords
   natifs 256) ; priorité OAM, palette, color math OBJ, hi-res modes 5/6 et
-  limite 32 sprites/scanline respectées (pas d'extension du budget pour
-  l'instant). Fenêtres/color math évaluées au centre 128 comme
-  `ignore window: outside` de bsnes-hd (A5 à venir).
+  limite 32 sprites/scanline respectées (pas d'extension du budget).
+  **Fenêtres / color math (M5-A5)** : sur les pixels des marges, `i=0`
+  évalue les fenêtres au pixel natif le plus proche, `i=1` (outside) /
+  `i=2` (+always) / `i=3` (toutes) ignorent les masques CGWSEL concernés et
+  évaluent la fenêtre au `fallback_x` (`I`) ; les fenêtres BG/OBJ (aboveMask
+  bits 6–7, belowMask bits 4–5) et la fenêtre couleur suivent cette règle,
+  `S2` transforme les bornes en `f(x)=2x−128` sur toute la largeur ; le
+  centre n'est jamais ignoré et le 4:3 natif reste strictement inchangé.
+  **Marqueurs `m` (M5-A2)** : lignes pointillées aux colonnes adjacentes à
+  la zone native (dots marge−1 et marge+256, motif 4 lignes) ou
+  assombrissement des marges, alpha 1..10 `(c·alpha+b)/(alpha+1)`, appliqués
+  après composition en basse résolution et hi-res, supprimés en 4:3 et en
+  Mode 7 hors scène Mode 7. `p`/`o` sont exposés dans `WidescreenConfig`
+  (sémantique d'affichage documentée, branchement UI-2 à venir) sans
+  modifier le rendu 4:3.
   Le mode natif reste inchangé (256×239 / 512×478, hashes 4:3 identiques
-  avant/après sur *F-Zero*, *Zelda ALTTP*, *Aladdin*, 120 frames) ; tests
-  unitaires : dimensions natives/wide/hi-res/overscan, parité des
-  échantillonneurs BG, mapping OAM X 9 bits, sprites safe/unsafe/clip +
-  chevauchement, priorité/palette/color math/hi-res/limite 32, politiques
-  BG par mode/couche/ligne/crop/disable et non-application en 4:3 ; validation
-  manuelle : *F-Zero* (Mode 7, 352×224, coeur 256×224 identique au natif,
-  marges actives, sprites unsafe en marge à 1500 frames), *Zelda ALTTP* et
-  *Aladdin* (`w1`+`b1` étend les BG, `auto` coupe les écrans fixes), smoke
-  GUI SDL `dummy` OK.
+  avant/après sur *F-Zero*, *Zelda ALTTP*, *Aladdin*, 120 frames) et les
+  hashes wide par défaut (F-Zero/Zelda/Aladdin, 120–900 frames, `w1+b1`
+  Zelda 300 frames) sont identiques avant/après A5 ; tests unitaires :
+  dimensions variables W=48/64/96/128 et ratios 1609/201/2109 (+ p/o),
+  bornes 512×224/1024×448/1024×478, retour natif, mapping OAM X 9 bits,
+  sprites safe/unsafe/clip aux marges variables, priorité/palette/color
+  math/hi-res/limite 32, politiques BG par mode/couche/ligne/crop/disable,
+  filtre CropAuto hi-res, fenêtres i=0..3 + fallback + S2 + HDMA par ligne
+  (basse et haute résolution), marqueurs lines/darken + hi-res + suppression,
+  non-application en 4:3 ; validation manuelle : *F-Zero* (Mode 7, marges
+  actives, sprites unsafe en marge), *Zelda ALTTP*, *Aladdin*, smoke
+  géométrie `.bso` W=96/128/1609/1609p1o1 (448/512/384/352 px), smoke GUI SDL
+  `dummy` OK.
 - **Overlay vidéo SDL3** : canvas **16:9 progressif**, cible interne ARGB8888
   `720P`/`1080P`/`1440P`/`4K UHD` (3840×2160, défaut), modes d'aspect
   `16:9 ACTIF` (défaut)/`4:3`/`NATIF`, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`,

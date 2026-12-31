@@ -161,26 +161,37 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
     `1440P` (2560×1440) ou `4K UHD` (3840×2160) — **4K UHD par défaut** ;
   - **filtre** : `NEAREST`, `LINEAIRE`, `SCANLINES` ;
   - **aspect** : `16:9 ACTIF` (défaut), `4:3` ou `NATIF` ;
-    en `16:9 ACTIF`, le PPU étend le rendu à **352×224** (48 colonnes
-    supplémentaires de chaque côté, 704×448 en hi-res). Par défaut (réglage
-    bsnes-hd « Mode 7 »), seules les **scènes Mode 7** sont étendues ; les
-    autres modes BG gardent le PPU natif et les marges affichent le
-    fond/backdrop. Les **sprites** suivent le mode `s` du `.bso` (M5-A3) :
-    `safe` (défaut) laisse un sprite à cheval sur la zone native déborder
-    dans les marges, `unsafe` rend aussi les sprites entièrement en marge,
-    `clip` les coupe aux bords natifs 256 px ; en mode « Mode 7 », une scène
-    non-Mode 7 clippe toujours les sprites ; OAM X 9 bits étendu (0–383
-    positifs, 384–511 → −128…−1), limite 32 sprites/scanline inchangée ;
+    en `16:9 ACTIF`, le PPU étend le rendu selon la marge dynamique du profil
+    (`W`, 0..=128 colonnes par côté) : **352×224** par défaut (48 colonnes,
+    704×448 en hi-res), jusqu'à **512×224** (1024×448 hi-res, 1024×478 avec
+    overscan). Par défaut (réglage bsnes-hd « Mode 7 »), seules les **scènes
+    Mode 7** sont étendues ; les autres modes BG gardent le PPU natif et les
+    marges affichent le fond/backdrop. Les **sprites** suivent le mode `s` du
+    `.bso` (M5-A3) : `safe` (défaut) laisse un sprite à cheval sur la zone
+    native déborder dans les marges, `unsafe` rend aussi les sprites
+    entièrement en marge, `clip` les coupe aux bords natifs 256 px ; en mode
+    « Mode 7 », une scène non-Mode 7 clippe toujours les sprites ; OAM X
+    9 bits étendu (0–383 positifs, 384–511 → −128…−1), limite 32
+    sprites/scanline inchangée. Les **fenêtres** (BG, OBJ, couleur) suivent
+    `i`/`I`/`S` sur les pixels des marges (M5-A5) : le centre garde ses
+    fenêtres natives, les marges évaluent les fenêtres ignorées au
+    `fallback_x` ou au pixel natif le plus proche, et `S2` étire les bornes
+    `f(x)=2x−128`. Le marqueur `m` (M5-A2) dessine lignes pointillées ou
+    assombrit les marges ;
   - **taille de fenêtre 16:9** : 1280×720, 1920×1080, 2560×1440 ou
     3840×2160 ;
   - **plein écran** et **affichage des IPS** ;
-- **fichier `.bso` par ROM** (format bsnes-hd, M5-A1/A3/A4) : un fichier
-  `<rom>.bso` placé à côté de la ROM est découvert automatiquement (ou imposé
-  par `--bso <fichier>`, y compris en headless) et chargé dans
-  `WidescreenConfig`. Clés actives dans le rendu aujourd'hui :
+- **fichier `.bso` par ROM** (format bsnes-hd, M5-A1/A2/A3/A4/A5) : un
+  fichier `<rom>.bso` placé à côté de la ROM est découvert automatiquement
+  (ou imposé par `--bso <fichier>`, y compris en headless) et chargé dans
+  `WidescreenConfig`. Toutes les clés sont consommées par le PPU :
   - `w` : `0` aucune (4:3 forcé), `2` Mode 7 (défaut), `1` toutes scènes —
     en `w1`, les couches BG 0–6 sont étendues selon `bg[]` et les sprites
     selon `s` ;
+  - `W` : `≤ 200` colonnes par côté (multiple de 8, ex. 48/64/96/128, borné
+    à 128), `> 200` ratio décimal (`1609` = 16:9, `201` = 2:1, `2109` =
+    21:9) converti en marge par la formule bsnes-hd (hauteur 216 ou 224
+    selon `o`, PAR 8:7 selon `p`) ; `W = 0` ou marge nulle → rendu natif ;
   - `s` : `0` safe, `1` unsafe, `2` clip (sprites, cf. ci-dessus) ;
   - `b/B/c/C` (BG1–4, modes 0–6 uniquement, `bg[]` ignoré en Mode 7 qui
     reste toujours étendu) : `0` off, `1` on, `2` auto H+V, `3` auto H,
@@ -188,11 +199,20 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
     étendu pour y ≥ N, `2000+N` = étendu pour y < N ; règles bsnes-hd
     (`auto` : tuiles 8×8 et scroll nul ; `crop` : 8 px extrêmes masqués ;
     `cropAuto` : idem + pixels noirs des zones de crop et suite amorcée à
-    gauche).
-  Les clés `W`, `m`, `i`, `I`, `S`, `p`, `o` sont analysées, validées et
-  sérialisables mais leur effet (géométrie variable, marqueurs, fenêtres,
-  affichage) arrivera en M5-A2/A5. Codes exacts vérifiés sur le source
-  bsnes-hd : voir `crates/sfcrecomp-core/src/widescreen.rs` et
+    gauche) ;
+  - `i`/`I`/`S` (fenêtres, pixels des marges uniquement) : `i` =
+    `0` aucune, `1` outside (défaut), `2` outside&always, `3` toutes ;
+    `I` = x de repli 0–255 (`> 255` → 128) ; `S2` = coordonnées étirées
+    `f(x)=2x−128` ;
+  - `m` : marqueur de marges `0` off, `1..10` lignes pointillées, `11..20`
+    assombrissement (alpha 1..10), jamais en 4:3 ni en Mode 7 hors scène
+    Mode 7 ;
+  - `p`/`o` : PAR et overscan — valeurs **exposées** dans
+    `WidescreenConfig` (et utilisées pour résoudre `W > 200`) ; leur effet
+    d'affichage sera branché avec l'overlay (UI-2), le PPU ne change pas le
+    rendu 4:3.
+  Codes exacts vérifiés sur le source bsnes-hd : voir
+  `crates/sfcrecomp-core/src/widescreen.rs` et
   `docs/RECHERCHE-WIDESCREEN-16-9.md` (§3.1) ;
 - le bord d'écran est un canvas **16:9 progressif** ; si la fenêtre ou le
   moniteur n'est pas 16:9 (16:10, 4:3, plein écran), le canvas est centré avec

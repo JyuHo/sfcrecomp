@@ -11,12 +11,12 @@
 //! |-----|-------------|-------|----------------|
 //! | `w` | `0` = aucune, `1` = toutes scènes, `2` = Mode 7 ⇒ défaut | mode d'extension | A1 (géométrie A2+) |
 //! | `s` | `0` = safe (défaut), `1` = unsafe, `2` = clip | sprites dans les marges | A3 |
-//! | `W` | `≤ 200` = colonnes par côté (arrondi multiple de 8), `> 200` = ratio décimal (ex. `1609` = 16:9) | largeur/ratio | A2 |
-//! | `S` | `2` = activé (sinon désactivé) | stretch des fenêtres (`f(x)=2x−128`) | A5 |
-//! | `i` | `0` = none, `1` = outside (défaut), `2` = outside&always, `3` = all | ignore window | A5 |
-//! | `I` | entier (`> 255` → 128) | x de repli des fenêtres (défaut 128) | A5 |
-//! | `o` | `1` = activé | overscan (affichage, réservé) | affichage |
-//! | `p` | `1` = activé | correction d'aspect des pixels (affichage, réservé) | affichage |
+//! | `W` | `≤ 200` = colonnes par côté (multiple de 8), `> 200` = ratio décimal (ex. `1609` = 16:9) | largeur/ratio, voir [`WidescreenConfig::margin`] | A2 |
+//! | `S` | `2` = activé (sinon désactivé) | stretch des fenêtres (`f(x)=2x−128`) en trame élargie | A5 |
+//! | `i` | `0` = none, `1` = outside (défaut), `2` = outside&always, `3` = all | ignore window sur les pixels des marges | A5 |
+//! | `I` | entier (`> 255` → 128) | x de repli des fenêtres ignorées (défaut 128) | A5 |
+//! | `o` | `1` = activé | overscan (affichage 224/216 lignes ; entre aussi dans le calcul de marge des ratios `W > 200`) | A2/affichage |
+//! | `p` | `1` = activé | correction d'aspect des pixels (PAR 8:7 ; affichage et calcul de marge des ratios `W > 200`) | A2/affichage |
 //! | `b`/`B`/`c`/`C` | voir [`BgWs`] | BG1/2/3/4 | A4 |
 //! | `m` | `0` = off, `1..=10` = lignes, `11..=20` = assombrir (alpha `1..=10`) | marqueur de debug des marges | A2 |
 //!
@@ -28,6 +28,10 @@
 //! collectées par [`parse_bso`] à des fins de diagnostic.
 
 use std::path::{Path, PathBuf};
+
+/// Marge horizontale maximale (colonnes par côté) : 128 → 512×224 en basse
+/// résolution (8:3, maximum SNES widescreen), 1024×448 en hi-res (×2).
+pub const WIDESCREEN_MAX_MARGIN: usize = 128;
 
 /// Mode d'activation de l'extension horizontale (clé `w`).
 ///
@@ -219,7 +223,9 @@ pub struct WidescreenConfig {
     /// le 4:3 même si l'extension est demandée.
     pub mode: WsMode,
     /// Clé `W` : colonnes ajoutées par côté (≤ 200) ou ratio décimal
-    /// (> 200, ex. `1609`). Interprétation géométrique en M5-A2 (défaut 48).
+    /// (> 200, ex. `1609`). Résolue en marge (0..=128, multiple de 8) par
+    /// [`WidescreenConfig::margin`] ; défaut 48 (352×224, 16:9 avec le PAR
+    /// 8:7 de référence SnesLab/bsnes-hd).
     pub width: u16,
     /// Clé `s` : sprites dans les marges (M5-A3, actif en trame élargie).
     pub sprites: WsObj,
@@ -237,14 +243,27 @@ pub struct WidescreenConfig {
     /// Clé `I` : coordonnée x de repli (0..=255) utilisée pour les fenêtres
     /// ignorées dans les marges (défaut 128 = centre).
     pub fallback_x: u8,
-    /// Clé `o` : overscan (affichage, réservé).
+    /// Clé `o` : overscan. Sémantique d'**affichage** (branchée plus tard
+    /// côté frontend/overlay) : `true` = 224 lignes actives NTSC (pas de
+    /// recadrage overscan), `false` = 216 lignes (recadrage 12 lignes, défaut
+    /// bsnes-hd). Le PPU expose la valeur via [`WidescreenConfig`] sans
+    /// changer le rendu 4:3 ; elle entre aussi dans le calcul de
+    /// [`WidescreenConfig::margin`] pour les ratios `W > 200`.
     pub overscan: bool,
-    /// Clé `p` : correction d'aspect des pixels (affichage, réservé).
+    /// Clé `p` : correction d'aspect des pixels (PAR). Sémantique
+    /// d'**affichage** : `true` = étirement horizontal 8:7 des pixels SNES
+    /// (équivalent PAR ~1,14), `false` = pixels carrés. Le PPU expose la
+    /// valeur sans changer le rendu 4:3 ; elle entre aussi dans le calcul de
+    /// [`WidescreenConfig::margin`] pour les ratios `W > 200`.
     pub pixel_aspect: bool,
     /// Clés `b`/`B`/`c`/`C` : politique d'extension BG1..4 (M5-A4, mode
     /// `All` sur les modes 0–6 ; Mode 7 toujours étendu).
     pub bg: [BgWs; 4],
-    /// Clé `m` : marqueur de debug des marges (M5-A2).
+    /// Clé `m` : marqueur de debug des marges (M5-A2) : lignes pointillées
+    /// aux colonnes adjacentes à la zone native (`Lines`) ou assombrissement
+    /// de toute la largeur des marges (`Darken`), avec `alpha` 1..=10
+    /// (poids de l'original : `(c·alpha + b)/(alpha+1)`), appliqué après
+    /// composition et jamais en 4:3.
     pub marker: WsMarker,
 }
 
@@ -274,6 +293,53 @@ pub struct ParsedBso {
 }
 
 impl WidescreenConfig {
+    /// Marge horizontale par côté (0..=128, multiple de 8) résolue depuis la
+    /// clé `W`, selon la formule bsnes-hd `HdToolkit::determineWsExt` :
+    ///
+    /// - `W ≤ 200` : `W` colonnes par côté, ramenées au multiple de 8
+    ///   inférieur (`+0,5` avant troncature si `o` ou `p` est actif, comme
+    ///   bsnes-hd) ;
+    /// - `W > 200` : ratio décimal `WWWH` (`w = W / 100`, `h = W % 100`, ex.
+    ///   `1609` = 16:9, `201` = 2:1, `2109` = 21:9). Largeur =
+    ///   `hauteur × w / h`, avec hauteur de référence 216 (`o` off) ou 224
+    ///   (`o` on), corrigée du PAR 8:7 (`× 7/8`) si `p` on ; marge =
+    ///   `(largeur − 256) / 2`, arrondie au multiple de 8. Un ratio dont la
+    ///   largeur ≤ 256 (ex. `403` = 4:3 avec `o`+`p`) donne 0.
+    ///
+    /// Le résultat est borné à [`WIDESCREEN_MAX_MARGIN`] (512×224 max).
+    /// `W = 0` ou un ratio invalide (`h = 0`) donnent 0 (rendu natif).
+    pub fn margin(&self) -> usize {
+        let ws = u32::from(self.width);
+        let mut val: f64;
+        if ws > 200 {
+            let w = f64::from(ws / 100);
+            let h = f64::from(ws % 100);
+            if h == 0.0 {
+                return 0;
+            }
+            val = if self.overscan { 224.0 } else { 216.0 };
+            val *= w;
+            val /= h;
+            if self.pixel_aspect {
+                val *= 7.0;
+                val /= 8.0;
+            }
+            if val <= 256.0 {
+                return 0;
+            }
+            val -= 256.0;
+            val /= 2.0;
+        } else {
+            val = f64::from(ws);
+        }
+        val /= 8.0;
+        if self.overscan || self.pixel_aspect {
+            val += 0.5;
+        }
+        let count = val as usize; // troncature comme `(int)val` de bsnes-hd
+        (count * 8).min(WIDESCREEN_MAX_MARGIN)
+    }
+
     /// Sérialise la configuration au format `.bso` canonique
     /// (`w s W S i I o p b B c C m`). `parse(serialize(cfg)) == cfg`.
     pub fn to_bso_string(&self) -> String {
@@ -674,6 +740,76 @@ m :    0    % no ws markers %
             },
         };
         assert_eq!(parse_bso(&cfg.to_bso_string()).config, cfg);
+    }
+
+    #[test]
+    fn margin_from_bso_width_and_ratios() {
+        let with = |width: u16| WidescreenConfig {
+            width,
+            ..WidescreenConfig::default()
+        };
+        // W ≤ 200 : colonnes par côté, multiple de 8 inférieur, borné à 128.
+        assert_eq!(with(0).margin(), 0);
+        assert_eq!(with(7).margin(), 0);
+        assert_eq!(with(8).margin(), 8);
+        assert_eq!(with(47).margin(), 40);
+        assert_eq!(with(48).margin(), 48);
+        assert_eq!(with(64).margin(), 64);
+        assert_eq!(with(96).margin(), 96);
+        assert_eq!(with(128).margin(), 128);
+        assert_eq!(with(129).margin(), 128);
+        assert_eq!(with(200).margin(), 128); // borné à 512×224
+
+        // W > 200 : ratio décimal, défauts p=off o=off (hauteur 216).
+        assert_eq!(with(1609).margin(), 64); // 16:9
+        assert_eq!(with(201).margin(), 88); // 2:1
+        assert_eq!(with(2109).margin(), 120); // 21:9 (124 -> tronqué à 120)
+        assert_eq!(with(403).margin(), 16); // 4:3
+        // Ratios invalides ou trop étroits -> marge 0 (rendu natif).
+        assert_eq!(with(250).margin(), 0); // 2:50
+        assert_eq!(with(300).margin(), 0); // h = 0
+        assert_eq!(with(1600).margin(), 0); // h = 0
+        assert_eq!(with(9999).margin(), 0); // 99:99 = 1 -> 216 ≤ 256
+
+        // p (PAR 8:7) et o (overscan 224) modifient le calcul comme bsnes-hd.
+        let with_po = |width: u16, pixel_aspect: bool, overscan: bool| WidescreenConfig {
+            width,
+            pixel_aspect,
+            overscan,
+            ..WidescreenConfig::default()
+        };
+        assert_eq!(with_po(1609, true, true).margin(), 48); // 352×224 (défaut)
+        assert_eq!(with_po(201, true, true).margin(), 72);
+        assert_eq!(with_po(2109, true, true).margin(), 104);
+        assert_eq!(with_po(403, true, true).margin(), 0); // 4:3 + PAR -> 256 px
+        assert_eq!(with_po(1609, false, true).margin(), 72);
+        assert_eq!(with_po(1609, true, false).margin(), 40);
+        assert_eq!(with_po(1609, false, false).margin(), 64);
+        // W ≤ 200 : +0,5 avant troncature si o ou p actif (arrondi supérieur).
+        assert_eq!(with_po(52, false, false).margin(), 48);
+        assert_eq!(with_po(52, false, true).margin(), 56);
+        assert_eq!(with_po(52, true, false).margin(), 56);
+    }
+
+    #[test]
+    fn par_overscan_and_width_round_trip() {
+        let parsed = parse_bso("W1609p1o1m15");
+        let cfg = parsed.config;
+        assert_eq!(cfg.width, 1609);
+        assert!(cfg.pixel_aspect);
+        assert!(cfg.overscan);
+        assert_eq!(cfg.margin(), 48);
+        assert_eq!(
+            cfg.marker,
+            WsMarker {
+                kind: WsMarkerKind::Darken,
+                alpha: 5
+            }
+        );
+        // Ordre canonique : ... o p ... m.
+        let text = cfg.to_bso_string();
+        assert!(text.contains("W1609S0i1I128o1p1"));
+        assert_eq!(parse_bso(&text).config, cfg);
     }
 
     #[test]

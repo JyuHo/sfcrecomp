@@ -7,23 +7,23 @@
 //! dots actifs et `prepare_line` au début de chaque ligne visible.
 
 use crate::Region;
-use crate::widescreen::{BgWs, WidescreenConfig, WsIgnoreWindow, WsMode, WsObj};
+use crate::widescreen::{BgWs, WidescreenConfig, WsIgnoreWindow, WsMarkerKind, WsMode, WsObj};
 
-/// Marge horizontale (en dots basse résolution) ajoutée de chaque côté en mode
-/// 16:9 : 256 + 2×48 = 352 dots, soit 16:9 étiré avec le PAR SNES (référence
-/// SNESLab/bsnes-hd : 352×224, 48 colonnes ajoutées de chaque côté). En
-/// hi-res, chaque dot produit 2 pixels : 512 + 4×48 = 704 pixels.
+/// Marge horizontale (en dots basse résolution) du profil par défaut (`W` =
+/// 48) : 256 + 2×48 = 352 dots, soit 16:9 étiré avec le PAR SNES (référence
+/// SNESLab/bsnes-hd : 352×224, 48 colonnes ajoutées de chaque côté). La marge
+/// effective d'une trame est dynamique (0..=128) : voir
+/// [`WidescreenConfig::margin`].
 pub const WIDESCREEN_MARGIN: usize = 48;
-/// Marge horizontale maximale supportée par les buffers widescreen (M5-A2 :
-/// 512×224, 8:3, soit 128 colonnes de chaque côté).
-pub const WIDESCREEN_MAX_MARGIN: usize = 128;
+pub use crate::widescreen::WIDESCREEN_MAX_MARGIN;
 /// Décalage d'indexation des buffers sprite étendus : un dot virtuel
 /// `x ∈ [-128, 384)` est stocké à l'indice `x + SPRITE_X_OFFSET`.
 const SPRITE_X_OFFSET: usize = WIDESCREEN_MAX_MARGIN;
 /// Largeur des buffers sprite étendus (zone visible maximale : 512 dots).
 const SPRITE_BUF_W: usize = 256 + 2 * WIDESCREEN_MAX_MARGIN;
-/// Capacité maximale des framebuffers (hi-res élargi).
-const FB_MAX_W: usize = 512 + WIDESCREEN_MARGIN * 4;
+/// Capacité maximale des framebuffers : 512×224 en basse résolution
+/// (marge 128) et 1024×478 en hi-res/entrelacé avec overscan.
+const FB_MAX_W: usize = 512 + WIDESCREEN_MAX_MARGIN * 4;
 const FB_MAX_H: usize = 478;
 const FB_MAX_BYTES: usize = FB_MAX_W * FB_MAX_H * 3;
 
@@ -562,14 +562,15 @@ impl Ppu {
         self.screen_interlace = screen_interlace;
         self.frame_margin =
             if self.widescreen_requested && self.widescreen_config.mode != WsMode::None {
-                WIDESCREEN_MARGIN
+                self.widescreen_config.margin()
             } else {
                 0
             };
         let active_lines = visible_lines.min(239);
         if self.frame_margin > 0 {
-            // 16:9 : largeur étendue, lignes actives recadrées (pas de bandes
-            // noires d'overscan intégrées) ; même taille de pixel qu'en 4:3.
+            // Widescreen : largeur étendue (marge dynamique 0..=128 issue de
+            // `W`), lignes actives recadrées (pas de bandes noires d'overscan
+            // intégrées) ; même taille de pixel qu'en 4:3.
             self.width = if high_res_output {
                 512 + self.frame_margin * 4
             } else {
@@ -1679,6 +1680,54 @@ impl Ppu {
         self.sprite_indexes = [0xFF; 32];
     }
 
+    /// Marqueur de marges actif pour la trame courante (clé `m`, M5-A2).
+    /// Masqué en 4:3, sans marqueur, ou en mode `Mode 7` hors scène Mode 7
+    /// (parité bsnes-hd : `wsm = 0` quand `widescreen() == 0 || wsOverride()`).
+    fn wide_marker_active(&self) -> bool {
+        self.frame_margin > 0
+            && self.widescreen_config.marker.kind != WsMarkerKind::Off
+            && !(self.widescreen_config.mode == WsMode::Mode7 && (self.bgmode & 7) != 7)
+    }
+
+    /// Applique le marqueur `m` à un pixel de sortie (ligne `row`, colonne
+    /// `col` du framebuffer) après composition. Les motifs sont évalués en
+    /// dots virtuels (largeur `256 + 2·marge`) :
+    /// - `Lines` : colonnes adjacentes à la zone native (dots `marge−1` et
+    ///   `marge+256`), pointillés `b = 0` / `255` par blocs de 4 lignes ;
+    /// - `Darken` : toutes les colonnes des marges (`b = 0`).
+    ///
+    /// Mélange bsnes-hd : `(canal·alpha + b) / (alpha + 1)` avec `alpha`
+    /// 1..=10 (poids de l'original). Jamais appliqué en 4:3.
+    fn apply_wide_marker(&self, row: usize, col: usize, rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+        if !self.wide_marker_active() {
+            return rgb;
+        }
+        let margin = self.frame_margin;
+        let dot = if self.high_res_output { col / 2 } else { col };
+        let marker = self.widescreen_config.marker;
+        let inside = match marker.kind {
+            WsMarkerKind::Off => false,
+            WsMarkerKind::Lines => dot == margin - 1 || dot == margin + 256,
+            WsMarkerKind::Darken => dot < margin || dot >= margin + 256,
+        };
+        if !inside {
+            return rgb;
+        }
+        let b: u32 = match marker.kind {
+            WsMarkerKind::Lines => {
+                if (row / 4) % 2 == 0 {
+                    0
+                } else {
+                    255
+                }
+            }
+            _ => 0,
+        };
+        let alpha = u32::from(marker.alpha.clamp(1, 10));
+        let blend = |c: u8| -> u8 { ((u32::from(c) * alpha + b) / (alpha + 1)) as u8 };
+        (blend(rgb.0), blend(rgb.1), blend(rgb.2))
+    }
+
     pub fn prepare_line(&mut self, v_line: u16, _row: usize) {
         self.line_prepared = true;
         self.line_v = v_line;
@@ -1714,14 +1763,16 @@ impl Ppu {
                 let scanline = _row + self.row_offset;
                 let y0 = scanline * 2;
                 let write_pair = |ppu: &mut Ppu, out_dot: usize, rgb: (u8, u8, u8)| {
+                    let left = ppu.apply_wide_marker(_row, out_dot * 2, rgb);
+                    let right = ppu.apply_wide_marker(_row, out_dot * 2 + 1, rgb);
                     if interlace {
                         let y = y0 + if ppu.field { 1 } else { 0 };
-                        ppu.write_pixel(y, out_dot * 2, rgb);
-                        ppu.write_pixel(y, out_dot * 2 + 1, rgb);
+                        ppu.write_pixel(y, out_dot * 2, left);
+                        ppu.write_pixel(y, out_dot * 2 + 1, right);
                     } else {
                         for y in [y0, y0 + 1] {
-                            ppu.write_pixel(y, out_dot * 2, rgb);
-                            ppu.write_pixel(y, out_dot * 2 + 1, rgb);
+                            ppu.write_pixel(y, out_dot * 2, left);
+                            ppu.write_pixel(y, out_dot * 2 + 1, right);
                         }
                     }
                 };
@@ -1740,12 +1791,15 @@ impl Ppu {
                 for i in 0..margin {
                     let vx = -(margin as i32) + i as i32;
                     let rgb = self.compute_wide_rgb(vx, _row);
+                    let rgb = self.apply_wide_marker(_row, i, rgb);
                     self.write_pixel(out_row, i, rgb);
                 }
                 for i in 0..margin {
                     let vx = 256 + i as i32;
                     let rgb = self.compute_wide_rgb(vx, _row);
-                    self.write_pixel(out_row, 256 + margin + i, rgb);
+                    let out_col = 256 + margin + i;
+                    let rgb = self.apply_wide_marker(_row, out_col, rgb);
+                    self.write_pixel(out_row, out_col, rgb);
                 }
                 self.line_drawn = self.width;
             }
@@ -2980,7 +3034,9 @@ impl Ppu {
             self.hires_prev_main = [0; 3];
             self.hires_prev_allow = false;
             self.hires_prev_sub_present = false;
-            self.write_highres_pair(out_dot, row_active, (0, 0, 0), (0, 0, 0));
+            let sub = self.apply_wide_marker(row_active, out_dot * 2, (0, 0, 0));
+            let main = self.apply_wide_marker(row_active, out_dot * 2 + 1, (0, 0, 0));
+            self.write_highres_pair(out_dot, row_active, sub, main);
             return;
         }
         let backdrop = LayerPixel {
@@ -3024,12 +3080,9 @@ impl Ppu {
         self.hires_prev_main = main_orig;
         self.hires_prev_allow = main_allow;
         self.hires_prev_sub_present = sub_present;
-        self.write_highres_pair(
-            out_dot,
-            row_active,
-            Self::rgb_from_5(sub5),
-            Self::rgb_from_5(main5),
-        );
+        let sub = self.apply_wide_marker(row_active, out_dot * 2, Self::rgb_from_5(sub5));
+        let main = self.apply_wide_marker(row_active, out_dot * 2 + 1, Self::rgb_from_5(main5));
+        self.write_highres_pair(out_dot, row_active, sub, main);
     }
 
     fn sample_screens_hires(
@@ -3470,7 +3523,9 @@ fn tile_pixel_color(bpp: u8, chr_data: &[u16; 4], shift: u32) -> u8 {
 mod tests {
     use super::*;
     use crate::Region;
-    use crate::widescreen::{BgWs, WidescreenConfig, WsIgnoreWindow, WsMode, WsObj};
+    use crate::widescreen::{
+        BgWs, WidescreenConfig, WsIgnoreWindow, WsMarker, WsMarkerKind, WsMode, WsObj,
+    };
 
     /// Scène synthétique sprite : backdrop bleu, tuile 0 pleine couleur 1
     /// (rouge en palette 0, vert en palette 1), OBJ seuls, luminosité max.
@@ -4039,6 +4094,309 @@ mod tests {
         ppu.write_reg(0x27, 100);
         assert_eq!(ppu.compute_wide_rgb(-10, 1), BLUE);
         assert_eq!(ppu.compute_wide_rgb(260, 1), RED);
+    }
+
+    #[test]
+    fn widescreen_geometry_variable_margin() {
+        // W = 48/64/96/128 : géométrie basse résolution, hi-res et overscan.
+        for (w, margin) in [(48u16, 48usize), (64, 64), (96, 96), (128, 128)] {
+            let mut ppu = Ppu::new(Region::Ntsc);
+            ppu.set_widescreen(true);
+            ppu.set_widescreen_config(WidescreenConfig {
+                width: w,
+                ..WidescreenConfig::default()
+            });
+            ppu.bgmode = 1;
+            ppu.begin_frame(224, false);
+            assert_eq!(ppu.frame_margin(), margin, "W={w}");
+            let wpx = 256 + margin * 2;
+            assert_eq!((ppu.width, ppu.height, ppu.row_offset), (wpx, 224, 0));
+            assert_eq!(ppu.frame_rgb().len(), wpx * 224 * 3);
+            // Overscan : 239 lignes actives conservées.
+            ppu.begin_frame(239, true);
+            assert_eq!((ppu.width, ppu.height), (wpx, 239));
+            // Hi-res mode 5 : 2 pixels par dot, 448 lignes ; 478 avec overscan.
+            ppu.bgmode = 5;
+            let hw = 512 + margin * 4;
+            ppu.begin_frame(224, false);
+            assert_eq!((ppu.width, ppu.height), (hw, 448));
+            assert_eq!(ppu.frame_rgb().len(), hw * 448 * 3);
+            ppu.begin_frame(239, true);
+            assert_eq!((ppu.width, ppu.height), (hw, 478));
+            if margin == 128 {
+                assert_eq!((wpx, hw), (512, 1024)); // maxima 512×224 / 1024×478
+            }
+            // Retour natif 4:3 inchangé (256×239 / 512×478).
+            ppu.bgmode = 1;
+            ppu.set_widescreen(false);
+            ppu.begin_frame(224, false);
+            assert_eq!((ppu.width, ppu.height, ppu.row_offset), (256, 239, 7));
+            ppu.bgmode = 5;
+            ppu.begin_frame(224, false);
+            assert_eq!((ppu.width, ppu.height, ppu.row_offset), (512, 478, 7));
+        }
+        // Ratios décimaux (p/o par défaut off) : 16:9 -> 64, 2:1 -> 88,
+        // 21:9 -> 120.
+        for (w, margin) in [(1609u16, 64usize), (201, 88), (2109, 120)] {
+            let mut ppu = Ppu::new(Region::Ntsc);
+            ppu.set_widescreen(true);
+            ppu.set_widescreen_config(WidescreenConfig {
+                width: w,
+                ..WidescreenConfig::default()
+            });
+            ppu.begin_frame(224, false);
+            assert_eq!(ppu.frame_margin(), margin, "W={w}");
+            assert_eq!(ppu.width, 256 + 2 * margin);
+            assert_eq!(ppu.height, 224);
+        }
+        // Ratio 16:9 avec p+o -> 48 (352×224, profil par défaut).
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(WidescreenConfig {
+            width: 1609,
+            pixel_aspect: true,
+            overscan: true,
+            ..WidescreenConfig::default()
+        });
+        ppu.begin_frame(224, false);
+        assert_eq!((ppu.frame_margin(), ppu.width), (48, 352));
+        // Marge nulle (W=250 -> ratio 2:50 trop étroit) : 4:3 natif.
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(WidescreenConfig {
+            width: 250,
+            ..WidescreenConfig::default()
+        });
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.frame_margin(), 0);
+        assert_eq!((ppu.width, ppu.height, ppu.row_offset), (256, 239, 7));
+    }
+
+    fn marker_ppu(mode: WsMode, bgmode: u8, marker: WsMarker) -> Ppu {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = bgmode;
+        ppu.tm = 0; // backdrop seul
+        ppu.inidisp = 0x0F;
+        ppu.cgram[0] = 0x7C00; // backdrop bleu
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode,
+            marker,
+            ..WidescreenConfig::default()
+        });
+        ppu
+    }
+
+    fn render_marker_line(ppu: &mut Ppu, row_active: usize) -> Vec<(u8, u8, u8)> {
+        ppu.prepare_line(row_active as u16 + 1, row_active);
+        for x in 0..256 {
+            ppu.render_pixel(x, row_active);
+        }
+        let y = row_active + ppu.row_offset;
+        let w = ppu.width;
+        (0..w)
+            .map(|col| {
+                let off = (y * w + col) * 3;
+                (ppu.fb[off], ppu.fb[off + 1], ppu.fb[off + 2])
+            })
+            .collect()
+    }
+
+    #[test]
+    fn widescreen_markers_lines_darken_and_suppression() {
+        // Lignes pointillées alpha 1, marge 48 : colonnes 47 et 304.
+        let mut ppu = marker_ppu(
+            WsMode::All,
+            1,
+            WsMarker {
+                kind: WsMarkerKind::Lines,
+                alpha: 1,
+            },
+        );
+        ppu.begin_frame(224, false);
+        let row0 = render_marker_line(&mut ppu, 0);
+        assert_eq!(row0.len(), 352);
+        // Ligne 0 : (0/4)%2 == 0 -> b=0 -> bleu (0,0,255) -> (0,0,127).
+        assert_eq!(row0[47], (0, 0, 127));
+        assert_eq!(row0[304], (0, 0, 127));
+        assert_eq!(row0[46], BLUE);
+        assert_eq!(row0[305], BLUE);
+        assert_eq!(row0[48 + 10], BLUE); // centre jamais marqué
+        // Ligne 4 : (4/4)%2 == 1 -> b=255 -> (127,127,255).
+        let row4 = render_marker_line(&mut ppu, 4);
+        assert_eq!(row4[47], (127, 127, 255));
+        assert_eq!(row4[304], (127, 127, 255));
+        assert_eq!(row4[46], BLUE);
+
+        // Assombrissement alpha 2 : toute la largeur des marges, b=0,
+        // (255*2)/3 = 170 ; centre intact.
+        let mut ppu = marker_ppu(
+            WsMode::All,
+            1,
+            WsMarker {
+                kind: WsMarkerKind::Darken,
+                alpha: 2,
+            },
+        );
+        ppu.begin_frame(224, false);
+        let row = render_marker_line(&mut ppu, 0);
+        for col in [0usize, 46, 47, 304, 351] {
+            assert_eq!(row[col], (0, 0, 170), "darken col {col}");
+        }
+        assert_eq!(row[48], BLUE);
+        assert_eq!(row[303], BLUE);
+
+        // Mode 7 par défaut : marqueurs masqués hors scène Mode 7 (scène 1).
+        let mut ppu = marker_ppu(
+            WsMode::Mode7,
+            1,
+            WsMarker {
+                kind: WsMarkerKind::Darken,
+                alpha: 2,
+            },
+        );
+        ppu.begin_frame(224, false);
+        let row = render_marker_line(&mut ppu, 0);
+        assert_eq!(row[0], BLUE);
+        assert_eq!(row[351], BLUE);
+        // En scène Mode 7, les marqueurs sont actifs.
+        ppu.bgmode = 7;
+        let row = render_marker_line(&mut ppu, 0);
+        assert_eq!(row[0], (0, 0, 170));
+        assert_eq!(row[351], (0, 0, 170));
+
+        // 4:3 natif : aucun marqueur, même avec la clé m.
+        let mut ppu = marker_ppu(
+            WsMode::All,
+            1,
+            WsMarker {
+                kind: WsMarkerKind::Darken,
+                alpha: 1,
+            },
+        );
+        ppu.set_widescreen(false);
+        ppu.begin_frame(224, false);
+        let row = render_marker_line(&mut ppu, 0);
+        assert_eq!(row.len(), 256);
+        assert_all(&row, BLUE, "4:3 marqueur ignoré");
+
+        // Hi-res mode 5 : marqueurs par dot (colonnes 2*dot et 2*dot+1) à
+        // 2*(marge-1)=94..95 et 2*(marge+256)=608..609 (largeur 704).
+        let mut ppu = marker_ppu(
+            WsMode::All,
+            5,
+            WsMarker {
+                kind: WsMarkerKind::Lines,
+                alpha: 1,
+            },
+        );
+        ppu.begin_frame(224, false);
+        let row = render_marker_line(&mut ppu, 0);
+        assert_eq!(row.len(), 704);
+        for col in [94usize, 95, 608, 609] {
+            assert_eq!(row[col], (0, 0, 127), "hires marqueur col {col}");
+        }
+        for col in [92usize, 93, 96, 97, 606, 607, 610] {
+            assert_eq!(row[col], BLUE, "hires hors marqueur col {col}");
+        }
+    }
+
+    #[test]
+    fn wide_variable_margin_direct_sampling_and_sprites() {
+        // Marge 128 (512×224) : échantillonnage direct BG jusqu'au bord droit
+        // de la carte 64 tuiles (x=383 -> colonne 51 < 64).
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::All,
+            width: 128,
+            bg: [BgWs::On, BgWs::Off, BgWs::Off, BgWs::Off],
+            ..WidescreenConfig::default()
+        });
+        ppu.begin_frame(224, false);
+        assert_eq!((ppu.width, ppu.frame_margin()), (512, 128));
+        assert_eq!(ppu.compute_wide_rgb(383, 0), RED);
+        assert_eq!(ppu.compute_wide_rgb(300, 0), RED);
+        // Marge gauche au-delà du début de carte (sans rebouclage) : backdrop.
+        assert_eq!(ppu.compute_wide_rgb(-128, 0), BLUE);
+
+        // Sprites unsafe en marge 96 : fenêtre visible [-96, 352).
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        ppu.widescreen_config.width = 96;
+        place_sprite(&mut ppu, 0, 330, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_eq!(row.len(), 448);
+        assert_span(&row, 96 + 330..96 + 338, RED, "sprite marge 96");
+        assert_eq!(row[96 + 329], BLUE);
+        assert_eq!(row[96 + 338], BLUE);
+
+        // Sprite à cheval sur le bord visible droit (x=350..357) : seuls les
+        // pixels 350..351 (dots < 352) sont dessinés, sans débordement.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        ppu.widescreen_config.width = 96;
+        place_sprite(&mut ppu, 0, 350, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_eq!(row.len(), 448);
+        assert_eq!(row[446], RED);
+        assert_eq!(row[447], RED);
+
+        // Marge max 128 : sprite à x=380..387, seuls 380..383 visibles.
+        let mut ppu = sprite_scene(WsMode::All, WsObj::Unsafe);
+        ppu.widescreen_config.width = 128;
+        place_sprite(&mut ppu, 0, 380, 0);
+        let row = render_sprite_line(&mut ppu);
+        assert_eq!(row.len(), 512);
+        assert_span(&row, 128 + 380..128 + 384, RED, "sprite marge 128");
+        assert_eq!(row[128 + 379], BLUE);
+    }
+
+    #[test]
+    fn wide_policy_crop_auto_hi_res_halves() {
+        // Test dédié de l'état CropAuto hi-res : deux états indépendants par
+        // demi-pixel (0 = sous-écran/gauche, 1 = écran principal/droite),
+        // utilisés par `sample_screens_hires`.
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_bg1(BgWs::CropAuto));
+        ppu.begin_frame(224, false);
+        let black = Some(LayerPixel {
+            r: 0,
+            g: 0,
+            b: 0,
+            layer: 0,
+            rank: 0,
+            obj_palette: 0,
+        });
+        let red = Some(LayerPixel {
+            r: 31,
+            g: 0,
+            b: 0,
+            layer: 0,
+            rank: 0,
+            obj_palette: 0,
+        });
+        ppu.prepare_line(1, 0);
+        // Bord gauche (<8) : noir masqué sur chaque demi-pixel ; non noir gardé.
+        assert!(ppu.filter_native_bg_sample(0, 2, 1, black).is_none());
+        assert!(ppu.filter_native_bg_sample(0, 2, 0, black).is_none());
+        assert!(ppu.filter_native_bg_sample(0, 2, 1, red).is_some());
+        // Continuité de la suite noire sur half 1 (x=7 -> x=8) ; half 0 n'a
+        // pas été affecté par la suite de half 1.
+        ppu.prepare_line(1, 0);
+        assert!(ppu.filter_native_bg_sample(0, 7, 1, black).is_none());
+        assert!(ppu.filter_native_bg_sample(0, 8, 1, black).is_none());
+        assert!(ppu.filter_native_bg_sample(0, 8, 0, black).is_some());
+        // Hors bord : un rouge réinitialise, le noir suivant est conservé.
+        assert!(ppu.filter_native_bg_sample(0, 20, 1, red).is_some());
+        assert!(ppu.filter_native_bg_sample(0, 21, 1, black).is_some());
+        // Bord droit (>=248) : noir masqué, rouge conservé.
+        assert!(ppu.filter_native_bg_sample(0, 250, 1, black).is_none());
+        assert!(ppu.filter_native_bg_sample(0, 250, 1, red).is_some());
+        // Transparent (None) réinitialise la suite.
+        ppu.prepare_line(1, 0);
+        assert!(ppu.filter_native_bg_sample(0, 7, 1, black).is_none());
+        assert!(ppu.filter_native_bg_sample(0, 8, 1, None).is_none());
+        assert!(ppu.filter_native_bg_sample(0, 9, 1, black).is_some());
     }
 
     #[test]
