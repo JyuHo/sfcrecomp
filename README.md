@@ -34,8 +34,10 @@ transitoire connue) ; SRAM `.srm` persistante (`SFCRECOMP_NO_SRAM=1` pour
 désactiver) ; horloge master NTSC 21 477 270 Hz / SPC 1 025 280 Hz, timers,
 ports et auto-joypad/lecture série alignés ; ExHiROM/ExLoROM supportés ;
 interpréteur SPC700 validé sur SingleStepTests/spc700 (**256 000 cas,
-0 échec**) ; sortie audio SDL3 en 32 040 Hz rééchantillonnée vers 48 kHz.
-Voir [docs/ROADMAP.md](docs/ROADMAP.md) et [docs/TESTING.md](docs/TESTING.md).
+0 échec**) ; sortie audio SDL3 en 32 040 Hz rééchantillonnée vers 48 kHz ;
+ludothèque GoodSNES vérifiée (1 859/1 861 archives OK en smoke test, 2
+fichiers non-jeux <32 Ko rejetés proprement). Voir
+[docs/ROADMAP.md](docs/ROADMAP.md) et [docs/TESTING.md](docs/TESTING.md).
 
 ## Structure
 

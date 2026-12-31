@@ -214,12 +214,23 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   `$20-$3F`/`$A0-$BF` ou `$80-$BF`:$6000-$7FFF, LoROM < 2 Mo sur banque
   entière). *Tales of Phantasia FR* (48 Mbit ExHiROM) devient identique à
   Mesen en vidéo et audio.
+- **SRAM réelle** : sur les 16 ROMs locales lancées 300 frames sans
+  `SFCRECOMP_NO_SRAM`, *Tales of Phantasia* et *Ys IV* initialisent leur
+  sauvegarde ; les fichiers `.srm` produits (8 192 octets) sont **identiques
+  octet pour octet** à ceux de MesenCE après la même exécution.
 - **Corpus local complet (16 ROMs, 300 frames chacune, ROMs non commitées)** :
   **16/16 audio PCM identiques** (Chrono/FF4/FF5/FF6/BoF/BoF II/Secret of
   Mana/Bahamut Lagoon/Aladdin/Tales of Phantasia : 159 861/159 861 ;
   F-Zero/Zelda ALttP : 192 033/192 033 ; Ys III/Ys IV : 159 892/159 892) et
   vidéo **15/16 à 300/300** (toutes identiques sauf *Final Fantasy IV* :
   299/300, frame 1 transitoire d'init PPU déjà connue).
+- **Ludothèque GoodSNES 2.04 (`[GoodMerged]`, 1 861 archives `.7z`)** : un
+  représentant non-hack par archive extrait et lancé 60 frames en headless
+  sans SRAM (`SFCRECOMP_NO_SRAM=1`) : **1 859 OK** (aucun panic, aucun
+  timeout ; 1 420 LoROM, 433 HiROM, 5 ExLoROM, 1 ExHiROM ; 1 681 NTSC,
+  178 PAL) ; les 2 seuls rejets sont des fichiers non-jeux de moins de 32 Ko
+  (*Super Air Diver DSP Loader*, *Super Wild Card BIOS*) proprement refusés
+  par le chargeur.
 - **SRAM persistante** : sauvegarde `.srm` à côté de la ROM
   (`<rom>.srm`), uniquement pour les cartouches à batterie avec SRAM > 0,
   relecture au démarrage, écriture seulement si la SRAM a été modifiée,
@@ -238,10 +249,9 @@ Limites M2 restantes : aucune sur le périmètre prévu.
 
 Limites M3 restantes : intégration frontend SDL de la souris, du SuperScope
 et du multitap (les protocoles cœur et l'API sont disponibles), checklist
-complète des 16 ROMs locales au-delà des 300 frames (jeu effectif, sauvegarde
-réelle) et vérification sur le corpus GoodSNES (1 861 archives) ; le harnais
-de comparaison audio PCM n'est pas encore intégré au dépôt (capture native
-MesenCore locale).
+complète des 16 ROMs locales au-delà des 300 frames (jeu effectif et sauvegarde
+de chaque titre) ; le harnais de comparaison audio PCM n'est pas encore
+intégré au dépôt (capture native MesenCore locale).
 
 ## ROMs locales et No-Intro
 

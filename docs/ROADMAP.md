@@ -43,7 +43,9 @@ jalon actif : **M3** — S-DSP fidèle et **audio PCM identique échantillon par
 échantillon à MesenCE sur les 16 ROMs locales et 17 ROMs synthétiques**, SRAM
 `.srm` persistante, horloge master/SPC, timers, ports et auto-joypad alignés,
 ExHiROM/ExLoROM ; protocoles souris/multitap/SuperScope côté cœur livrés ;
-restent leur intégration SDL et la vérification GoodSNES.
+ludothèque GoodSNES vérifiée (1 859/1 861 arch. OK, 2 fichiers <32 Ko rejetés
+proprement) ; restent l'intégration SDL des périphériques avancés et la
+checklist de jeu effectif.
 
 ---
 
@@ -183,14 +185,18 @@ c'est l'oracle maison qui servira de vérité en M4.
   tests unitaires.
 - Cartouches : **ExHiROM** et **ExLoROM** (détection + mapping), mapping SRAM
   HiROM/ExHiROM/LoROM aligné Mesen ; *Tales of Phantasia* 48 Mbit corrigé.
+- SRAM réelle : `.srm` de *Tales of Phantasia* et *Ys IV* identiques octet
+  pour octet à MesenCE après 300 frames.
+- Ludothèque GoodSNES 2.04 : 1 861 archives testées (60 frames headless),
+  1 859 OK sans panic/timeout, 2 fichiers non-jeux <32 Ko rejetés proprement.
 - Non-régression : snes-test-roms 29/29 (120 frames), Chrono 300/300, F-Zero
   160/160, les 16 ROMs locales 300 frames (audio 16/16, vidéo 15/16 + FF4
   frame 1 transitoire).
 
 **Reste à faire M3 :** intégration frontend SDL souris/SuperScope/multitap,
-checklist complète au-delà de 300 frames (jeu effectif et sauvegarde réelle
-des 16 ROMs locales), vérification sur le corpus GoodSNES, et éventuellement
-intégrer le harnais PCM audio dans `tools/`.
+checklist complète au-delà de 300 frames (jeu effectif et sauvegarde réelle de
+chaque ROM locale), et éventuellement intégrer le harnais PCM audio dans
+`tools/`.
 
 **Sortie :** émulateur/interpréteur SNES maison fiable ; checklist corpus remplie
 (boot, titre, en jeu, son, sauvegarde) ; aucun crash.
