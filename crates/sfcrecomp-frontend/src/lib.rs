@@ -821,19 +821,19 @@ impl Frontend {
                 };
             }
             2 => {
+                self.settings.aspect = if dir >= 0 {
+                    self.settings.aspect.next()
+                } else {
+                    self.settings.aspect.prev()
+                };
+            }
+            3 => {
                 let n = RES_PRESETS.len() as i32;
                 self.settings.window_preset =
                     ((self.settings.window_preset as i32 + dir).rem_euclid(n)) as usize;
                 if !self.settings.fullscreen {
                     self.apply_window_size();
                 }
-            }
-            3 => {
-                self.settings.aspect = if dir >= 0 {
-                    self.settings.aspect.next()
-                } else {
-                    self.settings.aspect.prev()
-                };
             }
             4 => {
                 self.settings.fullscreen = !self.settings.fullscreen;
