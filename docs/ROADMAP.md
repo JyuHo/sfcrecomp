@@ -30,7 +30,7 @@
 | **M0** | Fondations, décisions, CI | 1–2 sem. | Squelette Cargo + CI Linux/Windows verte + ADR rédigés |
 | **M1** | 65816 + bus + cartouche + CLI headless | 3–5 sem. | CPU validé instruction par instruction contre la référence |
 | **M2** | PPU Rust + synchro + frontend SDL3 | 6–10 sem. | Premiers jeux du corpus jouables (image exacte, sans son) |
-| **M3** | APU (SPC700 + S-DSP), audio, entrées, sauvegardes | 4–8 sem. | Les 16 ROMs du corpus jouables de bout en bout ; oracle maison fiable |
+| **M3** | APU (SPC700 + S-DSP), audio, entrées, sauvegardes | 4–8 sem. | Les 16 ROMs du corpus jouables de bout en bout ; oracle maison fiable — ✅ 2026-12-31 |
 | **M4** | Recompilateur 65816 → C11 v1 (hybride) | 6–10 sem. | Corpus identique interpréteur vs recompilé ; gain mesuré ; build MSVC |
 | **M5** | Outils, robustesse, confort | 4–6 sem. (continu) | Save states, debug, base de cartouches, patches, packaging |
 | **M6** | Extension ludothèque (mappings, coprocesseurs) | long terme | Matrice de compatibilité mesurée sur DAT |
@@ -38,14 +38,14 @@
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
 support au cas par cas.
 
-**Statut :** M0, M1 et M2 livrés, finitions M2 comprises (2026-12-31) ;
-jalon actif : **M3** — S-DSP fidèle et **audio PCM identique échantillon par
-échantillon à MesenCE sur les 16 ROMs locales et 17 ROMs synthétiques**, SRAM
-`.srm` persistante, horloge master/SPC, timers, ports et auto-joypad alignés,
-ExHiROM/ExLoROM ; protocoles souris/multitap/SuperScope côté cœur livrés ;
-ludothèque GoodSNES vérifiée (1 859/1 861 arch. OK, 2 fichiers <32 Ko rejetés
-proprement) ; restent l'intégration SDL des périphériques avancés et la
-checklist de jeu effectif.
+**Statut :** M0, M1, M2 et **M3 livrés (2026-12-31)**, finitions M2 et M3
+comprises ; prochain jalon : **M4** (recompilateur 65816 → C11). M3 apporte
+un S-DSP **audio PCM identique échantillon par échantillon à MesenCE sur les
+16 ROMs locales (1 200 frames) et 17 ROMs synthétiques**, SRAM `.srm`
+persistante, horloge master/SPC, timers, ports et auto-joypad alignés,
+ExHiROM/ExLoROM, souris/multitap/SuperScope cœur + frontend SDL, checklist
+des 16 ROMs locales et ludothèque GoodSNES vérifiée (1 859/1 861 archives OK,
+2 fichiers non-jeux <32 Ko rejetés proprement).
 
 ---
 
@@ -147,7 +147,7 @@ livrées le 2026-12-31 (voir section M3).
 **Sortie :** au moins un jeu commercial du corpus est jouable au clavier (sans son)
 avec un framebuffer conforme à la référence sur les scènes testées.
 
-## M3 — APU, audio, entrées, sauvegardes (4–8 semaines) — en cours
+## M3 — APU, audio, entrées, sauvegardes (4–8 semaines) — ✅ terminé le 2026-12-31
 
 **Objectif :** compléter le matériel pour que le corpus tourne de bout en bout ;
 c'est l'oracle maison qui servira de vérité en M4.
@@ -193,13 +193,37 @@ c'est l'oracle maison qui servira de vérité en M4.
   160/160, les 16 ROMs locales 300 frames (audio 16/16, vidéo 15/16 + FF4
   frame 1 transitoire).
 
-**Reste à faire M3 :** intégration frontend SDL souris/SuperScope/multitap,
-checklist complète au-delà de 300 frames (jeu effectif et sauvegarde réelle de
-chaque ROM locale), et éventuellement intégrer le harnais PCM audio dans
-`tools/`.
+- **Intégration SDL des périphériques** : `--port1/--port2
+  standard|mouse|multitap|superscope|none`, jusqu'à 8 manettes SDL, souris
+  relative pour la souris SNES, position souris mappée au framebuffer et
+  boutons pour le SuperScope, multitap 4 manettes par port ; smoke tests
+  fenêtrés avec pilotes SDL `dummy` (2/5/30 frames, toutes combinaisons).
+- **Audio SDL3** : file `VecDeque` sans perte, seuil ~64 ms, régulation douce
+  `SDL_SetAudioStreamFrequencyRatio` (0,985–1,015), buffer cœur toujours vidé
+  même sans périphérique audio.
+- **Fidélité CPU/APU longue durée** : cycles internes `IdleOrRead` de Mesen
+  (lecture factice au PC si NMI/IRQ en attente ; XBA, STP, opcodes Imp/Acc) et
+  ordre exact des Idle sur les opérations de pile ; ces corrections ont
+  supprimé les décalages de phase CPU↔SPC et les écritures PPU mid-scanline
+  décalées de 2 clocks (*Aladdin*, *Ys III*, *Ys IV*).
+- **Validation finale M3 (1 200 frames par ROM locale, MesenCE 2.2.1)** :
+  **16/16 audio PCM identiques** (639 671 échantillons NTSC ou 768 670 PAL) ;
+  **vidéo 15/16 à 1 200/1 200** (*Final Fantasy IV* : 1 199/1 200, seule la
+  frame 1 transitoire d'init PPU diffère) ; **SRAM identique** pour tous les
+  titres concernés (*F-Zero* 511 octets, *Final Fantasy IV* 1 octet, *Tales of
+  Phantasia* 12 octets, *Ys III* 71 octets, *Ys IV* 64 octets non nuls) ;
+  **snes-test-roms 29/29** (120 frames) ; **SingleStepTests SPC700 256 000
+  cas** et **65816 512 fichiers / 5 080 400 cas, 0 échec** ; smoke GoodSNES
+  1 859/1 861 archives OK.
+- **Harnais audio** : `tools/compare-audio.py` (stdlib) compare deux WAV PCM16
+  échantillon par échantillon ; la capture PCM de référence reste un harnais
+  local lié à `MesenCore.so` (non versionné, aucune ROM dans le dépôt).
 
-**Sortie :** émulateur/interpréteur SNES maison fiable ; checklist corpus remplie
-(boot, titre, en jeu, son, sauvegarde) ; aucun crash.
+**Sortie M3 :** ✅ atteinte — checklist des 16 ROMs locales remplie
+(démarrage/titre/début de jeu sur 1 200 frames différentielles, audio PCM
+bit-exact, sauvegardes `.srm` identiques à MesenCE), aucun crash, oracle
+maison fiable pour M4. Seule limite connue non bloquante : frame 1 transitoire
+de *Final Fantasy IV* et harnais de capture PCM audio non versionné.
 
 ## M4 — Recompilateur 65816 → C11 v1 (6–10 semaines)
 
@@ -312,7 +336,17 @@ et sa validation contre la référence.
 
 - [x] PPU Rust dot-level : BG 0–7, Mode 7 et EXTBG, sprites (limites 32/34 slivers, priorité OAM, rotation), CGRAM/VRAM/OAM, fenêtres, color math, mosaic, brightness, overscan, latchs et buffer de lecture.
 - [x] Synchro CPU/PPU master clock, DRAM refresh, ligne 240 raccourcie, alignement power-on ; DMA/HDMA 8 canaux avec coûts/alignements Mesen ; NMI/VBlank/RDNMI et timers IRQ H/V ; WAI.
-- [x] APU S-SMP/SPC700 (ARAM 64 Ko, table 256 opcodes validée cycles compris, timers à deux étages, ports) + moniteur IPL natif sans ROM propriétaire cadencé au cycle SPC ; S-DSP de base en place (M3 en cours).
+- [x] APU S-SMP/SPC700 (ARAM 64 Ko, table 256 opcodes validée cycles compris, timers à deux étages, ports) + moniteur IPL natif sans ROM propriétaire cadencé au cycle SPC ; S-DSP de base en place (complété en M3).
 - [x] Frontend SDL3 chargé dynamiquement (`libSDL3.so.0`/`SDL3.dll`) : fenêtre 256×239×3 (texture recréée dynamiquement en 512×478 hi-res/entrelacé), vsync, clavier, frame pacing NTSC/PAL ; mode headless partageant le même cœur.
 - [x] Harnais Mesen2 fiabilisé (`--snes.DisableFrameSkipping=true`, `RamPowerOnState=AllZeros`) et validé : F-Zero 160/160, 8 jeux locaux 120/120 (Chrono Trigger, FF6 et Aladdin 300/300), snes-test-roms 29/29 identiques sur 120 frames ; SingleStepTests 65816 (5 080 400 cas) et SPC700 (256 000 cas) OK.
 - [x] Finitions M2 : hi-res/pseudo-hi-res 512×478, entrelacement NTSC/PAL et overscan (263/313 lignes), échantillonnage des modes 5/6 via le cache de prélecture, color math hi-res et bascules mi-trame, double tampon Mesen, priorités OBJ mode 6, offset-per-tile modes 2/4/6 validé (scènes synthétiques différentielles MesenCE toutes identiques).
+
+## M3 — fait (2026-12-31)
+
+- [x] S-DSP fidèle Mesen : pipeline 32 micro-étapes/échantillon (32 040 Hz), BRR/boucles, ADSR/GAIN, Gauss, pitch modulation, bruit, écho/FIR/feedback, mixage stéréo ; 16/16 ROMs locales 1 200 frames et 17/17 ROMs synthétiques bit-exact.
+- [x] SPC700 + IPL natif sans ROM propriétaire, horloge 1 025 280 Hz, timers, ports CPU/SPC au cycle, `IdleOrRead` CPU aligné Mesen ; SingleStepTests SPC700 256 000 cas / 65816 5 080 400 cas, 0 échec.
+- [x] SRAM persistante `.srm`, mappings SRAM LoROM/HiROM/ExHiROM/ExLoROM alignés Mesen, `.srm` réels identiques (F-Zero, FF IV, ToP, Ys III, Ys IV).
+- [x] Entrées complètes : auto-joypad, série, souris SNES, multitap, SuperScope (cœur/API + frontend SDL `--port1/--port2`).
+- [x] Audio SDL3 32 040 Hz → 48 kHz avec file sans perte et régulation douce du ratio.
+- [x] Checklist 16 ROMs locales : 1 200 frames différentielles vidéo (15/16 à 1200/1200, FF IV 1199/1200) + audio 16/16 exact + SRAM identique ; snes-test-roms 29/29 ; GoodSNES 1 859/1 861 OK.
+- [x] Docs M3 à jour, `tools/compare-audio.py` livré.

@@ -18,26 +18,36 @@ Recompilateur expérimental SNES (65816 → C11 portable) avec cœur matériel e
 
 ## Statut
 
-**M0, M1 et M2 essentiellement livrés (2026-12-31)** — jalon actif : **M3**
-(audio S-DSP, entrées complètes, sauvegardes). M2 apporte le PPU Rust
-dot-level (modes 0–7, sprites, fenêtres, color math, mosaic, brightness),
-DMA/HDMA, timers/IRQ H/V, NMI/VBlank, SPC700 + protocole IPL sans ROM
-propriétaire, et le frontend SDL3. Validé au pixel près contre Mesen2 sur
-F-Zero (160 frames) et 8 jeux locaux (120 frames). Limites M2 documentées :
-hi-res 512 px, entrelacement et timing sub-dot HDMAEN/IRQ H/V.
+**M0, M1, M2 et M3 livrés (2026-12-31)** — prochain jalon : **M4**
+(recompilateur 65816 → C11). M2 apporte le PPU Rust dot-level (modes 0–7,
+sprites, fenêtres, color math, mosaic, brightness), DMA/HDMA, timers/IRQ H/V,
+NMI/VBlank, SPC700 + protocole IPL sans ROM propriétaire, et le frontend
+SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
 
-M3 en cours : S-DSP complet (BRR, ADSR/GAIN, interpolation gaussienne,
-modulation de pitch, bruit, écho/FIR, mixage stéréo 32 040 Hz) **identique
-échantillon par échantillon à MesenCE sur les 16 ROMs locales** (300 frames)
-et 17 ROMs synthétiques ; vidéo 300/300 sur 15/16 ROMs locales (FF4 : frame 1
-transitoire connue) ; SRAM `.srm` persistante (`SFCRECOMP_NO_SRAM=1` pour
-désactiver) ; horloge master NTSC 21 477 270 Hz / SPC 1 025 280 Hz, timers,
-ports et auto-joypad/lecture série alignés ; ExHiROM/ExLoROM supportés ;
-interpréteur SPC700 validé sur SingleStepTests/spc700 (**256 000 cas,
-0 échec**) ; sortie audio SDL3 en 32 040 Hz rééchantillonnée vers 48 kHz ;
-ludothèque GoodSNES vérifiée (1 859/1 861 archives OK en smoke test, 2
-fichiers non-jeux <32 Ko rejetés proprement). Voir
-[docs/ROADMAP.md](docs/ROADMAP.md) et [docs/TESTING.md](docs/TESTING.md).
+- S-DSP complet (BRR, ADSR/GAIN, interpolation gaussienne, modulation de
+  pitch, bruit, écho/FIR, mixage stéréo 32 040 Hz) **identique échantillon
+  par échantillon à MesenCE sur les 16 ROMs locales (1 200 frames)** et
+  17/17 ROMs synthétiques ; vidéo **1 200/1 200 frames identiques sur 15/16
+  ROMs locales** (*Final Fantasy IV* : seule la frame 1 transitoire d'init
+  PPU diffère) ;
+- SRAM `.srm` persistante (`SFCRECOMP_NO_SRAM=1` pour désactiver), `.srm`
+  réels identiques à MesenCE (*F-Zero*, *Final Fantasy IV*, *Tales of
+  Phantasia*, *Ys III*, *Ys IV*) ; horloge master NTSC 21 477 270 Hz / PAL
+  21 281 370 Hz, SPC 1 025 280 Hz, timers et ports alignés au cycle (y compris
+  le comportement `IdleOrRead` Mesen sur NMI/IRQ en attente) ;
+- entrées complètes : auto-joypad, lecture série, souris SNES, multitap et
+  SuperScope côté cœur et frontend SDL (`--port1/--port2
+  standard|mouse|multitap|superscope|none`, jusqu'à 8 manettes) ; sortie audio
+  SDL3 32 040 Hz rééchantillonnée vers 48 kHz avec file sans perte et
+  régulation douce du ratio ;
+- ExHiROM/ExLoROM et mappings SRAM alignés Mesen ; interpréteur SPC700
+  validé sur SingleStepTests/spc700 (**256 000 cas, 0 échec**) et 65816
+  (**512 fichiers, 5 080 400 cas, 0 échec**) ; *snes-test-roms* **29/29** ;
+  ludothèque GoodSNES vérifiée (1 859/1 861 archives OK en smoke test,
+  2 fichiers non-jeux <32 Ko rejetés proprement) ;
+- outil `tools/compare-audio.py` pour comparer deux WAV PCM16 échantillon par
+  échantillon. Voir [docs/ROADMAP.md](docs/ROADMAP.md) et
+  [docs/TESTING.md](docs/TESTING.md).
 
 ## Structure
 
@@ -50,6 +60,7 @@ docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
 docs/adr/                Décisions d'architecture (ADR 0001–0005)
 scripts/fetch-test-roms.sh   Télécharge les ROMs de test libres (tests/roms/, ignoré)
 tools/run-mesen-harness.sh   Harnais de hashes de frames via Mesen2 headless
+tools/compare-audio.py       Comparaison PCM16 échantillon par échantillon
 ```
 
 ## Démarrage
@@ -72,13 +83,24 @@ cargo run --release -p sfcrecomp-cli -- run rom.sfc
 # Exécution headless + hashes de frames / dump RGB24 / dump audio WAV 32 040 Hz
 cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
   --hash-frames --dump-frame frame.rgb --dump-audio audio.wav rom.sfc
+
+# Périphériques de port (standard | mouse | multitap | superscope | none)
+cargo run --release -p sfcrecomp-cli -- run --port1 mouse --port2 superscope rom.sfc
 ```
 
 L'audio est actif par défaut en mode fenêtré (flux SDL3 S16 stéréo, S-DSP
-fourni à 32 040 Hz puis rééchantillonné par SDL vers le périphérique de sortie).
-`SFCRECOMP_NO_AUDIO=1` désactive la sortie audio. Les sauvegardes batterie
-sont écrites en `.srm` à côté de la ROM (désactivables avec
-`SFCRECOMP_NO_SRAM=1`).
+fourni à 32 040 Hz puis rééchantillonné par SDL vers le périphérique de sortie)
+avec file d'attente sans perte et régulation douce du ratio de fréquence pour
+absorber les dérives A/V. `SFCRECOMP_NO_AUDIO=1` désactive la sortie audio. Les
+sauvegardes batterie sont écrites en `.srm` à côté de la ROM (désactivables
+avec `SFCRECOMP_NO_SRAM=1`).
+
+Périphériques (`--port1`/`--port2`) : `standard` = clavier + manette 1 (port 1)
+ou manette 2 (port 2) ; `mouse` = souris SDL (mouvement relatif, clic
+gauche/droit) ; `superscope` = position souris mappée sur le framebuffer, clic
+gauche = Fire, droit = Cursor, milieu = Turbo, touche P = Pause ; `multitap` =
+4 manettes SDL par port (manettes 1–4 sur le port 1, 5–8 sur le port 2, clavier
+fusionné dans le sous-port 0 du port 1) ; `none` = port vide.
 
 Contrôles clavier (AZERTY et QWERTY, les deux positions physiques de Z et A
 sont prises en charge) : flèches (D-pad), Z/X (B/A), A/S (Y/X), C/Espace

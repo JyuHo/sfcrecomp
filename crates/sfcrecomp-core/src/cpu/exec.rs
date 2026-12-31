@@ -606,6 +606,17 @@ impl<B: CpuBus> Exec<'_, B> {
         self.emit(Some(addr & 0x00FF_FFFF), None, 0, true);
     }
 
+    /// Cycle interne de AddrMode_Imp/Acc (Mesen `IdleOrRead`) : lecture
+    /// factice au PC si un NMI/IRQ est en attente, sinon cycle interne simple.
+    fn idle_or_read(&mut self) {
+        let addr = self.pc_addr();
+        if let Some(v) = self.bus.cpu_idle_or_read(addr) {
+            self.emit(Some(addr), Some(v), 0, true);
+        } else {
+            self.emit(Some(addr), None, 0, true);
+        }
+    }
+
     fn data_read(&mut self, addr: u32) -> u8 {
         let addr = addr & 0x00FF_FFFF;
         let v = self.bus.cpu_read(addr);
@@ -1359,7 +1370,7 @@ impl<B: CpuBus> Exec<'_, B> {
 
     fn exec_accumulator(&mut self, op: Op) {
         let width = self.width_m();
-        self.internal(self.pc_addr());
+        self.idle_or_read();
         let old = self.a_value(width);
         let mask: u16 = if width == 2 { 0xFFFF } else { 0x00FF };
         let new = match op {
@@ -1411,7 +1422,7 @@ impl<B: CpuBus> Exec<'_, B> {
 
     fn exec_incdec_a(&mut self, op: Op) {
         let width = self.width_m();
-        self.internal(self.pc_addr());
+        self.idle_or_read();
         let old = self.a_value(width);
         let mask: u16 = if width == 2 { 0xFFFF } else { 0x00FF };
         let res = if op == IncA {
@@ -1476,7 +1487,41 @@ impl<B: CpuBus> Exec<'_, B> {
     // ---------------------------------------------------- opérations impliquées
 
     fn exec_implied(&mut self, op: Op) {
-        self.internal(self.pc_addr());
+        // Mesen : seuls les opcodes passés par AddrMode_Imp utilisent
+        // IdleOrRead ; les opérations de pile (PHA/PLA/PHX…) font des Idle
+        // ordinaires (6 clocks) avant l'accès empilé.
+        let impl_idle_or_read = matches!(
+            op,
+            Nop | Tcs
+                | Tcd
+                | Txs
+                | Clc
+                | Sec
+                | Cli
+                | Sei
+                | Clv
+                | Cld
+                | Sed
+                | Tsc
+                | Tdc
+                | Tax
+                | Tay
+                | Txa
+                | Tya
+                | Tsx
+                | Txy
+                | Tyx
+                | Inx
+                | Dex
+                | Iny
+                | Dey
+                | Xce
+        );
+        if impl_idle_or_read {
+            self.idle_or_read();
+        } else {
+            self.internal(self.pc_addr());
+        }
         match op {
             Nop | Tcs | Tcd | Txs | Php => match op {
                 Nop => {}
@@ -1703,8 +1748,9 @@ impl<B: CpuBus> Exec<'_, B> {
     }
 
     fn exec_xba(&mut self) {
+        // Mesen : AddrMode_Imp (IdleOrRead) puis Idle() dans XBA().
+        self.idle_or_read();
         let addr = self.pc_addr();
-        self.internal(addr);
         self.internal(addr);
         self.a = self.a.rotate_left(8);
         let low = (self.a & 0x00FF) as u8;
@@ -1901,9 +1947,8 @@ impl<B: CpuBus> Exec<'_, B> {
             // l'attente consomme des cycles Idle (6 clocks) via PutHaltedState.
             self.halt = HaltState::WaitingInterrupt;
         } else {
-            // STP : AddrMode_Imp (un cycle Idle) puis arrêt.
-            let addr = self.pc_addr();
-            self.internal(addr);
+            // STP : AddrMode_Imp (IdleOrRead) puis arrêt.
+            self.idle_or_read();
             self.halt = HaltState::Stopped;
         }
     }

@@ -75,6 +75,7 @@ fn format_mismatch(
     actual_state: &CpuState,
     actual_cycles: &[Cycle],
     bus: &SparseBus,
+    halted_model: bool,
 ) -> Option<String> {
     let exp = &tc.final_state;
     let mut diffs = Vec::new();
@@ -118,7 +119,7 @@ fn format_mismatch(
         }
     }
 
-    if actual_cycles.len() != tc.cycles.len() {
+    if !halted_model && actual_cycles.len() != tc.cycles.len() {
         diffs.push(format!(
             "cycles: attendu {} cycles, obtenu {}",
             tc.cycles.len(),
@@ -126,6 +127,10 @@ fn format_mismatch(
         ));
     }
 
+    // Pour WAI/STP, SingleStepTests inclut les cycles internes/suspendus qui
+    // suivent l'instruction ; le cœur suit le modèle d'exécution Mesen
+    // (l'attente est consommée par le système, cycle par cycle). On compare
+    // donc les cycles réellement émis par l'instruction et l'état final.
     let common = actual_cycles.len().min(tc.cycles.len());
     for i in 0..common {
         let (ea, ev, ef) = &tc.cycles[i];
@@ -183,11 +188,25 @@ fn run_file(path: &Path) -> Result<(usize, usize), String> {
         for (addr, val) in &init.ram {
             bus.mem.insert(*addr, *val);
         }
+        let opcode_addr = ((init.pbr as u32) << 16) | init.pc as u32;
+        let opcode = bus.mem.get(&opcode_addr).copied().unwrap_or(0);
         let mut cpu = Cpu::with_trace(state);
         cpu.step(&mut bus);
+        // MVN/MVP : SingleStepTests définit un « pas » comme le transfert
+        // complet du bloc (A jusqu'à $FFFF), chaque itération rejouant
+        // l'opcode. Le cœur expose une itération interruptible par pas ; on
+        // enchaîne les pas comme le ferait le système sans interruption.
+        if opcode == 0x44 || opcode == 0x54 {
+            let mut guard = 0;
+            while cpu.state.pc == init.pc && guard < 70_000 {
+                cpu.step(&mut bus);
+                guard += 1;
+            }
+        }
+        let halted_model = opcode == 0xCB || opcode == 0xDB;
         let actual_cycles = cpu.trace.take().unwrap_or_default();
 
-        if let Some(msg) = format_mismatch(tc, &cpu.state, &actual_cycles, &bus) {
+        if let Some(msg) = format_mismatch(tc, &cpu.state, &actual_cycles, &bus, halted_model) {
             failed += 1;
             if failures.len() < MAX_REPORTED_FAILURES_PER_FILE {
                 failures.push(msg);

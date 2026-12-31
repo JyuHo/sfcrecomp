@@ -212,6 +212,13 @@ pub trait CpuBus {
     fn cpu_write(&mut self, addr: u32, value: u8);
     /// Appelé une fois par cycle 65816, après l'accès bus éventuel du cycle.
     fn cpu_cycle(&mut self, _cycles: u32) {}
+    /// Cycle interne « IdleOrRead » de Mesen (modes Imp/Acc) : si un NMI/IRQ
+    /// est sur le point d'être pris, le cycle interne devient une lecture
+    /// factice au PC courant (coût mémoire de la page de code) ; retourne la
+    /// valeur lue, ou `None` pour un cycle interne ordinaire (6 clocks).
+    fn cpu_idle_or_read(&mut self, _addr: u32) -> Option<u8> {
+        None
+    }
     /// Synchronise l'état du masque IRQ (flag I) vu par le matériel.
     fn cpu_set_i_flag(&mut self, _masked: bool) {}
     /// Lecture sans effet de bord ni avance d'horloge (vecteur de reset).

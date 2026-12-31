@@ -3,9 +3,9 @@
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Parser, Subcommand};
-use sfcrecomp_core::Snes;
+use clap::{Parser, Subcommand, ValueEnum};
 use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::{InputDevice, Snes};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -40,6 +40,12 @@ enum Command {
         /// Écrit la sortie audio S-DSP en WAV PCM16 stéréo 32 040 Hz.
         #[arg(long)]
         dump_audio: Option<PathBuf>,
+        /// Périphérique du port manette 1 (défaut : standard).
+        #[arg(long, value_enum, default_value = "standard")]
+        port1: PortDeviceArg,
+        /// Périphérique du port manette 2 (défaut : standard).
+        #[arg(long, value_enum, default_value = "standard")]
+        port2: PortDeviceArg,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -56,6 +62,27 @@ enum Command {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum PortDeviceArg {
+    Standard,
+    Mouse,
+    Multitap,
+    Superscope,
+    None,
+}
+
+impl From<PortDeviceArg> for InputDevice {
+    fn from(value: PortDeviceArg) -> Self {
+        match value {
+            PortDeviceArg::Standard => InputDevice::Standard,
+            PortDeviceArg::Mouse => InputDevice::Mouse,
+            PortDeviceArg::Multitap => InputDevice::Multitap,
+            PortDeviceArg::Superscope => InputDevice::SuperScope,
+            PortDeviceArg::None => InputDevice::None,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -67,6 +94,8 @@ fn main() -> ExitCode {
             hash_frames,
             dump_frame,
             dump_audio,
+            port1,
+            port2,
         } => {
             let result = if headless {
                 run_headless(
@@ -75,6 +104,8 @@ fn main() -> ExitCode {
                     hash_frames,
                     dump_frame.as_deref(),
                     dump_audio.as_deref(),
+                    port1,
+                    port2,
                 )
             } else if hash_frames || dump_frame.is_some() || dump_audio.is_some() {
                 Err(
@@ -82,7 +113,7 @@ fn main() -> ExitCode {
                         .to_string(),
                 )
             } else {
-                run_gui(&rom, frames.map(u64::from))
+                run_gui(&rom, frames.map(u64::from), port1, port2)
             };
             match result {
                 Ok(()) => ExitCode::SUCCESS,
@@ -179,16 +210,25 @@ fn save_sram_file(snes: &mut Snes, rom: &std::path::Path) -> Result<(), String> 
     std::fs::write(&path, snes.sram()).map_err(|e| format!("écriture SRAM {}: {e}", path.display()))
 }
 
-fn run_gui(rom: &std::path::Path, frames: Option<u64>) -> Result<(), String> {
+fn run_gui(
+    rom: &std::path::Path,
+    frames: Option<u64>,
+    port1: PortDeviceArg,
+    port2: PortDeviceArg,
+) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
     let title = if cart.title.is_empty() {
         "sfcrecomp".to_string()
     } else {
         format!("sfcrecomp - {}", cart.title)
     };
+    let devices = [InputDevice::from(port1), InputDevice::from(port2)];
     let mut snes = Snes::new(cart, None);
+    snes.set_port_device(0, devices[0]);
+    snes.set_port_device(1, devices[1]);
     load_sram_file(&mut snes, rom);
     let mut frontend = sfcrecomp_frontend::Frontend::new(&title)?;
+    frontend.set_port_devices(devices);
     eprintln!(
         "sfcrecomp: Échap pour quitter. Clavier (AZERTY/QWERTY) : flèches = D-pad, Z/X = B/A, A/S = Y/X, C/Espace = L/R, Entrée = Start, Retour arrière = Select. Manette : Croix=B, Rond=A, Carré=Y, Triangle=X, L1/R1 ou L2/R2=L/R, Share=Select, Options=Start."
     );
@@ -203,6 +243,8 @@ fn run_headless(
     hash_frames: bool,
     dump_frame: Option<&std::path::Path>,
     dump_audio: Option<&std::path::Path>,
+    port1: PortDeviceArg,
+    port2: PortDeviceArg,
 ) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
     println!("ROM : {}", rom.display());
@@ -232,6 +274,8 @@ fn run_headless(
     );
 
     let mut snes = Snes::new(cart, None);
+    snes.set_port_device(0, InputDevice::from(port1));
+    snes.set_port_device(1, InputDevice::from(port2));
     snes.reset();
     load_sram_file(&mut snes, rom);
     if hash_frames {
@@ -361,6 +405,8 @@ mod tests {
                 hash_frames,
                 dump_frame,
                 dump_audio,
+                port1,
+                port2,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(headless);
@@ -368,6 +414,8 @@ mod tests {
                 assert!(!hash_frames);
                 assert!(dump_frame.is_none());
                 assert!(dump_audio.is_none());
+                assert_eq!(port1, PortDeviceArg::Standard);
+                assert_eq!(port2, PortDeviceArg::Standard);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
@@ -391,6 +439,27 @@ mod tests {
             Command::Recompile { rom, output } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert_eq!(output, PathBuf::from("out"));
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_port_devices() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "run",
+            "--port1",
+            "mouse",
+            "--port2",
+            "superscope",
+            "rom.sfc",
+        ])
+        .expect("arguments valides");
+        match cli.command {
+            Command::Run { port1, port2, .. } => {
+                assert_eq!(port1, PortDeviceArg::Mouse);
+                assert_eq!(port2, PortDeviceArg::Superscope);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }

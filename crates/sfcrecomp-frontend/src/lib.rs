@@ -7,16 +7,20 @@
 //! dans une fenêtre 768×717 (×1 en 512×478), avec vsync.
 //!
 //! Entrées : clavier (touches repérées par leur position physique compatible
-//! AZERTY et QWERTY) + manettes SDL Gamepad (DualShock 4, Xbox, etc.).
+//! AZERTY et QWERTY) + jusqu'à 8 manettes SDL Gamepad (DualShock 4, Xbox, etc.),
+//! souris SDL pour la souris SNES et le SuperScope, multitap 4 manettes par port
+//! (sélectionnable par `--port1`/`--port2`).
 //! Audio : flux SDL3 stéréo S16 (32 040 Hz fourni par le S-DSP, rééchantillonné
-//! par SDL vers le format du périphérique de sortie).
+//! par SDL vers le format du périphérique de sortie), avec file d'attente sans
+//! perte et régulation douce du ratio de fréquence.
 
+use std::collections::VecDeque;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::time::{Duration, Instant};
 
 use libloading::Library;
 use sfcrecomp_core::cpu::HaltState;
-use sfcrecomp_core::{Region, Snes};
+use sfcrecomp_core::{InputDevice, Region, Snes, SuperScopeInput};
 
 const SDL_INIT_AUDIO: u32 = 0x0000_0010;
 const SDL_INIT_VIDEO: u32 = 0x0000_0020;
@@ -43,6 +47,12 @@ const SC_RIGHT: c_int = 79;
 const SC_LEFT: c_int = 80;
 const SC_DOWN: c_int = 81;
 const SC_UP: c_int = 82;
+const SC_P: c_int = 19;
+
+// Masques de boutons souris SDL3 (SDL_GetMouseState / GetRelativeMouseState).
+const SDL_BUTTON_LMASK: u32 = 0x01;
+const SDL_BUTTON_MMASK: u32 = 0x02;
+const SDL_BUTTON_RMASK: u32 = 0x04;
 
 // Boutons SDL_Gamepad (SDL3).
 const GP_BUTTON_SOUTH: c_int = 0; // Croix (PS) / A (Xbox)
@@ -111,6 +121,9 @@ type FnPutAudioStreamData = unsafe extern "C" fn(*mut c_void, *const c_void, c_i
 type FnGetAudioStreamQueued = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnResumeAudioStreamDevice = unsafe extern "C" fn(*mut c_void) -> u8;
 type FnDestroyAudioStream = unsafe extern "C" fn(*mut c_void);
+type FnSetAudioStreamFrequencyRatio = unsafe extern "C" fn(*mut c_void, f32) -> u8;
+type FnGetMouseState = unsafe extern "C" fn(*mut f32, *mut f32) -> u32;
+type FnGetRelativeMouseState = unsafe extern "C" fn(*mut f32, *mut f32) -> u32;
 
 struct Sdl {
     _lib: Library,
@@ -140,12 +153,15 @@ struct Sdl {
     get_gamepad_axis: FnGetGamepadAxis,
     gamepad_connected: FnGamepadConnected,
     get_gamepad_name: FnGetGamepadName,
+    get_mouse_state: Option<FnGetMouseState>,
+    get_relative_mouse_state: Option<FnGetRelativeMouseState>,
     open_audio_device_stream: Option<FnOpenAudioDeviceStream>,
     set_audio_stream_format: Option<FnSetAudioStreamFormat>,
     put_audio_stream_data: Option<FnPutAudioStreamData>,
     get_audio_stream_queued: Option<FnGetAudioStreamQueued>,
     resume_audio_stream_device: Option<FnResumeAudioStreamDevice>,
     destroy_audio_stream: Option<FnDestroyAudioStream>,
+    set_audio_stream_frequency_ratio: Option<FnSetAudioStreamFrequencyRatio>,
 }
 
 impl Sdl {
@@ -189,6 +205,14 @@ impl Sdl {
             .map(|p| unsafe { std::mem::transmute::<*const (), FnResumeAudioStreamDevice>(p) });
         let destroy_audio_stream = opt(b"SDL_DestroyAudioStream\0")
             .map(|p| unsafe { std::mem::transmute::<*const (), FnDestroyAudioStream>(p) });
+        let set_audio_stream_frequency_ratio =
+            opt(b"SDL_SetAudioStreamFrequencyRatio\0").map(|p| unsafe {
+                std::mem::transmute::<*const (), FnSetAudioStreamFrequencyRatio>(p)
+            });
+        let get_mouse_state = opt(b"SDL_GetMouseState\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGetMouseState>(p) });
+        let get_relative_mouse_state = opt(b"SDL_GetRelativeMouseState\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGetRelativeMouseState>(p) });
         let sdl = Self {
             init: sym!(b"SDL_Init\0": FnInit),
             init_subsystem: sym!(b"SDL_InitSubSystem\0": FnInitSubSystem),
@@ -216,12 +240,15 @@ impl Sdl {
             get_gamepad_axis: sym!(b"SDL_GetGamepadAxis\0": FnGetGamepadAxis),
             gamepad_connected: sym!(b"SDL_GamepadConnected\0": FnGamepadConnected),
             get_gamepad_name: sym!(b"SDL_GetGamepadName\0": FnGetGamepadName),
+            get_mouse_state,
+            get_relative_mouse_state,
             open_audio_device_stream,
             set_audio_stream_format,
             put_audio_stream_data,
             get_audio_stream_queued,
             resume_audio_stream_device,
             destroy_audio_stream,
+            set_audio_stream_frequency_ratio,
             _lib: lib,
         };
         Ok(sdl)
@@ -250,14 +277,17 @@ pub struct Frontend {
     height: i32,
     scale: i32,
     pub quit: bool,
-    gamepad: *mut c_void,
-    gamepad_name: String,
+    gamepads: [*mut c_void; 8],
+    gamepad_ids: [u32; 8],
+    gamepad_names: [String; 8],
     next_gamepad_scan: Instant,
+    port_devices: [InputDevice; 2],
     input_debug: bool,
     debug_last_input: u16,
     debug_last_scancodes: [u64; 8],
     audio_stream: *mut c_void,
     audio_buf: Vec<i16>,
+    audio_pending: VecDeque<i16>,
 }
 
 impl Frontend {
@@ -324,16 +354,19 @@ impl Frontend {
             height: 239,
             scale,
             quit: false,
-            gamepad: std::ptr::null_mut(),
-            gamepad_name: String::new(),
+            gamepads: [std::ptr::null_mut(); 8],
+            gamepad_ids: [0; 8],
+            gamepad_names: std::array::from_fn(|_| String::new()),
             next_gamepad_scan: Instant::now(),
+            port_devices: [InputDevice::Standard; 2],
             input_debug,
             debug_last_input: 0,
             debug_last_scancodes: [0; 8],
             audio_stream: std::ptr::null_mut(),
             audio_buf: Vec::new(),
+            audio_pending: VecDeque::new(),
         };
-        frontend.try_open_gamepad();
+        frontend.try_open_gamepads();
         frontend.try_open_audio();
         if input_debug {
             eprintln!(
@@ -344,21 +377,47 @@ impl Frontend {
         Ok(frontend)
     }
 
-    fn try_open_gamepad(&mut self) {
-        if !self.gamepad.is_null() {
-            return;
-        }
+    /// Configure les périphériques des deux ports (0 et 1).
+    pub fn set_port_devices(&mut self, devices: [InputDevice; 2]) {
+        self.port_devices = devices;
+    }
+
+    fn try_open_gamepads(&mut self) {
         let mut count: c_int = 0;
         let ids = unsafe { (self.sdl.get_gamepads)(&mut count) };
-        if ids.is_null() || count <= 0 {
-            if !ids.is_null() {
-                unsafe { (self.sdl.free)(ids as *mut c_void) };
+        let mut live: Vec<u32> = Vec::new();
+        if !ids.is_null() && count > 0 {
+            for i in 0..count {
+                live.push(unsafe { *ids.add(i as usize) });
             }
-            self.next_gamepad_scan = Instant::now() + Duration::from_secs(2);
-            return;
         }
-        for i in 0..count {
-            let id = unsafe { *ids.add(i as usize) };
+        if !ids.is_null() {
+            unsafe { (self.sdl.free)(ids as *mut c_void) };
+        }
+        // Ferme les manettes débranchées / remplacées.
+        for slot in 0..self.gamepads.len() {
+            if self.gamepads[slot].is_null() {
+                continue;
+            }
+            let gp = self.gamepads[slot];
+            let connected = live.contains(&self.gamepad_ids[slot])
+                && unsafe { (self.sdl.gamepad_connected)(gp) != 0 };
+            if !connected {
+                eprintln!("sfcrecomp: manette {} déconnectée", slot + 1);
+                unsafe { (self.sdl.close_gamepad)(gp) };
+                self.gamepads[slot] = std::ptr::null_mut();
+                self.gamepad_ids[slot] = 0;
+                self.gamepad_names[slot].clear();
+            }
+        }
+        // Ouvre les nouvelles manettes dans les emplacements libres.
+        for id in live {
+            if self.gamepad_ids.contains(&id) {
+                continue;
+            }
+            let Some(slot) = self.gamepads.iter().position(|p| p.is_null()) else {
+                break;
+            };
             let gp = unsafe { (self.sdl.open_gamepad)(id) };
             if !gp.is_null() {
                 let name_ptr = unsafe { (self.sdl.get_gamepad_name)(gp) };
@@ -367,15 +426,48 @@ impl Frontend {
                 } else {
                     unsafe { CStr::from_ptr(name_ptr).to_string_lossy().into_owned() }
                 };
-                unsafe { (self.sdl.free)(ids as *mut c_void) };
-                self.gamepad = gp;
-                self.gamepad_name = name;
-                eprintln!("sfcrecomp: manette connectée : {}", self.gamepad_name);
-                return;
+                self.gamepads[slot] = gp;
+                self.gamepad_ids[slot] = id;
+                self.gamepad_names[slot] = name;
+                eprintln!(
+                    "sfcrecomp: manette {} connectée : {}",
+                    slot + 1,
+                    self.gamepad_names[slot]
+                );
             }
         }
-        unsafe { (self.sdl.free)(ids as *mut c_void) };
         self.next_gamepad_scan = Instant::now() + Duration::from_secs(2);
+    }
+
+    fn read_mouse_relative(&self) -> (i16, i16, u32) {
+        let Some(f) = self.sdl.get_relative_mouse_state else {
+            return (0, 0, 0);
+        };
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let flags = unsafe { f(&mut x, &mut y) };
+        let dx = x.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        let dy = y.round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        (dx, dy, flags)
+    }
+
+    fn read_mouse_absolute(&self) -> (f32, f32, u32) {
+        let Some(f) = self.sdl.get_mouse_state else {
+            return (-1.0, -1.0, 0);
+        };
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let flags = unsafe { f(&mut x, &mut y) };
+        (x, y, flags)
+    }
+
+    fn key_down(&self, sc: c_int) -> bool {
+        let mut n: c_int = 0;
+        let ptr = unsafe { (self.sdl.get_keyboard_state)(&mut n) };
+        if ptr.is_null() || n <= 0 || sc < 0 || sc >= n {
+            return false;
+        }
+        unsafe { *ptr.add(sc as usize) != 0 }
     }
 
     fn try_open_audio(&mut self) {
@@ -427,6 +519,9 @@ impl Frontend {
     }
 
     fn pump_audio(&mut self, snes: &mut Snes) {
+        // Toujours vider le buffer du cœur, même sans périphérique audio.
+        self.audio_buf.clear();
+        snes.drain_audio(&mut self.audio_buf);
         if self.audio_stream.is_null() {
             return;
         }
@@ -436,22 +531,39 @@ impl Frontend {
         ) else {
             return;
         };
-        self.audio_buf.clear();
-        snes.drain_audio(&mut self.audio_buf);
-        if self.audio_buf.is_empty() {
-            return;
+        self.audio_pending.extend(self.audio_buf.iter().copied());
+        // File d'attente de sortie (~64 ms de latence cible), sans perte :
+        // on alimente le flux SDL par morceaux et on garde le surplus en
+        // attente. Le ratio de fréquence SDL est ajusté doucement pour
+        // résorber les dérives d'horloge A/V.
+        const TARGET_BYTES: usize = 8_192;
+        const MAX_PENDING_I16: usize = 32_040 * 4; // 2 s de stéréo i16
+        let stream = self.audio_stream;
+        let mut queued = unsafe { queued_fn(stream) }.max(0) as usize;
+        if queued < TARGET_BYTES && !self.audio_pending.is_empty() {
+            let mut n = ((TARGET_BYTES - queued) / 2).min(self.audio_pending.len());
+            n &= !1; // multiple de 2 échantillons i16 = trames stéréo entières
+            if n > 0 {
+                let slice = self.audio_pending.make_contiguous();
+                let bytes = n * 2;
+                let ok =
+                    unsafe { put(stream, slice.as_ptr() as *const c_void, bytes as c_int) != 0 };
+                if ok {
+                    self.audio_pending.drain(..n);
+                    queued += bytes;
+                }
+            }
         }
-        let queued = unsafe { queued_fn(self.audio_stream) };
-        if queued > 48_000 {
-            return;
+        let pending_bytes = self.audio_pending.len() * 2;
+        if let Some(set_ratio) = self.sdl.set_audio_stream_frequency_ratio {
+            let ratio = ((queued + pending_bytes) as f32 / TARGET_BYTES as f32).clamp(0.985, 1.015);
+            unsafe {
+                let _ = set_ratio(stream, ratio);
+            }
         }
-        let bytes = self.audio_buf.len() * 2;
-        unsafe {
-            let _ = put(
-                self.audio_stream,
-                self.audio_buf.as_ptr() as *const c_void,
-                bytes as c_int,
-            );
+        if self.audio_pending.len() > MAX_PENDING_I16 {
+            let excess = self.audio_pending.len() - MAX_PENDING_I16;
+            self.audio_pending.drain(..excess);
         }
     }
 
@@ -538,66 +650,27 @@ impl Frontend {
         j
     }
 
-    fn poll_gamepad(&mut self) -> u16 {
-        if self.gamepad.is_null() {
-            if Instant::now() >= self.next_gamepad_scan {
-                self.try_open_gamepad();
+    fn poll_gamepads(&mut self) -> [u16; 8] {
+        if Instant::now() >= self.next_gamepad_scan {
+            self.try_open_gamepads();
+        }
+        let mut out = [0u16; 8];
+        for slot in 0..self.gamepads.len() {
+            let gp = self.gamepads[slot];
+            if gp.is_null() {
+                continue;
             }
-            if self.gamepad.is_null() {
-                return 0;
+            if unsafe { (self.sdl.gamepad_connected)(gp) } == 0 {
+                eprintln!("sfcrecomp: manette {} déconnectée", slot + 1);
+                unsafe { (self.sdl.close_gamepad)(gp) };
+                self.gamepads[slot] = std::ptr::null_mut();
+                self.gamepad_ids[slot] = 0;
+                self.gamepad_names[slot].clear();
+                continue;
             }
+            out[slot] = read_gamepad_mask(&self.sdl, gp);
         }
-        let gp = self.gamepad;
-        if unsafe { (self.sdl.gamepad_connected)(gp) } == 0 {
-            eprintln!("sfcrecomp: manette déconnectée");
-            unsafe { (self.sdl.close_gamepad)(gp) };
-            self.gamepad = std::ptr::null_mut();
-            self.gamepad_name.clear();
-            self.next_gamepad_scan = Instant::now();
-            return 0;
-        }
-        let pressed = |b: c_int| -> bool { unsafe { (self.sdl.get_gamepad_button)(gp, b) != 0 } };
-        let axis = |a: c_int| -> i16 { unsafe { (self.sdl.get_gamepad_axis)(gp, a) } };
-        // Disposition SNES (B bas, A droite, Y gauche, X haut) = positions
-        // DualShock 4 (Croix bas, Rond droite, Carré gauche, Triangle haut).
-        let mut j = 0u16;
-        if pressed(GP_BUTTON_SOUTH) {
-            j |= 1 << 0; // B
-        }
-        if pressed(GP_BUTTON_WEST) {
-            j |= 1 << 1; // Y
-        }
-        if pressed(GP_BUTTON_BACK) {
-            j |= 1 << 2; // Select (Share)
-        }
-        if pressed(GP_BUTTON_START) {
-            j |= 1 << 3; // Start (Options)
-        }
-        if pressed(GP_BUTTON_DPAD_UP) {
-            j |= 1 << 4;
-        }
-        if pressed(GP_BUTTON_DPAD_DOWN) {
-            j |= 1 << 5;
-        }
-        if pressed(GP_BUTTON_DPAD_LEFT) {
-            j |= 1 << 6;
-        }
-        if pressed(GP_BUTTON_DPAD_RIGHT) {
-            j |= 1 << 7;
-        }
-        if pressed(GP_BUTTON_EAST) {
-            j |= 1 << 8; // A
-        }
-        if pressed(GP_BUTTON_NORTH) {
-            j |= 1 << 9; // X
-        }
-        if pressed(GP_BUTTON_LEFT_SHOULDER) || axis(GP_AXIS_LEFT_TRIGGER) > 16000 {
-            j |= 1 << 10; // L (L1 ou L2)
-        }
-        if pressed(GP_BUTTON_RIGHT_SHOULDER) || axis(GP_AXIS_RIGHT_TRIGGER) > 16000 {
-            j |= 1 << 11; // R (R1 ou R2)
-        }
-        j
+        out
     }
 
     /// Affiche la dernière frame rendue par `snes`.
@@ -668,27 +741,81 @@ impl Frontend {
         while !self.quit {
             self.poll_events();
             let kb = self.read_keys();
-            let gp = self.poll_gamepad();
-            let input = normalize_joypad(kb | gp);
-            if self.input_debug && input != self.debug_last_input {
-                eprintln!(
-                    "sfcrecomp: joypad=0x{input:04x} B={} Y={} Select={} Start={} Up={} Down={} Left={} Right={} A={} X={} L={} R={}",
-                    input & 1,
-                    (input >> 1) & 1,
-                    (input >> 2) & 1,
-                    (input >> 3) & 1,
-                    (input >> 4) & 1,
-                    (input >> 5) & 1,
-                    (input >> 6) & 1,
-                    (input >> 7) & 1,
-                    (input >> 8) & 1,
-                    (input >> 9) & 1,
-                    (input >> 10) & 1,
-                    (input >> 11) & 1,
-                );
-                self.debug_last_input = input;
+            let pads = self.poll_gamepads();
+            let mut mouse_rel: Option<(i16, i16, u32)> = None;
+            for port in 0..2 {
+                match self.port_devices[port] {
+                    InputDevice::Standard => {
+                        let input = if port == 0 {
+                            normalize_joypad(kb | pads[0])
+                        } else {
+                            normalize_joypad(pads[1])
+                        };
+                        if port == 0 {
+                            snes.bus.joypad1 = input;
+                        } else {
+                            snes.bus.joypad2 = input;
+                        }
+                        if self.input_debug && port == 0 && input != self.debug_last_input {
+                            eprintln!(
+                                "sfcrecomp: joypad=0x{input:04x} B={} Y={} Select={} Start={} Up={} Down={} Left={} Right={} A={} X={} L={} R={}",
+                                input & 1,
+                                (input >> 1) & 1,
+                                (input >> 2) & 1,
+                                (input >> 3) & 1,
+                                (input >> 4) & 1,
+                                (input >> 5) & 1,
+                                (input >> 6) & 1,
+                                (input >> 7) & 1,
+                                (input >> 8) & 1,
+                                (input >> 9) & 1,
+                                (input >> 10) & 1,
+                                (input >> 11) & 1,
+                            );
+                            self.debug_last_input = input;
+                        }
+                    }
+                    InputDevice::Multitap => {
+                        let base = if port == 0 { 0 } else { 4 };
+                        for slot in 0..4 {
+                            let mut m = pads[base + slot];
+                            if port == 0 && slot == 0 {
+                                m |= kb;
+                            }
+                            snes.set_multitap_joypad(port, slot, normalize_joypad(m));
+                        }
+                    }
+                    InputDevice::Mouse => {
+                        let rel = *mouse_rel.get_or_insert_with(|| self.read_mouse_relative());
+                        let left = rel.2 & SDL_BUTTON_LMASK != 0;
+                        let right = rel.2 & SDL_BUTTON_RMASK != 0;
+                        snes.set_mouse_state(port, left, right, rel.0, rel.1);
+                    }
+                    InputDevice::SuperScope => {
+                        let (mx, my, flags) = self.read_mouse_absolute();
+                        let (x, y) =
+                            pointer_to_framebuffer(mx, my, self.width, self.height, self.scale);
+                        snes.set_superscope_state(
+                            port,
+                            SuperScopeInput {
+                                x,
+                                y,
+                                fire: flags & SDL_BUTTON_LMASK != 0,
+                                cursor: flags & SDL_BUTTON_RMASK != 0,
+                                turbo: flags & SDL_BUTTON_MMASK != 0,
+                                pause: self.key_down(SC_P),
+                            },
+                        );
+                    }
+                    InputDevice::None => {
+                        if port == 0 {
+                            snes.bus.joypad1 = 0;
+                        } else {
+                            snes.bus.joypad2 = 0;
+                        }
+                    }
+                }
             }
-            snes.bus.joypad1 = input;
             // Avance d'une frame (ou s'arrête si STP).
             let before = snes.frames();
             let mut guard = 0u32;
@@ -733,6 +860,65 @@ impl Frontend {
     }
 }
 
+fn read_gamepad_mask(sdl: &Sdl, gp: *mut c_void) -> u16 {
+    let pressed = |b: c_int| -> bool { unsafe { (sdl.get_gamepad_button)(gp, b) != 0 } };
+    let axis = |a: c_int| -> i16 { unsafe { (sdl.get_gamepad_axis)(gp, a) } };
+    // Disposition SNES (B bas, A droite, Y gauche, X haut) = positions
+    // DualShock 4 (Croix bas, Rond droite, Carré gauche, Triangle haut).
+    let mut j = 0u16;
+    if pressed(GP_BUTTON_SOUTH) {
+        j |= 1 << 0; // B
+    }
+    if pressed(GP_BUTTON_WEST) {
+        j |= 1 << 1; // Y
+    }
+    if pressed(GP_BUTTON_BACK) {
+        j |= 1 << 2; // Select (Share)
+    }
+    if pressed(GP_BUTTON_START) {
+        j |= 1 << 3; // Start (Options)
+    }
+    if pressed(GP_BUTTON_DPAD_UP) {
+        j |= 1 << 4;
+    }
+    if pressed(GP_BUTTON_DPAD_DOWN) {
+        j |= 1 << 5;
+    }
+    if pressed(GP_BUTTON_DPAD_LEFT) {
+        j |= 1 << 6;
+    }
+    if pressed(GP_BUTTON_DPAD_RIGHT) {
+        j |= 1 << 7;
+    }
+    if pressed(GP_BUTTON_EAST) {
+        j |= 1 << 8; // A
+    }
+    if pressed(GP_BUTTON_NORTH) {
+        j |= 1 << 9; // X
+    }
+    if pressed(GP_BUTTON_LEFT_SHOULDER) || axis(GP_AXIS_LEFT_TRIGGER) > 16000 {
+        j |= 1 << 10; // L (L1 ou L2)
+    }
+    if pressed(GP_BUTTON_RIGHT_SHOULDER) || axis(GP_AXIS_RIGHT_TRIGGER) > 16000 {
+        j |= 1 << 11; // R (R1 ou R2)
+    }
+    j
+}
+
+/// Convertit la position souris relative à la fenêtre vers le framebuffer SNES
+/// (256×239 ou 512×478) ; renvoie (-1, -1) hors écran.
+fn pointer_to_framebuffer(mx: f32, my: f32, width: i32, height: i32, scale: i32) -> (i16, i16) {
+    let canvas_w = (width * scale).max(1) as f32;
+    let canvas_h = (height * scale).max(1) as f32;
+    let sx = mx * width as f32 / canvas_w;
+    let sy = my * height as f32 / canvas_h;
+    if sx >= 0.0 && sy >= 0.0 && sx < width as f32 && sy < height as f32 {
+        (sx.floor() as i16, sy.floor() as i16)
+    } else {
+        (-1, -1)
+    }
+}
+
 /// Efface les combinatoires invalides haut+bas et gauche+droite (comme
 /// Mesen avec `AllowInvalidInput = false`).
 fn normalize_joypad(mut input: u16) -> u16 {
@@ -748,8 +934,10 @@ fn normalize_joypad(mut input: u16) -> u16 {
 impl Drop for Frontend {
     fn drop(&mut self) {
         unsafe {
-            if !self.gamepad.is_null() {
-                (self.sdl.close_gamepad)(self.gamepad);
+            for slot in 0..self.gamepads.len() {
+                if !self.gamepads[slot].is_null() {
+                    (self.sdl.close_gamepad)(self.gamepads[slot]);
+                }
             }
             if !self.audio_stream.is_null() {
                 if let Some(destroy) = self.sdl.destroy_audio_stream {
@@ -766,7 +954,24 @@ impl Drop for Frontend {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_joypad;
+    use super::{normalize_joypad, pointer_to_framebuffer};
+
+    #[test]
+    fn pointer_maps_to_standard_and_hires_framebuffers() {
+        // 256×239 affiché en ×3 dans 768×717.
+        assert_eq!(pointer_to_framebuffer(0.0, 0.0, 256, 239, 3), (0, 0));
+        assert_eq!(
+            pointer_to_framebuffer(767.0, 716.0, 256, 239, 3),
+            (255, 238)
+        );
+        assert_eq!(pointer_to_framebuffer(768.0, 0.0, 256, 239, 3), (-1, -1));
+        // 512×478 affiché en ×1.
+        assert_eq!(
+            pointer_to_framebuffer(511.0, 477.0, 512, 478, 1),
+            (511, 477)
+        );
+        assert_eq!(pointer_to_framebuffer(-1.0, 0.0, 512, 478, 1), (-1, -1));
+    }
 
     #[test]
     fn opposing_directions_are_cleared() {

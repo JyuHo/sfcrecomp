@@ -401,8 +401,8 @@ impl Bus {
         self.auto_read_port2_value = 0;
         self.joy_shift = [0; 2];
         self.joy_strobe = [false; 2];
-        self.input_devices = [InputDevice::Standard; 2];
-        self.multitap_masks = [[0; 4]; 2];
+        // Les périphériques configurés (input_devices, multitap_masks)
+        // survivent au reset machine, comme dans Mesen.
         self.multitap_shift = [[0; 4]; 2];
         self.multitap_strobe = [false; 2];
         self.mouse_state = [MouseState::default(); 2];
@@ -484,7 +484,14 @@ impl Bus {
         } else {
             self.prev_irq = false;
         }
-        self.irq_lock = false;
+    }
+
+    /// Condition de `SnesCpu::IdleOrRead` (Mesen) : l'état IRQ/NMI est
+    /// évalué sur le cycle précédent (irq_lock, prev_irq, compteur NMI).
+    fn idle_or_read_pending(&self) -> bool {
+        (!self.irq_lock && ((self.irq_source || self.prev_irq) && !self.cpu_i_flag))
+            || self.nmi_flag_counter == 1
+            || self.need_nmi
     }
 
     /// I flag courant vu par le bus (mis à jour par system avant chaque cycle).
@@ -1842,6 +1849,14 @@ impl CpuBus for Bus {
         self.write_byte(addr, value);
     }
 
+    fn cpu_idle_or_read(&mut self, addr: u32) -> Option<u8> {
+        if self.idle_or_read_pending() {
+            Some(self.cpu_read(addr))
+        } else {
+            None
+        }
+    }
+
     fn cpu_cycle(&mut self, cycles: u32) {
         if self.access_advanced {
             self.access_advanced = false;
@@ -2227,6 +2242,18 @@ mod tests {
         bus.ppu.setini = 1; // interlace : pas de ligne raccourcie
         assert_eq!(bus.current_line_dots(), 341);
     }
+    #[test]
+    fn reset_preserves_port_device_configuration() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.set_port_device(0, InputDevice::Mouse);
+        bus.set_port_device(1, InputDevice::Multitap);
+        bus.set_multitap_joypad(1, 2, 0x0123);
+        bus.reset_machine();
+        assert_eq!(bus.input_devices[0], InputDevice::Mouse);
+        assert_eq!(bus.input_devices[1], InputDevice::Multitap);
+        assert_eq!(bus.multitap_masks[1][2], 0x0123);
+    }
+
     #[test]
     fn mouse_protocol_and_sensitivity() {
         let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);

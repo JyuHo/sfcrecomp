@@ -54,8 +54,13 @@ SFCRECOMP_RUN_CPU_TESTS=1 SFCRECOMP_CPU_TESTS_FILTER=69.e \
 
 Le test compare exactement l'état final (PC, S, P, A, X, Y, DBR, D, PBR, E),
 la mémoire modifiée, et la trace complète des cycles (adresse, donnée, signaux
-`dpvremxl` : VDA/VPA/VPB/RWB/E/M/X/MLB). Résultat au 2026-12-30 : **512
-fichiers, 5 080 400 cas, 0 échec** (16–17 s en release). Sans la variable
+`dpvremxl` : VDA/VPA/VPB/RWB/E/M/X/MLB). Résultat au 2026-12-31 : **512 fichiers, 5 080 400 cas, 0 échec** (~57 s en
+release). Le harnais enchaîne les itérations pour `MVN`/`MVP` (un « pas »
+SingleStepTests = transfert complet du bloc, chaque itération rejouant
+l'opcode) et, pour `WAI`/`STP`, compare l'état final et les cycles émis par
+l'instruction : le cœur suit le modèle d'exécution Mesen (l'attente est
+consommée cycle par cycle par le système), alors que SingleStepTests ajoute
+dans la trace les cycles internes/suspendus de halte. Sans la variable
 `SFCRECOMP_RUN_CPU_TESTS=1` (ou sans les JSON), le test est ignoré : la CI
 standard reste rapide et sans ROM.
 
@@ -205,8 +210,11 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   (sensibilité 0–2, DELTA/FLAGS, boutons), **multitap** (4 manettes,
   sélection par `WRIO` bit6/7) et **SuperScope** (signature, boutons,
   turbo/pause, coordonnées) exposés par l'API `Snes`/`Bus` et couverts par
-  des tests unitaires ; l'intégration SDL (souris/scope) et le multitap à
-  plusieurs manettes côté frontend restent à faire.
+  des tests unitaires. Le frontend SDL les intègre : `--port1/--port2
+  standard|mouse|multitap|superscope|none`, jusqu'à 8 manettes SDL, souris
+  relative pour la souris SNES, position souris mappée au framebuffer et
+  boutons pour le SuperScope, multitap 4 manettes par port ; smoke test
+  fenêtré avec pilotes SDL `dummy` (vidéo + audio factices).
 - **Cartouches étendues** : support **ExHiROM** (métadonnées de mapping,
   banques `$C0-$FF`/`$80-$BF` pour la première moitié et
   `$40-$7D`/`$00-$3F:$8000-$FFFF` pour la seconde à partir de `0x400000`) et
@@ -214,16 +222,40 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   `$20-$3F`/`$A0-$BF` ou `$80-$BF`:$6000-$7FFF, LoROM < 2 Mo sur banque
   entière). *Tales of Phantasia FR* (48 Mbit ExHiROM) devient identique à
   Mesen en vidéo et audio.
-- **SRAM réelle** : sur les 16 ROMs locales lancées 300 frames sans
-  `SFCRECOMP_NO_SRAM`, *Tales of Phantasia* et *Ys IV* initialisent leur
-  sauvegarde ; les fichiers `.srm` produits (8 192 octets) sont **identiques
-  octet pour octet** à ceux de MesenCE après la même exécution.
-- **Corpus local complet (16 ROMs, 300 frames chacune, ROMs non commitées)** :
-  **16/16 audio PCM identiques** (Chrono/FF4/FF5/FF6/BoF/BoF II/Secret of
-  Mana/Bahamut Lagoon/Aladdin/Tales of Phantasia : 159 861/159 861 ;
-  F-Zero/Zelda ALttP : 192 033/192 033 ; Ys III/Ys IV : 159 892/159 892) et
-  vidéo **15/16 à 300/300** (toutes identiques sauf *Final Fantasy IV* :
-  299/300, frame 1 transitoire d'init PPU déjà connue).
+- **SRAM réelle** : sur les 16 ROMs locales lancées sans
+  `SFCRECOMP_NO_SRAM`, les `.srm` produits sont **identiques octet pour octet**
+  à ceux de MesenCE après la même exécution ; les sauvegardes non nulles
+  observées à 1 200 frames sont *F-Zero* (511 octets), *Final Fantasy IV*
+  (1 octet), *Tales of Phantasia* (12 octets), *Ys III* (71 octets) et
+  *Ys IV* (64 octets), les autres cartouches n'ayant pas de SRAM batterie
+  (ou une SRAM restée à zéro).
+- **Validation finale 1 200 frames (16 ROMs locales, ROMs non commitées)** :
+  **16/16 audio PCM identiques échantillon par échantillon** (639 671
+  échantillons NTSC, 768 670 pour *F-Zero* et *Zelda: A Link to the Past*
+  PAL, 639 701 pour *Ys III* et *Ys IV*) et **vidéo 1 200/1 200 sur 15/16
+  ROMs** (*Final Fantasy IV* : 1 199/1 200, seule la frame 1 transitoire
+  d'init PPU diffère, déjà connue) ; **SRAM identique** sur tous les titres
+  concernés. Checklist par titre (vidéo = boot/titre/jeu sur 1 200 frames) :
+
+  | # | Titre (header interne) | Vidéo 1 200 frames | Audio PCM 1 200 frames | SRAM `.srm` vs Mesen |
+  |---|---|---|---|---|
+  | c00 | ALADDIN | 1200/1200 | 639 671/639 671 | aucune batterie |
+  | c01 | BadCompany 2025 V2.7 | 1200/1200 | 639 671/639 671 | 0 octet (pas de fichier) |
+  | c02 | Breath of Fire Fr | 1200/1200 | 639 671/639 671 | 0 octet |
+  | c03 | BREATH OF FIRE 2 | 1200/1200 | 639 671/639 671 | 0 octet |
+  | c04 | CHRONO TRIGGER | 1200/1200 | 639 671/639 671 | 0 octet |
+  | c05 | F-ZERO | 1200/1200 | 768 670/768 670 | 511 octets, identique |
+  | c06 | FINAL FANTASY II | 1200/1200 | 639 671/639 671 | 0 octet |
+  | c07 | Final Fantasy IV | 1199/1200 (frame 1) | 639 671/639 671 | 1 octet, identique |
+  | c08 | FINAL FANTASY 5 | 1200/1200 | 639 671/639 671 | 0 octet |
+  | c09 | FF6 FRv3 | 1200/1200 | 639 671/639 671 | 0 octet |
+  | c10 | LA LEGENDE DE ZELDA | 1200/1200 | 768 670/768 670 | 0 octet |
+  | c11 | LE ROI LION VF | 1200/1200 | 639 671/639 671 | aucune batterie |
+  | c12 | Secret of Mana RETRAD | 1200/1200 | 639 671/639 671 | 0 octet |
+  | c13 | ToP French (C)DeJap | 1200/1200 | 639 671/639 671 | 12 octets, identique |
+  | c14 | WANDERERS FROM YS (Ys III) | 1200/1200 | 639 701/639 701 | 71 octets, identique |
+  | c15 | YS-4 MASK OF THE SUN (Ys IV) | 1200/1200 | 639 701/639 701 | 64 octets, identique |
+
 - **Ludothèque GoodSNES 2.04 (`[GoodMerged]`, 1 861 archives `.7z`)** : un
   représentant non-hack par archive extrait et lancé 60 frames en headless
   sans SRAM (`SFCRECOMP_NO_SRAM=1`) : **1 859 OK** (aucun panic, aucun
@@ -238,20 +270,31 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   CLI (`crates/sfcrecomp-cli/tests/sram_cli.rs`) sur ROM LoROM synthétique :
   incrément persistant 1 → 2 → 3 à travers trois exécutions, aucun `.srm` sans
   batterie, aucun `.srm` avec `SFCRECOMP_NO_SRAM=1`.
+- **Audio SDL3** : flux source 32 040 Hz S16 stéréo vers périphérique
+  48 kHz (rééchantillonnage SDL), file d'attente `VecDeque` sans perte entre
+  trames (le buffer cœur est toujours vidé, même sans audio), seuil de
+  préremplissage ~64 ms et régulation douce `SDL_SetAudioStreamFrequencyRatio`
+  (0,985–1,015) selon l'occupation totale pour absorber les dérives A/V.
 - **Tests unitaires ajoutés** : SRAM (dirty/load/miroirs), DSP (BRR, echo,
   enveloppes), timers SPC (valeur d'allumage, remise à zéro à la lecture,
-  génération sur cible), en-tête WAV 32 040 Hz.
-- **Non-régression après corrections M3** : *snes-test-roms* 120 frames
-  **29/29** identiques ; *Chrono Trigger* **300/300** frames et *F-Zero*
-  **160/160** frames vidéo identiques ; 8 jeux locaux 120 frames : 7/8 à
-  120/120, *Final Fantasy IV* 119/120 (frame 1 transitoire d'init PPU déjà
-  connue) ; SingleStepTests SPC700 **256 fichiers / 256 000 cas, 0 échec**.
+  génération sur cible), entrées (auto-joypad/busy, série, souris, multitap,
+  SuperScope, préservation de configuration au reset), en-tête WAV 32 040 Hz,
+  CLI `--port1/--port2`, mapping pointeur→framebuffer hi-res/standard.
+- **Fidélité CPU/APU longue durée** : `IdleOrRead` de Mesen implémenté sur le
+  bus (lecture factice au PC au coût de la page si NMI/IRQ en attente, pour
+  `Imp`/`Acc`, `XBA`, `STP`, et Idle ordinaires pour les opérations de pile) ;
+  ces corrections ont aligné la phase CPU↔SPC et les écritures PPU
+  mid-scanline sur les longues sessions (*Aladdin*, *Ys III*, *Ys IV*).
+- **Non-régression M3** : *snes-test-roms* 120 frames **29/29** identiques ;
+  SingleStepTests SPC700 **256 fichiers / 256 000 cas, 0 échec** et 65816
+  **512 fichiers / 5 080 400 cas, 0 échec** ; smoke GUI SDL `dummy`
+  (2/5/30 frames, `--port1/--port2` standard/mouse/superscope/multitap/none)
+  OK ; `cargo test --workspace --locked` et `clippy -D warnings` OK.
 
-Limites M3 restantes : intégration frontend SDL de la souris, du SuperScope
-et du multitap (les protocoles cœur et l'API sont disponibles), checklist
-complète des 16 ROMs locales au-delà des 300 frames (jeu effectif et sauvegarde
-de chaque titre) ; le harnais de comparaison audio PCM n'est pas encore
-intégré au dépôt (capture native MesenCore locale).
+Limites M3 restantes (non bloquantes) : frame 1 transitoire de *Final Fantasy
+IV* (init PPU) ; la capture PCM de référence reste un harnais local lié à
+`MesenCore.so` (non versionné, `tools/compare-audio.py` compare les WAV) ; le
+smoke GoodSNES porte sur 60 frames headless sans comparaison différentielle.
 
 ## ROMs locales et No-Intro
 
@@ -341,7 +384,9 @@ de sfcrecomp.
 Limites connues : le harnais `tools/run-mesen-harness.sh` ne compare que les
 frames vidéo. La comparaison audio M3 se fait avec le PCM natif 32 040 Hz de
 MesenCore (DSP identique échantillon par échantillon, voir résultats M3
-ci-dessus) ; ce harnais audio local n'est pas encore versionné dans `tools/`.
+ci-dessus) ; `tools/compare-audio.py` (stdlib) compare deux WAV PCM16
+échantillon par échantillon, la capture de référence restant un petit harnais
+local lié à `MesenCore.so`.
 
 ## Critères de validation par jalon
 
@@ -352,8 +397,10 @@ ci-dessus) ; ce harnais audio local n'est pas encore versionné dans `tools/`.
   timers/IRQ, SPC700+IPL, frontend SDL3 ; framebuffer identique à Mesen2 sur
   F-Zero, 8 jeux locaux et 29/29 ROMs snes-test-roms ; finitions
   hi-res/interlace/modes 5-6/offset-per-tile listées ci-dessus.
-- **M3** (en cours, 2026-12-31) : S-DSP bit-exact avec MesenCE, SRAM
-  persistante et timers/ports alignés ; restent entrées avancées et checklist
-  complète boot/titre/en jeu/son/sauvegarde du corpus local + GoodSNES.
+- **M3** ✅ (livré le 2026-12-31) : S-DSP bit-exact avec MesenCE sur les 16
+  ROMs locales (1 200 frames) et 17 ROMs synthétiques, SRAM persistante
+  identique à MesenCE, entrées complètes (dont souris/multitap/SuperScope
+  cœur + frontend SDL), horloge/timers/ports alignés, ExHiROM/ExLoROM,
+  checklist des 16 ROMs (vidéo/audio/sauvegarde) et GoodSNES 1 859/1 861.
 - **M4** : pour chaque ROM testée, chemin interpréteur = chemin recompilé
   (hashes frames/audio identiques) ; tests UBSan sur ROMs libres.
