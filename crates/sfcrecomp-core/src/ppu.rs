@@ -7,7 +7,7 @@
 //! dots actifs et `prepare_line` au début de chaque ligne visible.
 
 use crate::Region;
-use crate::widescreen::{BgWs, WidescreenConfig, WsMode, WsObj};
+use crate::widescreen::{BgWs, WidescreenConfig, WsIgnoreWindow, WsMode, WsObj};
 
 /// Marge horizontale (en dots basse résolution) ajoutée de chaque côté en mode
 /// 16:9 : 256 + 2×48 = 352 dots, soit 16:9 étiré avec le PAR SNES (référence
@@ -2105,22 +2105,8 @@ impl Ppu {
         left <= x && x <= right
     }
 
-    /// Masque de fenêtre (1 = cacher) pour un groupe de 4 bits et une logique.
-    fn window_mask(&self, x: u16, group: u8, logic: u8) -> bool {
-        let en1 = group & 0x02 != 0;
-        let inv1 = group & 0x01 != 0;
-        let en2 = group & 0x08 != 0;
-        let inv2 = group & 0x04 != 0;
-        let v1 = if en1 {
-            self.window_inside(x, 0) ^ inv1
-        } else {
-            false
-        };
-        let v2 = if en2 {
-            self.window_inside(x, 1) ^ inv2
-        } else {
-            false
-        };
+    /// Combinaison logique des fenêtres 1 et 2 (WBGLOG/WOBJLOG).
+    fn combine_window(en1: bool, en2: bool, logic: u8, v1: bool, v2: bool) -> bool {
         match (en1, en2) {
             (false, false) => false,
             (true, false) => v1,
@@ -2134,6 +2120,84 @@ impl Ppu {
         }
     }
 
+    /// Vrai si le type de masque CGWSEL `mask_type` (0 = always, 1 = inside,
+    /// 2 = outside, 3 = never) déclenche l'« ignore window » pour les pixels
+    /// des marges, selon `WidescreenConfig.ignore_window` (sémantique
+    /// bsnes-hd `winXad` : `outside` → masque 2 ; `outside&always` → masques 2
+    /// et 0 ; `all` → tous).
+    fn ignore_window_applies(&self, mask_type: u8) -> bool {
+        match self.widescreen_config.ignore_window {
+            WsIgnoreWindow::None => false,
+            WsIgnoreWindow::Outside => mask_type == 2,
+            WsIgnoreWindow::OutsideAlways => mask_type == 2 || mask_type == 0,
+            WsIgnoreWindow::All => true,
+        }
+    }
+
+    /// Coordonnée utilisée pour évaluer une fenêtre au pixel virtuel `vx` en
+    /// trame élargie :
+    /// - centre `[0, 256)` : `vx` inchangé (fenêtres natives, non ignorées ;
+    ///   seul le stretch S2 transforme alors les bornes) ;
+    /// - marge ignorée : `fallback_x` (clé `I`, repli au pixel de référence) ;
+    /// - marge normale avec stretch `S2` : `vx` (bornes transformées par
+    ///   `f(x) = 2x − 128`) ;
+    /// - marge normale sans stretch : pixel natif le plus proche (`vx` borné
+    ///   à `[0, 255]`, équivalent à l'extension de bord de bsnes-hd).
+    fn window_eval_x(&self, vx: i32, ignore: bool) -> i32 {
+        if (0..256).contains(&vx) {
+            return vx;
+        }
+        if ignore {
+            return i32::from(self.widescreen_config.fallback_x);
+        }
+        if self.widescreen_config.stretch_window {
+            vx
+        } else {
+            vx.clamp(0, 255)
+        }
+    }
+
+    /// `window_inside` évalué au pixel virtuel `vx` avec la sémantique
+    /// widescreen (M5-A5). En trame 4:3 native (`frame_margin == 0`), reprend
+    /// strictement `window_inside` : aucune politique n'est appliquée.
+    fn window_inside_eval(&self, vx: i32, win: usize, ignore: bool) -> bool {
+        if self.frame_margin == 0 {
+            return (0..=255).contains(&vx) && self.window_inside(vx as u16, win);
+        }
+        let x = self.window_eval_x(vx, ignore);
+        let left = i32::from(self.wh[win * 2]);
+        let right = i32::from(self.wh[win * 2 + 1]);
+        if self.widescreen_config.stretch_window {
+            // BSO S2 : coordonnées de fenêtre étirées autour du centre 128,
+            // f(x) = 2x − 128 → bornes virtuelles [2L−128, 2R−128].
+            let l = (left << 1) - 128;
+            let r = (right << 1) - 128;
+            l <= x && x <= r
+        } else {
+            left <= x && x <= right
+        }
+    }
+
+    /// Masque de fenêtre (groupe enable/invert + logique) évalué au pixel
+    /// virtuel `vx` (M5-A5).
+    fn window_mask_eval(&self, vx: i32, group: u8, logic: u8, ignore: bool) -> bool {
+        let en1 = group & 0x02 != 0;
+        let inv1 = group & 0x01 != 0;
+        let en2 = group & 0x08 != 0;
+        let inv2 = group & 0x04 != 0;
+        let v1 = if en1 {
+            self.window_inside_eval(vx, 0, ignore) ^ inv1
+        } else {
+            false
+        };
+        let v2 = if en2 {
+            self.window_inside_eval(vx, 1, ignore) ^ inv2
+        } else {
+            false
+        };
+        Self::combine_window(en1, en2, logic, v1, v2)
+    }
+
     fn bg_window_group(&self, layer: usize) -> u8 {
         match layer {
             0 => self.w12sel & 0x0F,
@@ -2144,14 +2208,38 @@ impl Ppu {
         }
     }
 
-    fn layer_win_mask(&self, layer: usize, x: u16) -> bool {
+    /// Masque de fenêtre d'une couche BG (0–3) ou OBJ (4) au pixel virtuel
+    /// `vx`, avec l'ignore-window du côté écran `mask_type` (CGWSEL : bits
+    /// 6–7 `aboveMask` pour l'écran principal, bits 4–5 `belowMask` pour le
+    /// secondaire ; bsnes-hd `winXad`).
+    fn layer_win_mask_at(&self, layer: usize, vx: i32, mask_type: u8) -> bool {
         let group = self.bg_window_group(layer);
         let logic = if layer < 4 {
             (self.wbglog >> (layer * 2)) & 3
         } else {
             self.wobjlog & 3
         };
-        self.window_mask(x, group, logic)
+        self.window_mask_eval(vx, group, logic, self.ignore_window_applies(mask_type))
+    }
+
+    fn above_color_mask(&self) -> u8 {
+        (self.cgwsel >> 6) & 3
+    }
+
+    fn below_color_mask(&self) -> u8 {
+        (self.cgwsel >> 4) & 3
+    }
+
+    /// Fenêtre couleur (WOBJSEL bits 4–7, logique WOBJLOG bits 2–3) au pixel
+    /// virtuel `vx`. En marge, le repli s'applique si l'un des deux masques
+    /// CGWSEL (principal ou secondaire) déclenche l'ignore : un seul booléen
+    /// `inside` alimente clip et prévention dans l'émulation native.
+    fn color_window_inside(&self, vx: i32) -> bool {
+        let group = self.wobjsel >> 4;
+        let logic = (self.wobjlog >> 2) & 3;
+        let ignore = self.ignore_window_applies(self.above_color_mask())
+            || self.ignore_window_applies(self.below_color_mask());
+        self.window_mask_eval(vx, group, logic, ignore)
     }
 
     /// Pixel OBJ du dot natif `x ∈ [0, 256)`.
@@ -2274,18 +2362,6 @@ impl Ppu {
     }
 
     // ------------------------------------------------ widescreen (16:9)
-
-    /// Coordonnée X utilisée pour évaluer fenêtres/color math dans les zones
-    /// latérales : repli au centre de l'écran natif (128), comme le réglage
-    /// `ignore window: outside` de bsnes-hd, pour ne pas noircir les bords
-    /// avec les fenêtres prévues pour la zone 256 px.
-    fn wide_window_x(x: i32) -> u16 {
-        if (0..=255).contains(&x) {
-            x as u16
-        } else {
-            128
-        }
-    }
 
     /// Politique `bg[layer]` effective pour la scène courante, ou `None` si
     /// les réglages par couche ne s'appliquent pas :
@@ -2753,17 +2829,19 @@ impl Ppu {
     ) -> (Option<LayerPixel>, Option<LayerPixel>) {
         let mut main: Option<LayerPixel> = None;
         let mut sub: Option<LayerPixel> = None;
-        let win_x = Self::wide_window_x(x);
+        let above_mask = self.above_color_mask();
+        let below_mask = self.below_color_mask();
         for layer in 0..4 {
             let bit = 1u8 << layer;
             if (self.tm | self.ts) & bit == 0 || !self.wide_bg_layer_enabled(layer, row_active) {
                 continue;
             }
             let (m, s) = self.sample_bg_halves_wide(layer, x, row_active);
-            let win = self.layer_win_mask(layer, win_x);
+            let win_main = self.layer_win_mask_at(layer, x, above_mask);
+            let win_sub = self.layer_win_mask_at(layer, x, below_mask);
             if let Some(px) = m {
                 if self.tm & bit != 0
-                    && (self.tmw & bit == 0 || !win)
+                    && (self.tmw & bit == 0 || !win_main)
                     && main.is_none_or(|c| px.rank > c.rank)
                 {
                     main = Some(px);
@@ -2771,7 +2849,7 @@ impl Ppu {
             }
             if let Some(px) = s {
                 if self.ts & bit != 0
-                    && (self.tsw & bit == 0 || !win)
+                    && (self.tsw & bit == 0 || !win_sub)
                     && sub.is_none_or(|c| px.rank > c.rank)
                 {
                     sub = Some(px);
@@ -2780,15 +2858,16 @@ impl Ppu {
         }
         if (self.tm | self.ts) & 0x10 != 0 {
             if let Some(px) = self.sprite_pixel_at_virtual(x) {
-                let win = self.layer_win_mask(4, win_x);
+                let win_main = self.layer_win_mask_at(4, x, above_mask);
+                let win_sub = self.layer_win_mask_at(4, x, below_mask);
                 if self.tm & 0x10 != 0
-                    && (self.tmw & 0x10 == 0 || !win)
+                    && (self.tmw & 0x10 == 0 || !win_main)
                     && main.is_none_or(|c| px.rank > c.rank)
                 {
                     main = Some(px);
                 }
                 if self.ts & 0x10 != 0
-                    && (self.tsw & 0x10 == 0 || !win)
+                    && (self.tsw & 0x10 == 0 || !win_sub)
                     && sub.is_none_or(|c| px.rank > c.rank)
                 {
                     sub = Some(px);
@@ -2813,20 +2892,22 @@ impl Ppu {
         } else {
             None
         };
-        let win_x = Self::wide_window_x(x);
+        let above_mask = self.above_color_mask();
+        let below_mask = self.below_color_mask();
         let mut main: Option<LayerPixel> = None;
         let mut sub: Option<LayerPixel> = None;
         for (layer, sample) in bg_samples.iter().enumerate() {
             if let Some(px) = *sample {
-                let win = self.layer_win_mask(layer, win_x);
+                let win_main = self.layer_win_mask_at(layer, x, above_mask);
+                let win_sub = self.layer_win_mask_at(layer, x, below_mask);
                 if self.tm & (1 << layer) != 0
-                    && (self.tmw & (1 << layer) == 0 || !win)
+                    && (self.tmw & (1 << layer) == 0 || !win_main)
                     && main.is_none_or(|m| px.rank > m.rank)
                 {
                     main = Some(px);
                 }
                 if self.ts & (1 << layer) != 0
-                    && (self.tsw & (1 << layer) == 0 || !win)
+                    && (self.tsw & (1 << layer) == 0 || !win_sub)
                     && sub.is_none_or(|m| px.rank > m.rank)
                 {
                     sub = Some(px);
@@ -2834,15 +2915,16 @@ impl Ppu {
             }
         }
         if let Some(px) = sprite_sample {
-            let win = self.layer_win_mask(4, win_x);
+            let win_main = self.layer_win_mask_at(4, x, above_mask);
+            let win_sub = self.layer_win_mask_at(4, x, below_mask);
             if self.tm & 0x10 != 0
-                && (self.tmw & 0x10 == 0 || !win)
+                && (self.tmw & 0x10 == 0 || !win_main)
                 && main.is_none_or(|m| px.rank > m.rank)
             {
                 main = Some(px);
             }
             if self.ts & 0x10 != 0
-                && (self.tsw & 0x10 == 0 || !win)
+                && (self.tsw & 0x10 == 0 || !win_sub)
                 && sub.is_none_or(|m| px.rank > m.rank)
             {
                 sub = Some(px);
@@ -2859,9 +2941,7 @@ impl Ppu {
         let sub_present = sub.is_some();
         let main = main.unwrap_or(backdrop);
         let sub = sub.unwrap_or(backdrop);
-        let color_group = self.wobjsel >> 4;
-        let color_logic = (self.wobjlog >> 2) & 3;
-        let inside_color = self.window_mask(win_x, color_group, color_logic);
+        let inside_color = self.color_window_inside(x);
         let math_layer_enabled = match main.layer {
             0..=3 => (self.cgadsub & (1 << main.layer)) != 0,
             4 => (self.cgadsub & 0x10) != 0 && main.obj_palette >= 4,
@@ -2927,10 +3007,7 @@ impl Ppu {
         let mut main_c = main_orig;
         let sub_orig = [sub_px.r, sub_px.g, sub_px.b];
         let mut sub_c = sub_orig;
-        let win_x = Self::wide_window_x(virtual_x);
-        let color_group = self.wobjsel >> 4;
-        let color_logic = (self.wobjlog >> 2) & 3;
-        let is_inside = self.window_mask(win_x, color_group, color_logic);
+        let is_inside = self.color_window_inside(virtual_x);
         if first {
             self.apply_color_math_pixel(&mut sub_c, [0; 3], main_allow, is_inside, sub_present);
         } else {
@@ -2962,6 +3039,9 @@ impl Ppu {
     ) -> (Option<LayerPixel>, Option<LayerPixel>) {
         let mut main: Option<LayerPixel> = None;
         let mut sub: Option<LayerPixel> = None;
+        let vx = i32::from(x);
+        let above_mask = self.above_color_mask();
+        let below_mask = self.below_color_mask();
         for layer in 0..4 {
             let bit = 1u8 << layer;
             if (self.tm | self.ts) & bit == 0 {
@@ -2970,10 +3050,11 @@ impl Ppu {
             let (m, s) = self.sample_bg_halves(layer, x, row_active);
             let m = self.filter_native_bg_sample(layer, usize::from(x), 1, m);
             let s = self.filter_native_bg_sample(layer, usize::from(x), 0, s);
-            let win = self.layer_win_mask(layer, x);
+            let win_main = self.layer_win_mask_at(layer, vx, above_mask);
+            let win_sub = self.layer_win_mask_at(layer, vx, below_mask);
             if let Some(px) = m {
                 if self.tm & bit != 0
-                    && (self.tmw & bit == 0 || !win)
+                    && (self.tmw & bit == 0 || !win_main)
                     && main.is_none_or(|c| px.rank > c.rank)
                 {
                     main = Some(px);
@@ -2981,7 +3062,7 @@ impl Ppu {
             }
             if let Some(px) = s {
                 if self.ts & bit != 0
-                    && (self.tsw & bit == 0 || !win)
+                    && (self.tsw & bit == 0 || !win_sub)
                     && sub.is_none_or(|c| px.rank > c.rank)
                 {
                     sub = Some(px);
@@ -2990,15 +3071,16 @@ impl Ppu {
         }
         if (self.tm | self.ts) & 0x10 != 0 {
             if let Some(px) = self.sprite_pixel_at(x as usize) {
-                let win = self.layer_win_mask(4, x);
+                let win_main = self.layer_win_mask_at(4, vx, above_mask);
+                let win_sub = self.layer_win_mask_at(4, vx, below_mask);
                 if self.tm & 0x10 != 0
-                    && (self.tmw & 0x10 == 0 || !win)
+                    && (self.tmw & 0x10 == 0 || !win_main)
                     && main.is_none_or(|c| px.rank > c.rank)
                 {
                     main = Some(px);
                 }
                 if self.ts & 0x10 != 0
-                    && (self.tsw & 0x10 == 0 || !win)
+                    && (self.tsw & 0x10 == 0 || !win_sub)
                     && sub.is_none_or(|c| px.rank > c.rank)
                 {
                     sub = Some(px);
@@ -3157,9 +3239,7 @@ impl Ppu {
         let sub_orig = [sub_px.r, sub_px.g, sub_px.b];
         let mut sub_c = sub_orig;
 
-        let color_group = self.wobjsel >> 4;
-        let color_logic = (self.wobjlog >> 2) & 3;
-        let is_inside = self.window_mask(x16, color_group, color_logic);
+        let is_inside = self.color_window_inside(x as i32);
 
         if x == 0 && self.frame_margin == 0 {
             self.apply_color_math_pixel(&mut sub_c, [0; 3], main_allow, is_inside, sub_present);
@@ -3218,18 +3298,22 @@ impl Ppu {
 
         let mut main: Option<LayerPixel> = None;
         let mut sub: Option<LayerPixel> = None;
+        let vx = x as i32;
+        let above_mask = self.above_color_mask();
+        let below_mask = self.below_color_mask();
 
         for (layer, sample) in bg_samples.iter().enumerate() {
             if let Some(px) = *sample {
-                let win = self.layer_win_mask(layer, x16);
+                let win_main = self.layer_win_mask_at(layer, vx, above_mask);
+                let win_sub = self.layer_win_mask_at(layer, vx, below_mask);
                 if self.tm & (1 << layer) != 0
-                    && (self.tmw & (1 << layer) == 0 || !win)
+                    && (self.tmw & (1 << layer) == 0 || !win_main)
                     && main.is_none_or(|m| px.rank > m.rank)
                 {
                     main = Some(px);
                 }
                 if self.ts & (1 << layer) != 0
-                    && (self.tsw & (1 << layer) == 0 || !win)
+                    && (self.tsw & (1 << layer) == 0 || !win_sub)
                     && sub.is_none_or(|m| px.rank > m.rank)
                 {
                     sub = Some(px);
@@ -3237,15 +3321,16 @@ impl Ppu {
             }
         }
         if let Some(px) = sprite_sample {
-            let win = self.layer_win_mask(4, x16);
+            let win_main = self.layer_win_mask_at(4, vx, above_mask);
+            let win_sub = self.layer_win_mask_at(4, vx, below_mask);
             if self.tm & 0x10 != 0
-                && (self.tmw & 0x10 == 0 || !win)
+                && (self.tmw & 0x10 == 0 || !win_main)
                 && main.is_none_or(|m| px.rank > m.rank)
             {
                 main = Some(px);
             }
             if self.ts & 0x10 != 0
-                && (self.tsw & 0x10 == 0 || !win)
+                && (self.tsw & 0x10 == 0 || !win_sub)
                 && sub.is_none_or(|m| px.rank > m.rank)
             {
                 sub = Some(px);
@@ -3265,9 +3350,7 @@ impl Ppu {
         let sub = sub.unwrap_or(backdrop);
 
         // Fenêtre couleur.
-        let color_group = self.wobjsel >> 4;
-        let color_logic = (self.wobjlog >> 2) & 3;
-        let inside_color = self.window_mask(x16, color_group, color_logic);
+        let inside_color = self.color_window_inside(vx);
 
         let math_layer_enabled = match main.layer {
             0..=3 => (self.cgadsub & (1 << main.layer)) != 0,
@@ -3387,7 +3470,7 @@ fn tile_pixel_color(bpp: u8, chr_data: &[u16; 4], shift: u32) -> u8 {
 mod tests {
     use super::*;
     use crate::Region;
-    use crate::widescreen::{BgWs, WidescreenConfig, WsMode, WsObj};
+    use crate::widescreen::{BgWs, WidescreenConfig, WsIgnoreWindow, WsMode, WsObj};
 
     /// Scène synthétique sprite : backdrop bleu, tuile 0 pleine couleur 1
     /// (rouge en palette 0, vert en palette 1), OBJ seuls, luminosité max.
@@ -3739,6 +3822,223 @@ mod tests {
         place_sprite(&mut ppu, 0, 256, 0);
         let row = render_sprite_line(&mut ppu);
         assert_all(&row, BLUE, "quirk -256 natif");
+    }
+
+    /// Configuration widescreen A5 (fenêtres) pour les tests.
+    fn ws_window_config(ignore: WsIgnoreWindow, fallback_x: u8, stretch: bool) -> WidescreenConfig {
+        WidescreenConfig {
+            ignore_window: ignore,
+            fallback_x,
+            stretch_window: stretch,
+            ..WidescreenConfig::default()
+        }
+    }
+
+    #[test]
+    fn ignore_window_modes_on_margins() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.wh[0] = 100;
+        ppu.wh[1] = 150; // fenêtre 1 : 100..150
+        ppu.w12sel = 0x02; // BG1 : fenêtre 1 activée, non inversée
+        ppu.wbglog = 0;
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::None, 128, false));
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.frame_margin(), WIDESCREEN_MARGIN);
+
+        // i=None : la marge utilise le pixel natif le plus proche (255 à droite,
+        // 0 à gauche), donc hors de 100..150 -> pas de masque.
+        assert!(!ppu.layer_win_mask_at(0, 260, 2));
+        assert!(!ppu.layer_win_mask_at(0, -10, 2));
+        // Le centre garde la fenêtre native : 120 est dans 100..150.
+        assert!(ppu.layer_win_mask_at(0, 120, 2));
+
+        // i=Outside avec aboveMask=2 (outside) : repli fallback_x=128 -> dans
+        // la fenêtre -> masque actif dans les marges.
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::Outside, 128, false));
+        assert!(ppu.layer_win_mask_at(0, 260, 2));
+        assert!(ppu.layer_win_mask_at(0, -10, 2));
+        // fallback_x=40 : hors fenêtre -> pas de masque.
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::Outside, 40, false));
+        assert!(!ppu.layer_win_mask_at(0, 260, 2));
+        // Masques 1 (inside) et 3 (never) : non ignorés par Outside.
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::Outside, 128, false));
+        assert!(!ppu.layer_win_mask_at(0, 260, 1));
+        assert!(!ppu.layer_win_mask_at(0, 260, 3));
+
+        // i=OutsideAlways : masques 0 (always) et 2 ignorés, pas 1 ni 3.
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::OutsideAlways, 128, false));
+        assert!(ppu.layer_win_mask_at(0, 260, 0));
+        assert!(ppu.layer_win_mask_at(0, 260, 2));
+        assert!(!ppu.layer_win_mask_at(0, 260, 1));
+        assert!(!ppu.layer_win_mask_at(0, 260, 3));
+
+        // i=All : tous les masques ignorés dans les marges.
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::All, 128, false));
+        for mask in 0..4u8 {
+            assert!(ppu.layer_win_mask_at(0, 260, mask), "mask {mask}");
+        }
+
+        // Le centre n'est jamais ignoré, même i=All + fallback 40.
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::All, 40, false));
+        assert!(ppu.layer_win_mask_at(0, 120, 2));
+        assert!(!ppu.layer_win_mask_at(0, 20, 2));
+
+        // Écrans principal/secondaire indépendants : above=inside (non ignoré
+        // par Outside), below=outside (ignoré).
+        ppu.cgwsel = (1 << 6) | (2 << 4);
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::Outside, 128, false));
+        assert!(!ppu.layer_win_mask_at(0, 260, ppu.above_color_mask()));
+        assert!(ppu.layer_win_mask_at(0, 260, ppu.below_color_mask()));
+    }
+
+    #[test]
+    fn ignore_window_bg_and_color_windows_end_to_end() {
+        // Fenêtre BG1 sur l'écran principal (TMW) + aboveMask=2 (outside) :
+        // en marge, i=Outside -> évaluée à fallback_x (128, dans 100..150 ->
+        // couche masquée -> backdrop bleu) ; fallback 40 ou i=None (255 natif)
+        // -> hors fenêtre -> couche visible (rouge).
+        let all_on = |ignore, fallback_x| WidescreenConfig {
+            mode: WsMode::All,
+            bg: [BgWs::On, BgWs::Off, BgWs::Off, BgWs::Off],
+            ignore_window: ignore,
+            fallback_x,
+            ..WidescreenConfig::default()
+        };
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.w12sel = 0x02;
+        ppu.wh[0] = 100;
+        ppu.wh[1] = 150;
+        ppu.tmw = 0x01;
+        ppu.cgwsel = 2 << 6; // aboveMask = outside
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_on(WsIgnoreWindow::Outside, 128));
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+        assert_eq!(ppu.compute_wide_rgb(-10, 0), BLUE);
+        ppu.set_widescreen_config(all_on(WsIgnoreWindow::Outside, 40));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+        ppu.set_widescreen_config(all_on(WsIgnoreWindow::None, 128));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+        // Centre : jamais ignoré (120 dans 100..150 -> masqué -> bleu).
+        ppu.set_widescreen_config(all_on(WsIgnoreWindow::All, 40));
+        assert_eq!(ppu.compute_wide_rgb(120, 0), BLUE);
+        assert_eq!(ppu.compute_wide_rgb(200, 0), RED);
+
+        // Fenêtre couleur (WOBJSEL bit 5) + clip aboveMask=2 : à l'intérieur
+        // de la fenêtre le pixel est noirci ; en marge, le repli 128 (dans la
+        // fenêtre) noircit, fallback 40 ou i=None (255) laisse le rouge.
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.wobjsel = 0x20; // fenêtre 1 activée pour la couleur
+        ppu.wobjlog = 0;
+        ppu.wh[0] = 100;
+        ppu.wh[1] = 150;
+        ppu.cgwsel = 2 << 6;
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_on(WsIgnoreWindow::Outside, 128));
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.compute_wide_rgb(260, 0), (0, 0, 0));
+        ppu.set_widescreen_config(all_on(WsIgnoreWindow::Outside, 40));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+        ppu.set_widescreen_config(all_on(WsIgnoreWindow::None, 128));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+        ppu.set_widescreen_config(all_on(WsIgnoreWindow::All, 40));
+        assert_eq!(ppu.compute_wide_rgb(120, 0), (0, 0, 0));
+        assert_eq!(ppu.compute_wide_rgb(200, 0), RED);
+    }
+
+    #[test]
+    fn stretch_window_s2_coordinates() {
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.wh[0] = 64;
+        ppu.wh[1] = 192; // fenêtre native 64..192
+        ppu.set_widescreen(true);
+
+        // S off : bornes 64..192 dans l'espace virtuel.
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::None, 128, false));
+        ppu.begin_frame(224, false);
+        assert!(ppu.window_inside_eval(100, 0, false));
+        assert!(!ppu.window_inside_eval(200, 0, false));
+
+        // S2 : f(x)=2x−128 -> bornes virtuelles 2*64−128=0 .. 2*192−128=256.
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::None, 128, true));
+        assert!(ppu.window_inside_eval(10, 0, false));
+        assert!(ppu.window_inside_eval(200, 0, false));
+        assert!(ppu.window_inside_eval(256, 0, false));
+        assert!(!ppu.window_inside_eval(-1, 0, false));
+        assert!(!ppu.window_inside_eval(257, 0, false));
+        // Marge : non ignorée -> coordonnée virtuelle vx (pas de clamp).
+        assert!(ppu.window_inside_eval(256, 0, false));
+
+        // S2 + ignore : le repli fallback_x est comparé aux bornes étirées.
+        // Fenêtre 192..255 -> bornes étirées 256..382 ; fallback 100 -> dehors.
+        ppu.wh[0] = 192;
+        ppu.wh[1] = 255;
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::All, 100, true));
+        assert!(!ppu.window_inside_eval(300, 0, true));
+        assert!(!ppu.window_inside_eval(100, 0, false));
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::None, 100, true));
+        assert!(ppu.window_inside_eval(300, 0, false));
+        assert!(ppu.window_inside_eval(256, 0, false));
+        assert!(!ppu.window_inside_eval(255, 0, false));
+
+        // End-to-end BG1 masqué par la fenêtre étirée 0..256 :
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.tmw = 0x01;
+        ppu.w12sel = 0x02;
+        ppu.wh[0] = 64;
+        ppu.wh[1] = 192;
+        ppu.cgwsel = 2 << 6;
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::All,
+            bg: [BgWs::On, BgWs::Off, BgWs::Off, BgWs::Off],
+            ignore_window: WsIgnoreWindow::None,
+            stretch_window: true,
+            ..WidescreenConfig::default()
+        });
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.compute_wide_rgb(120, 0), BLUE); // centre 120 dans 0..256
+        assert_eq!(ppu.compute_wide_rgb(256, 0), BLUE); // marge droite 256 inclus
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED); // hors fenêtre -> visible
+        assert_eq!(ppu.compute_wide_rgb(-10, 0), RED); // marge gauche hors fenêtre
+
+        // 4:3 natif (marge nulle) : S2/ignore/fallback sans effet.
+        ppu.set_widescreen(false);
+        ppu.set_widescreen_config(ws_window_config(WsIgnoreWindow::All, 40, true));
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.frame_margin(), 0);
+        assert!(ppu.window_inside_eval(100, 0, false)); // 64..192 natif
+        assert!(!ppu.window_inside_eval(200, 0, false));
+    }
+
+    #[test]
+    fn window_registers_live_per_line_for_hdma() {
+        // i=None : la marge utilise le pixel natif le plus proche (0 à gauche,
+        // 255 à droite) ; modifier WH entre deux lignes (comme HDMA) change
+        // immédiatement le résultat des marges.
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.tmw = 0x01;
+        ppu.w12sel = 0x02;
+        ppu.cgwsel = 2 << 6;
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::All,
+            bg: [BgWs::On, BgWs::Off, BgWs::Off, BgWs::Off],
+            ignore_window: WsIgnoreWindow::None,
+            ..WidescreenConfig::default()
+        });
+        ppu.begin_frame(224, false);
+        // Ligne A : fenêtre 200..255 -> marge droite (255) masquée, gauche (0) visible.
+        ppu.write_reg(0x26, 200);
+        ppu.write_reg(0x27, 255);
+        assert_eq!(ppu.compute_wide_rgb(-10, 0), RED);
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+        // Ligne B (écriture type HDMA) : fenêtre 0..100 -> gauche masquée, droite visible.
+        ppu.write_reg(0x26, 0);
+        ppu.write_reg(0x27, 100);
+        assert_eq!(ppu.compute_wide_rgb(-10, 1), BLUE);
+        assert_eq!(ppu.compute_wide_rgb(260, 1), RED);
     }
 
     #[test]

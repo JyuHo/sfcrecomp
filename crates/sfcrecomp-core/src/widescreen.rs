@@ -215,24 +215,34 @@ impl Default for WsMarker {
 /// actuel du cœur (« Mode 7 uniquement, 4:3 ailleurs »).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WidescreenConfig {
-    /// Clé `w` : mode d'activation (défaut [`WsMode::Mode7`]).
+    /// Clé `w` : mode d'activation (défaut [`WsMode::Mode7`]) ; `None` force
+    /// le 4:3 même si l'extension est demandée.
     pub mode: WsMode,
     /// Clé `W` : colonnes ajoutées par côté (≤ 200) ou ratio décimal
     /// (> 200, ex. `1609`). Interprétation géométrique en M5-A2 (défaut 48).
     pub width: u16,
-    /// Clé `s` : sprites dans les marges (M5-A3).
+    /// Clé `s` : sprites dans les marges (M5-A3, actif en trame élargie).
     pub sprites: WsObj,
-    /// Clé `S` : étirement des coordonnées de fenêtre `f(x)=2x−128` (M5-A5).
+    /// Clé `S` : étirement des coordonnées de fenêtre `f(x)=2x−128`
+    /// (`S2` = activé ; M5-A5) : en trame élargie, les bornes de fenêtre
+    /// `[L, R]` deviennent `[2L−128, 2R−128]` dans l'espace virtuel
+    /// (BG, OBJ et fenêtre couleur), sur toute la largeur.
     pub stretch_window: bool,
-    /// Clé `i` : traitement des fenêtres dans les marges (M5-A5).
+    /// Clé `i` : traitement des fenêtres sur les pixels des **marges**
+    /// (M5-A5 ; le centre garde ses fenêtres natives) : `None` = fenêtres
+    /// normales évaluées au pixel natif le plus proche, `Outside` = effets de
+    /// masque CGWSEL `outside` (2) ignorés dans les marges, `OutsideAlways`
+    /// = aussi `always` (0), `All` = tous les masques.
     pub ignore_window: WsIgnoreWindow,
-    /// Clé `I` : coordonnée x de repli des fenêtres (défaut 128, M5-A5).
+    /// Clé `I` : coordonnée x de repli (0..=255) utilisée pour les fenêtres
+    /// ignorées dans les marges (défaut 128 = centre).
     pub fallback_x: u8,
     /// Clé `o` : overscan (affichage, réservé).
     pub overscan: bool,
     /// Clé `p` : correction d'aspect des pixels (affichage, réservé).
     pub pixel_aspect: bool,
-    /// Clés `b`/`B`/`c`/`C` : politique d'extension BG1..4 (M5-A4).
+    /// Clés `b`/`B`/`c`/`C` : politique d'extension BG1..4 (M5-A4, mode
+    /// `All` sur les modes 0–6 ; Mode 7 toujours étendu).
     pub bg: [BgWs; 4],
     /// Clé `m` : marqueur de debug des marges (M5-A2).
     pub marker: WsMarker,
