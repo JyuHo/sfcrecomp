@@ -72,6 +72,26 @@ impl Snes {
         self.bus.take_sram_dirty()
     }
 
+    /// Configure le périphérique d'un port manette (0 ou 1).
+    pub fn set_port_device(&mut self, port: usize, device: crate::bus::InputDevice) {
+        self.bus.set_port_device(port, device);
+    }
+
+    /// État d'une manette standard sur un sous-port de multitap.
+    pub fn set_multitap_joypad(&mut self, port: usize, slot: usize, mask: u16) {
+        self.bus.set_multitap_joypad(port, slot, mask);
+    }
+
+    /// Met à jour une souris SNES (boutons et déplacement relatif).
+    pub fn set_mouse_state(&mut self, port: usize, left: bool, right: bool, dx: i16, dy: i16) {
+        self.bus.set_mouse_state(port, left, right, dx, dy);
+    }
+
+    /// Met à jour un SuperScope (coordonnées et boutons).
+    pub fn set_superscope_state(&mut self, port: usize, input: crate::bus::SuperScopeInput) {
+        self.bus.set_superscope_state(port, input);
+    }
+
     /// Vide le tampon audio stéréo entrelacé (i16 L,R, 32 040 Hz) du S-DSP.
     pub fn drain_audio(&mut self, out: &mut Vec<i16>) {
         self.bus.apu.drain_audio(out);

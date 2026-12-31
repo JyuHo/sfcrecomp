@@ -78,6 +78,57 @@ pub fn auto_joy_word(mask: u16) -> u16 {
     word
 }
 
+/// Type de périphérique branché sur un port manette SNES.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InputDevice {
+    #[default]
+    Standard,
+    Mouse,
+    Multitap,
+    SuperScope,
+    None,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct MouseState {
+    left: bool,
+    right: bool,
+    dx: i16,
+    dy: i16,
+    sensitivity: u8,
+    up_flag: u8,
+    left_flag: u8,
+    buffer: u32,
+    strobe: bool,
+}
+
+/// Entrée SuperScope : coordonnées écran et boutons.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SuperScopeInput {
+    pub x: i16,
+    pub y: i16,
+    pub fire: bool,
+    pub cursor: bool,
+    pub turbo: bool,
+    pub pause: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct SuperScopeState {
+    fire: bool,
+    cursor: bool,
+    turbo: bool,
+    pause: bool,
+    x: i16,
+    y: i16,
+    turbo_on: bool,
+    prev_fire: bool,
+    prev_turbo: bool,
+    prev_pause: bool,
+    buffer: u16,
+    strobe: bool,
+}
+
 /// Bus mémoire, PPU et contrôleurs matériels de la SNES.
 pub struct Bus {
     pub cart: Cartridge,
@@ -121,6 +172,12 @@ pub struct Bus {
     auto_read_port2_value: u8,
     joy_shift: [u16; 2],
     joy_strobe: [bool; 2],
+    pub input_devices: [InputDevice; 2],
+    multitap_masks: [[u16; 4]; 2],
+    multitap_shift: [[u16; 4]; 2],
+    multitap_strobe: [bool; 2],
+    mouse_state: [MouseState; 2],
+    scope_state: [SuperScopeState; 2],
 
     // Interruptions (modèle Mesen : source IRQ CPU, compteur NMI, échantillon
     // PrevIrqSource/NmiFlagCounter au début de chaque cycle CPU).
@@ -222,6 +279,12 @@ impl Bus {
             auto_read_port2_value: 0,
             joy_shift: [0; 2],
             joy_strobe: [false; 2],
+            input_devices: [InputDevice::Standard; 2],
+            multitap_masks: [[0; 4]; 2],
+            multitap_shift: [[0; 4]; 2],
+            multitap_strobe: [false; 2],
+            mouse_state: [MouseState::default(); 2],
+            scope_state: [SuperScopeState::default(); 2],
             nmi_enable: false,
             nmi_flag: false,
             need_nmi: false,
@@ -338,6 +401,12 @@ impl Bus {
         self.auto_read_port2_value = 0;
         self.joy_shift = [0; 2];
         self.joy_strobe = [false; 2];
+        self.input_devices = [InputDevice::Standard; 2];
+        self.multitap_masks = [[0; 4]; 2];
+        self.multitap_shift = [[0; 4]; 2];
+        self.multitap_strobe = [false; 2];
+        self.mouse_state = [MouseState::default(); 2];
+        self.scope_state = [SuperScopeState::default(); 2];
         self.memsel = false;
         self.dma_active = 0;
         self.hdma_enable = 0;
@@ -724,14 +793,100 @@ impl Bus {
         self.joy_shift[port] = mask & 0x0FFF;
     }
 
+    fn refresh_mouse_buffer(&mut self, port: usize) {
+        const LUT: [[u8; 8]; 2] = [[0, 1, 2, 3, 8, 10, 12, 21], [0, 1, 4, 9, 12, 20, 24, 28]];
+        let m = &mut self.mouse_state[port];
+        let raw_dx = m.dx as i32;
+        let raw_dy = m.dy as i32;
+        if raw_dx != 0 {
+            m.left_flag = if raw_dx < 0 { 0x80 } else { 0 };
+        }
+        if raw_dy != 0 {
+            m.up_flag = if raw_dy < 0 { 0x80 } else { 0 };
+        }
+        let mut dx = raw_dx.abs().min(127) as usize;
+        let mut dy = raw_dy.abs().min(127) as usize;
+        if m.sensitivity > 0 {
+            let s = (m.sensitivity - 1).min(1) as usize;
+            dx = LUT[s][dx.min(7)] as usize;
+            dy = LUT[s][dy.min(7)] as usize;
+        }
+        let byte2 = 0x01
+            | ((m.sensitivity & 0x03) << 4)
+            | if m.left { 0x40 } else { 0 }
+            | if m.right { 0x80 } else { 0 };
+        let byte3 = dy as u8 | m.up_flag;
+        let byte4 = dx as u8 | m.left_flag;
+        m.buffer = ((byte2 as u32) << 16) | ((byte3 as u32) << 8) | byte4 as u32;
+    }
+
+    fn refresh_scope_buffer(&mut self, port: usize) {
+        let s = &mut self.scope_state[port];
+        let mut output = 0xFF00u16;
+        if !s.prev_turbo && s.turbo {
+            s.turbo_on = !s.turbo_on;
+        }
+        if (s.turbo_on || !s.prev_fire) && s.fire {
+            output |= 0x01;
+        }
+        if s.cursor {
+            output |= 0x02;
+        }
+        if s.turbo_on {
+            output |= 0x04;
+        }
+        if !s.prev_pause && s.pause {
+            output |= 0x08;
+        }
+        if s.x < 0 || s.y < 0 {
+            output |= 0x40;
+        }
+        s.buffer = output;
+        s.prev_fire = s.fire;
+        s.prev_turbo = s.turbo;
+        s.prev_pause = s.pause;
+    }
+
+    fn set_port_strobe(&mut self, port: usize, line: bool) {
+        match self.input_devices[port] {
+            InputDevice::Standard => {
+                let prev = self.joy_strobe[port];
+                self.joy_strobe[port] = line;
+                if prev && !line {
+                    self.refresh_joy_shift(port);
+                }
+            }
+            InputDevice::Mouse => {
+                let prev = self.mouse_state[port].strobe;
+                self.mouse_state[port].strobe = line;
+                if prev && !line {
+                    self.refresh_mouse_buffer(port);
+                }
+            }
+            InputDevice::Multitap => {
+                let prev = self.multitap_strobe[port];
+                self.multitap_strobe[port] = line;
+                if prev && !line {
+                    for slot in 0..4 {
+                        self.multitap_shift[port][slot] = self.multitap_masks[port][slot] & 0x0FFF;
+                    }
+                }
+            }
+            InputDevice::SuperScope => {
+                let prev = self.scope_state[port].strobe;
+                self.scope_state[port].strobe = line;
+                if prev && !line {
+                    self.refresh_scope_buffer(port);
+                }
+            }
+            InputDevice::None => {}
+        }
+    }
+
     fn update_joy_strobe_line(&mut self) {
         let line = (self.joypad_strobe & 1 != 0) || self.auto_read_strobe;
         for port in 0..2 {
-            let prev = self.joy_strobe[port];
-            self.joy_strobe[port] = line;
-            if prev && !line {
-                self.refresh_joy_shift(port);
-            }
+            self.set_port_strobe(port, line);
         }
     }
 
@@ -750,22 +905,126 @@ impl Bus {
         }
     }
 
+    fn read_multitap_sub(&mut self, port: usize, slot: usize) -> u8 {
+        let bit = (self.multitap_shift[port][slot] & 1) as u8;
+        self.multitap_shift[port][slot] = (self.multitap_shift[port][slot] >> 1) | 0x8000;
+        bit
+    }
+
     fn read_joypad_port(&mut self, addr: u16, for_auto_read: bool) -> u8 {
         if !for_auto_read {
             self.process_auto_joypad();
         }
         let port = (addr - 0x4016) as usize;
         let mut value = self.open_bus & if addr == 0x4016 { 0xFC } else { 0xE0 };
-        if self.joy_strobe[port] {
-            self.refresh_joy_shift(port);
-        }
-        let bit = (self.joy_shift[port] & 1) as u8;
-        self.joy_shift[port] = (self.joy_shift[port] >> 1) | 0x8000;
-        value |= bit & 0x01;
+        let bits = match self.input_devices[port] {
+            InputDevice::None => 0,
+            InputDevice::Standard => {
+                if self.joy_strobe[port] {
+                    self.refresh_joy_shift(port);
+                }
+                let bit = (self.joy_shift[port] & 1) as u8;
+                self.joy_shift[port] = (self.joy_shift[port] >> 1) | 0x8000;
+                bit & 0x01
+            }
+            InputDevice::Mouse => {
+                if self.mouse_state[port].strobe {
+                    self.refresh_mouse_buffer(port);
+                }
+                if self.mouse_state[port].strobe {
+                    self.mouse_state[port].sensitivity =
+                        (self.mouse_state[port].sensitivity + 1) % 3;
+                }
+                let bit = ((self.mouse_state[port].buffer >> 31) & 1) as u8;
+                self.mouse_state[port].buffer = (self.mouse_state[port].buffer << 1) | 1;
+                bit
+            }
+            InputDevice::Multitap => {
+                if self.multitap_strobe[port] {
+                    0x02
+                } else {
+                    let select_bit = 0x80u8 >> if port == 0 { 1 } else { 0 };
+                    let sel = if self.wrio & select_bit != 0 { 0 } else { 2 };
+                    let b0 = self.read_multitap_sub(port, sel);
+                    let b1 = self.read_multitap_sub(port, sel + 1);
+                    (b0 & 0x01) | ((b1 & 0x01) << 1)
+                }
+            }
+            InputDevice::SuperScope => {
+                if self.scope_state[port].strobe {
+                    self.refresh_scope_buffer(port);
+                }
+                let bit = (self.scope_state[port].buffer & 1) as u8;
+                self.scope_state[port].buffer = (self.scope_state[port].buffer >> 1) | 0x8000;
+                bit
+            }
+        };
+        value |= bits & 0x03;
         if addr == 0x4017 {
             value |= 0x1C;
         }
         value
+    }
+
+    /// Configure le périphérique branché sur un port (0 ou 1).
+    pub fn set_port_device(&mut self, port: usize, device: InputDevice) {
+        if port < 2 {
+            self.input_devices[port] = device;
+            self.joy_strobe[port] = false;
+            self.multitap_strobe[port] = false;
+            self.mouse_state[port] = MouseState::default();
+            self.scope_state[port] = SuperScopeState::default();
+            match device {
+                InputDevice::Standard => self.refresh_joy_shift(port),
+                InputDevice::Multitap => {
+                    // Le premier sous-port reprend la manette standard du port.
+                    self.multitap_masks[port][0] = if port == 0 {
+                        self.joypad1
+                    } else {
+                        self.joypad2
+                    };
+                    self.multitap_masks[port][1..].fill(0);
+                    self.multitap_shift[port] = self.multitap_masks[port];
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// État d'une manette standard sur un sous-port de multitap.
+    pub fn set_multitap_joypad(&mut self, port: usize, slot: usize, mask: u16) {
+        if port < 2 && slot < 4 {
+            self.multitap_masks[port][slot] = mask & 0x0FFF;
+        }
+    }
+
+    /// Met à jour le mouvement/les boutons d'une souris SNES (port 0 ou 1).
+    pub fn set_mouse_state(&mut self, port: usize, left: bool, right: bool, dx: i16, dy: i16) {
+        if port < 2 {
+            let m = &mut self.mouse_state[port];
+            m.left = left;
+            m.right = right;
+            m.dx = dx;
+            m.dy = dy;
+        }
+    }
+
+    /// Met à jour le SuperScope (coordonnées écran et boutons).
+    pub fn set_superscope_state(&mut self, port: usize, input: SuperScopeInput) {
+        if port < 2 {
+            let s = &mut self.scope_state[port];
+            s.x = input.x;
+            s.y = input.y;
+            s.fire = input.fire;
+            s.cursor = input.cursor;
+            s.turbo = input.turbo;
+            s.pause = input.pause;
+            if (input.fire || input.cursor) && input.x >= 0 && input.y >= 0 {
+                let latch_x = (input.x as i32 + 10).clamp(0, 0x1FF) as u16;
+                let latch_y = (input.y as i32 - 3).max(0).clamp(0, 0x1FF) as u16;
+                self.ppu.latch_counters(latch_x, latch_y);
+            }
+        }
     }
 
     fn read_auto_joy(&mut self, idx: usize) -> u8 {
@@ -1967,5 +2226,72 @@ mod tests {
         assert_eq!(bus.current_line_dots(), 340);
         bus.ppu.setini = 1; // interlace : pas de ligne raccourcie
         assert_eq!(bus.current_line_dots(), 341);
+    }
+    #[test]
+    fn mouse_protocol_and_sensitivity() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.set_port_device(0, InputDevice::Mouse);
+        bus.set_mouse_state(0, true, false, 10, -5);
+        bus.open_bus = 0;
+        bus.io_write(0x4016, 0x01);
+        bus.io_write(0x4016, 0x00); // front descendant : capture du rapport
+        let mut word = 0u32;
+        for _ in 0..32 {
+            let bit = (bus.io_read(0x4016) & 0x01) as u32;
+            word = (word << 1) | bit;
+        }
+        // 0x00 (octet 1) ; 0x41 (sensi 0 + bouton gauche) ; 0x85 (-dy + flag) ; 0x0A (dx)
+        assert_eq!(word, 0x0041_850A);
+        assert_eq!(bus.io_read(0x4016) & 0x01, 0x01);
+    }
+
+    #[test]
+    fn multitap_protocol_selects_pairs_via_wrio() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.set_port_device(0, InputDevice::Multitap);
+        bus.set_multitap_joypad(0, 0, 0x0001); // B
+        bus.set_multitap_joypad(0, 1, 0x0002); // Y (premier bit 0)
+        bus.set_multitap_joypad(0, 2, 0x0001); // B
+        bus.set_multitap_joypad(0, 3, 0x0001); // B
+        bus.open_bus = 0;
+        bus.io_write(0x4201, 0x00); // sélectionne les sous-ports 2/3
+        bus.io_write(0x4016, 0x01);
+        // Strobe haut : le multitap renvoie 0x02 (bit1 à 1, bit0 à 0).
+        assert_eq!(bus.io_read(0x4016) & 0x03, 0x02);
+        bus.io_write(0x4016, 0x00);
+        // WRIO bit6 = 0 : sous-ports 2/3 (les deux ont B=1).
+        assert_eq!(bus.io_read(0x4016) & 0x03, 0x03);
+        // WRIO bit6 = 1 : sous-ports 0/1 (slot0 B=1 en bit0, slot1 B=0 en bit1).
+        bus.io_write(0x4201, 0x40);
+        assert_eq!(bus.io_read(0x4016) & 0x03, 0x01);
+        bus.io_write(0x4017, 0x00); // pas de périphérique sur le port 1
+        assert_eq!(bus.io_read(0x4017) & 0x03, 0x00);
+    }
+
+    #[test]
+    fn superscope_signature_and_buttons() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.set_port_device(0, InputDevice::SuperScope);
+        bus.set_superscope_state(
+            0,
+            SuperScopeInput {
+                x: 100,
+                y: 80,
+                fire: true,
+                cursor: true,
+                turbo: false,
+                pause: false,
+            },
+        );
+        bus.open_bus = 0;
+        bus.io_write(0x4016, 0x01);
+        bus.io_write(0x4016, 0x00);
+        let mut value = 0u16;
+        for i in 0..16 {
+            let bit = (bus.io_read(0x4016) & 0x01) as u16;
+            value |= bit << i;
+        }
+        // bits 0..3 = fire/cursor/turbo/pause, bit6 offscreen=0, signature 0xFF00.
+        assert_eq!(value & 0xFF0F, 0xFF03);
     }
 }

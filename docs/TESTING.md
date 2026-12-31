@@ -196,13 +196,17 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   timers à leur cycle d'accès réel (et non en fin d'instruction) : correction
   qui a rendu *The Lion King* audio bit-exact. C'est la correction d'horloge
   qui a supprimé les dérives audio résiduelles sur les longs morceaux (Chrono).
-- **Entrées standard fidèles** : auto-joypad avec planning master-clock Mesen
+- **Entrées fidèles** : auto-joypad avec planning master-clock Mesen
   (démarrage dot 32,5, 34 étapes de 128 clocks, strobe, bit busy `$4212.0`,
   `$4218-$421F`), lecture série manuelle `$4016/$4017` avec strobe et bits
   forcés `$4017`, `$4213` (RDIO) et latch H/V PPU sur retombée `$4201.7` ;
   le frontend efface les combinaisons haut+bas et gauche+droite
-  (`AllowInvalidInput=false`). Souris, multitap et SuperScope restent à
-  implémenter côté périphériques.
+  (`AllowInvalidInput=false`). Côté cœur, protocoles **souris SNES**
+  (sensibilité 0–2, DELTA/FLAGS, boutons), **multitap** (4 manettes,
+  sélection par `WRIO` bit6/7) et **SuperScope** (signature, boutons,
+  turbo/pause, coordonnées) exposés par l'API `Snes`/`Bus` et couverts par
+  des tests unitaires ; l'intégration SDL (souris/scope) et le multitap à
+  plusieurs manettes côté frontend restent à faire.
 - **Cartouches étendues** : support **ExHiROM** (métadonnées de mapping,
   banques `$C0-$FF`/`$80-$BF` pour la première moitié et
   `$40-$7D`/`$00-$3F:$8000-$FFFF` pour la seconde à partir de `0x400000`) et
@@ -232,11 +236,12 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   120/120, *Final Fantasy IV* 119/120 (frame 1 transitoire d'init PPU déjà
   connue) ; SingleStepTests SPC700 **256 fichiers / 256 000 cas, 0 échec**.
 
-Limites M3 restantes : périphériques avancés (souris, multitap, SuperScope
-côté cœur et frontend), checklist complète des 16 ROMs locales au-delà des
-300 frames (jeu effectif, sauvegarde réelle) et vérification sur le corpus
-GoodSNES (1 864 archives) ; le harnais de comparaison audio PCM n'est pas
-encore intégré au dépôt (capture native MesenCore locale).
+Limites M3 restantes : intégration frontend SDL de la souris, du SuperScope
+et du multitap (les protocoles cœur et l'API sont disponibles), checklist
+complète des 16 ROMs locales au-delà des 300 frames (jeu effectif, sauvegarde
+réelle) et vérification sur le corpus GoodSNES (1 861 archives) ; le harnais
+de comparaison audio PCM n'est pas encore intégré au dépôt (capture native
+MesenCore locale).
 
 ## ROMs locales et No-Intro
 

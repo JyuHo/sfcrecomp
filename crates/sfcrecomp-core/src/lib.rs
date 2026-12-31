@@ -16,12 +16,13 @@ pub mod cpu;
 pub mod ppu;
 pub mod system;
 
+pub use bus::{InputDevice, SuperScopeInput};
 pub use system::Snes;
 
 /// Région / norme vidéo d'une cartouche.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Region {
-    /// NTSC (Japon, Amérique du Nord) : master clock 21,477,272 Hz.
+    /// NTSC (Japon, Amérique du Nord) : master clock 21,477,270 Hz.
     Ntsc,
     /// PAL (Europe, Océanie) : master clock 21,281,370 Hz.
     Pal,

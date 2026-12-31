@@ -42,7 +42,8 @@ support au cas par cas.
 jalon actif : **M3** — S-DSP fidèle et **audio PCM identique échantillon par
 échantillon à MesenCE sur les 16 ROMs locales et 17 ROMs synthétiques**, SRAM
 `.srm` persistante, horloge master/SPC, timers, ports et auto-joypad alignés,
-ExHiROM/ExLoROM ; restent souris/multitap/SuperScope et vérification GoodSNES.
+ExHiROM/ExLoROM ; protocoles souris/multitap/SuperScope côté cœur livrés ;
+restent leur intégration SDL et la vérification GoodSNES.
 
 ---
 
@@ -175,19 +176,21 @@ c'est l'oracle maison qui servira de vérité en M4.
   et test d'intégration CLI sur ROM synthétique (1 → 2 → 3).
 - WAV `--dump-audio` à 32 040 Hz (en-tête et libellé), flux SDL3 réglé sur
   32 040 Hz ; SingleStepTests SPC700 256 000 cas, 0 échec.
-- Entrées standard : auto-joypad Mesen (planning, strobe, bit busy `$4212.0`,
+- Entrées : auto-joypad Mesen (planning, strobe, bit busy `$4212.0`,
   `$4218-$421F`), lecture série `$4016/$4017`, `$4213`, latch `$4201.7`,
-  effacement des directions opposées au clavier/manette.
+  effacement des directions opposées au clavier/manette ; protocoles souris
+  SNES, multitap (4 manettes, sélection WRIO) et SuperScope côté cœur/API avec
+  tests unitaires.
 - Cartouches : **ExHiROM** et **ExLoROM** (détection + mapping), mapping SRAM
   HiROM/ExHiROM/LoROM aligné Mesen ; *Tales of Phantasia* 48 Mbit corrigé.
 - Non-régression : snes-test-roms 29/29 (120 frames), Chrono 300/300, F-Zero
   160/160, les 16 ROMs locales 300 frames (audio 16/16, vidéo 15/16 + FF4
   frame 1 transitoire).
 
-**Reste à faire M3 :** périphériques avancés (souris, multitap, SuperScope
-côté cœur et frontend), checklist complète au-delà de 300 frames (jeu effectif
-et sauvegarde réelle des 16 ROMs locales), vérification sur le corpus GoodSNES,
-et éventuellement intégrer le harnais PCM audio dans `tools/`.
+**Reste à faire M3 :** intégration frontend SDL souris/SuperScope/multitap,
+checklist complète au-delà de 300 frames (jeu effectif et sauvegarde réelle
+des 16 ROMs locales), vérification sur le corpus GoodSNES, et éventuellement
+intégrer le harnais PCM audio dans `tools/`.
 
 **Sortie :** émulateur/interpréteur SNES maison fiable ; checklist corpus remplie
 (boot, titre, en jeu, son, sauvegarde) ; aucun crash.
