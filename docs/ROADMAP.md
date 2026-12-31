@@ -276,8 +276,9 @@ repli interpréteur transparent.
   600 frames : ~4,6 s vs ~4,9 s (~5,7 %, cœur bus/PPU/APU partagé), *Chrono*
   ~1,4 % (repli WRAM) ; compilation C ~29 s (*F-Zero*) à ~1 min 46 (*Chrono*,
   4 jobs) ;
-- limites v1 : validation 16/16 ROMs locales et passe UBSan du C généré à
-  compléter ; couverture statique partielle (le repli interpréteur reste
+- passe UBSan du C généré : ROM synthétique + *F-Zero* 120 frames, 0 UB,
+  hashes identiques ; smoke GUI SDL `dummy` avec `--recompiled` OK ;
+- limites v1 : couverture statique partielle (le repli interpréteur reste
   majoritaire sur Chrono ~8 % des instructions) ; perf limitée par les
   callbacks bus partagés (~89 % du temps C) et le rendu PPU/APU.
 
