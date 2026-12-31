@@ -9,9 +9,10 @@ F1 en jeu, pipeline de recompilation AOT) — 2026-12-31.*
 dynamiquement comme le reste du frontend (aucune dépendance SDL à la
 compilation, aucun toolkit C++/webview). La même fenêtre sert de bibliothèque,
 de page de réglages, de session de jeu et d'hôte des modales (overlay F1,
-pipeline AOT). Le rendu pourra basculer plus tard de `SDL_Renderer` vers
-`SDL_GPU` (Vulkan Linux/Windows, D3D12 Windows, Metal macOS) derrière une
-abstraction interne sans réécrire les écrans.
+pipeline AOT). Le rendu jeu/UI utilise désormais un **backend OpenGL 3.3 core**
+chargé dynamiquement via `SDL_GL_*` (aucune dépendance à la compilation),
+avec repli automatique sur `SDL_Renderer` (pilote `dummy`, CI, OpenGL
+indisponible ou `SFCRECOMP_BACKEND=sdl`).
 
 Aucune ressource graphique tierce n'est embarquée : polices bitmap intégrées
 (majuscules/minuscules + accents courants), icônes vectorielles dessinées par
@@ -97,6 +98,58 @@ Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
   `<rom>.overrides.json` découvert et appliqué comme en CLI). Le lancement du
   backend recompilé depuis l'UI reste à brancher (UI-3).
 
+## Backend graphique et shaders (GLSL multi-passes)
+
+- **OpenGL 3.3 core (défaut)** : contexte créé via `SDL_GL_CreateContext`
+  (attributs 3.3 + core profile), résolution des fonctions par
+  `SDL_GL_GetProcAddress` (`gl.rs`). Le jeu, les rectangles/texte de l'UI et
+  les captures passent par ce backend ; en cas d'échec (driver `dummy`, pas
+  de GL 3.3), la fenêtre est recréée avec `SDL_Renderer` sans changer l'API
+  du frontend. `SFCRECOMP_BACKEND=sdl` force le repli.
+- **Presets RetroArch GLSL (`.glslp`)** : `shader.rs` lit le preset, résout
+  les chemins relatifs, compile chaque passe en `#version 330 core` (avec
+  `VERTEX`/`FRAGMENT` et `PARAMETER_UNIFORM`), gère :
+  - passes multiples et FBO dédiés (format `RGBA8`, `GL_SRGB8_ALPHA8` +
+    `GL_FRAMEBUFFER_SRGB` si `srgb_framebufferN = true`, filtrage
+    `filter_linearN`, `texture_wrap_modeN`) ;
+  - tailles `scale_typeN` / `scale_type_xN` / `scale_type_yN` : `source`
+    (sortie de la passe précédente, ou image source pour la passe 0),
+    `original`, `viewport` (zone de contenu finale), `absolute` ; la
+    dernière passe rend toujours dans le viewport final ;
+  - textures LUT (`textures = "a;b;..."`, PNG chargés via `libSDL3_image`
+    dynamique + `SDL_ConvertSurface` RGBA32, `wrap_mode`, `linear`,
+    `mipmap` avec `glGenerateMipmap`) ;
+  - alias de passes (`aliasN`, uniformes `ALIAStexture`,
+    `ALIAStexture_size`, `ALIASvideo_size`), `PassPrevNTexture`/
+    `PassPrevNTextureSize`/`PassPrevNInputSize`, `TextureSize`/`InputSize`/
+    `OutputSize`/`OriginalSize`/`OrigInputSize`/`FinalViewportSize` ;
+  - paramètres `#pragma parameter nom "libellé" défaut min max pas`,
+    surchargés par `parameters = "a;b"` + `a = "..."` du preset ;
+  - quad plein écran `VertexCoord`/`COLOR`/`TexCoord` (attributs 0/1/2),
+    `MVPMatrix` identité ; orientation haut/bas conservée entre passes et
+    retournée uniquement à l'affichage final.
+- **Activation** (précédence CLI > env > `settings.conf`) :
+  - CLI : `sfcrecomp run --shader /chemin/vers/crt-royal.glslp rom.sfc`
+    (échec explicite si le preset est introuvable/invalide ou si le backend
+    OpenGL est inactif ; avertissement seulement en `--headless`) ;
+  - env : `SFCRECOMP_SHADER=/chemin/vers/preset.glslp` (un échec avertit
+    sans quitter) ;
+  - `settings.conf` : `shader=shaders/crt-royal.glslp` (chemin relatif
+    résolu par rapport au dossier du fichier de configuration).
+- **crt-royal** : validé localement avec le dépôt externe du shader (12 passes
+  + 6 LUT PNG, alias, `PassPrev6`/`PassPrev5`/`PassPrev3`, `#pragma`),
+  rendu F-Zero titre et motif de test dans `/tmp` hors dépôt. Les shaders
+  tiers (crt-royal est GPL) ne sont **pas embarqués** dans le dépôt : placer
+  le dossier du shader quelque part (ex. `~/.config/sfcrecomp/shaders/`) et
+  pointer `--shader`/`settings.conf` dessus.
+- **Limites** : `mipmap_inputN` des passes ignoré (pas de mipmaps générées
+  sur les FBO), pas de buffers de feedback (`feedbackN`/`PassFeedback`), pas
+  de shaders Slang (`.slangp`), GLSL réécrit en 330 core (certains shaders
+  GLES/legacy non portables), LUT PNG nécessite `libSDL3_image` à
+  l'exécution. Sur backend SDL (CI/`dummy`/`SFCRECOMP_BACKEND=sdl`), le
+  shader n'est pas rendu (filtre SDL classique) et `--shader` échoue
+  explicitement.
+
 ## Utilisation
 
 ```sh
@@ -120,7 +173,8 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   `~/Library/Application Support/sfcrecomp/`) : `dir=<chemin>`,
   `fav=<chemin>`.
 - `settings.conf` : réglages vidéo globaux + `ws_sprites` (0 safe, 1 unsafe,
-  2 clip) et `audio_enabled` (0/1).
+  2 clip), `audio_enabled` (0/1) et `shader=<chemin .glslp>` optionnel
+  (relatif au dossier de configuration).
 - Save states en jeu : `<config>/states/<stem>-<hash>/slot1..5.state`
   (`1`..`5` sélectionne le slot, `F5` sauvegarde, `F9` charge, `F4` maintenu
   rembobine, `F7` avance d'une frame en pause, `F8` pause/reprend) ; voir
@@ -129,6 +183,10 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 - Projets recompilés UI : `<config>/recompiled/<stem>-<hash>/` ; ils peuvent
   être passés à `run --recompiled`.
 - Variables de développement/test :
+  - `SFCRECOMP_BACKEND=sdl` : force le repli `SDL_Renderer` (par défaut
+    OpenGL 3.3 core) ;
+  - `SFCRECOMP_SHADER=/chemin.glslp` : preset de shader chargé au démarrage
+    (comme `--shader`) ;
   - `SFCRECOMP_UI_FRAMES=N` : arrêt après N rafraîchissements (smoke SDL
     `dummy`) ;
   - `SFCRECOMP_UI_SCREENSHOT=/chemin.bmp` et
@@ -150,9 +208,15 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   bitmap multi-échelle), icônes, cartouche procédurale, état de la
   bibliothèque, inspecteur C11, overlay F1, modale pipeline, scan/filtres/
   préférences, lancement de jeu.
-- `crates/sfcrecomp-frontend/src/lib.rs` : fenêtre, renderer, texture de jeu,
-  police bitmap (minuscules + accents), réglages, audio, entrées, boucle de
-  jeu, hotkeys/overlay, capture optionnelle.
+- `crates/sfcrecomp-frontend/src/lib.rs` : fenêtre, sélection du backend
+  OpenGL/SDL, texture de jeu, police bitmap (minuscules + accents), réglages,
+  audio, entrées, boucle de jeu, hotkeys/overlay, capture optionnelle.
+- `crates/sfcrecomp-frontend/src/gl.rs` : backend OpenGL 3.3 core dynamique
+  (programmes rectangle/texture, upload BGRA de la frame, rendu UI, capture
+  BMP).
+- `crates/sfcrecomp-frontend/src/shader.rs` : parseur/chargeur de presets
+  RetroArch `.glslp`, LUT PNG, compilation GLSL 330 core, graphe de passes
+  FBO et uniformes RetroArch.
 - `crates/sfcrecomp-recomp/src/compile.rs` : API de progression/annulation
   (`RecompileProgress`, `recompile_cart_with_*_and_progress`).
 - CLI : sous-commande `sfcrecomp library [DIRS]…`.
@@ -185,6 +249,10 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   `frame_dimensions()`).
 - Overlay F1 : navigation clavier/souris (pas encore de navigation manette
   dédiée dans l'overlay).
+- Shaders : sélection via CLI `--shader`, `SFCRECOMP_SHADER` ou
+  `settings.conf` (`shader=`) ; pas encore de sélecteur de preset dans
+  l'overlay F1/la page Réglages (prévu en UI-2), pas de `.slangp` ni de
+  feedback buffers.
 - Save states/rewind : pas de sélection de slot graphique dans l'overlay
   (raccourcis clavier + toasts) ; tampon de rewind en RAM non compressé
   (~3,2 Mo par snapshot) ; validation avec un vrai backend recompilé en

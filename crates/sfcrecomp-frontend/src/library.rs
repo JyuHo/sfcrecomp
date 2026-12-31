@@ -1599,7 +1599,7 @@ impl Frontend {
         }
     }
 
-    fn ui_window_pixels(&self) -> (i32, i32) {
+    pub(super) fn ui_window_pixels(&self) -> (i32, i32) {
         let mut w = 0i32;
         let mut h = 0i32;
         let ok = unsafe { (self.sdl.get_window_size_in_pixels)(self.window, &mut w, &mut h) } != 0;
@@ -1624,6 +1624,10 @@ impl Frontend {
     /// Enregistre le tampon courant en BMP (outil de contrôle visuel :
     /// `SFCRECOMP_UI_SCREENSHOT=/chemin/ecran.bmp`).
     pub(super) fn ui_screenshot(&self, path: &Path) -> Result<(), String> {
+        if let Some(gl) = &self.gl_backend {
+            let (ww, wh) = self.ui_window_pixels();
+            return gl.screenshot_bmp(path, ww, wh);
+        }
         let read = self
             .sdl
             .render_read_pixels
@@ -1929,11 +1933,7 @@ impl Frontend {
         state.ui_w = lw;
         let ui = Ui::new(self, k);
 
-        unsafe {
-            let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, super::SDL_BLENDMODE_NONE);
-            let _ = (self.sdl.set_draw_color)(self.renderer, C_BG.0, C_BG.1, C_BG.2, 255);
-            let _ = (self.sdl.render_clear)(self.renderer);
-        }
+        self.clear_rgb(C_BG);
         ui.fill(0.0, 0.0, lw, lh, C_BG);
 
         let header_h = 75.0;
@@ -4117,7 +4117,7 @@ impl Frontend {
         let k = (win_h as f32 / 734.0).max(0.35);
         let lw = win_w as f32 / k;
         let lh = win_h as f32 / k;
-        let settings = self.settings;
+        let settings = self.settings.clone();
         let port_devices = self.port_devices;
         let menu_tab = self.menu_tab.min(4);
         let menu_selected = self.menu_selected;
@@ -4631,9 +4631,7 @@ impl Frontend {
                     }
                 }
             }
-            unsafe {
-                let _ = (self.sdl.render_present)(self.renderer);
-            }
+            self.present_screen();
             frame_no += 1;
             if let Some(limit) = frame_limit {
                 if frame_no >= limit {

@@ -89,6 +89,10 @@ enum Command {
         /// l'exécution.
         #[arg(long)]
         save_state: Option<PathBuf>,
+        /// Preset de shader GLSL RetroArch (`.glslp`, ex. crt-royal) pour le
+        /// rendu fenêtré (backend OpenGL 3.3 ; ignoré en headless).
+        #[arg(long)]
+        shader: Option<PathBuf>,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -215,7 +219,11 @@ fn main() -> ExitCode {
             no_patch,
             load_state,
             save_state,
+            shader,
         } => {
+            if headless && shader.is_some() {
+                eprintln!("sfcrecomp: --shader ignoré en mode headless");
+            }
             let result = if headless {
                 run_headless(
                     &rom,
@@ -257,6 +265,7 @@ fn main() -> ExitCode {
                     no_patch,
                     load_state.as_deref(),
                     save_state.as_deref(),
+                    shader.as_deref(),
                 )
             };
             match result {
@@ -749,6 +758,7 @@ fn run_gui(
     no_patch: bool,
     load_state: Option<&std::path::Path>,
     save_state: Option<&std::path::Path>,
+    shader: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
     if let Some(info) = &patch_info {
@@ -793,6 +803,9 @@ fn run_gui(
     let mut frontend = sfcrecomp_frontend::Frontend::new(&title)?;
     frontend.set_port_devices(devices);
     frontend.set_state_dir_for_rom(rom);
+    if let Some(path) = shader {
+        frontend.set_shader_preset(path)?;
+    }
     eprintln!(
         "sfcrecomp: Échap pour quitter. F4 rembobiner, F5/F9 sauver/charger (slots 1-5), F7 frame suivante, F8 pause. Clavier (AZERTY/QWERTY) : flèches = D-pad, Z/X = B/A, A/S = Y/X, C/Espace = L/R, Entrée = Start, Retour arrière = Select. Manette : Croix=B, Rond=A, Carré=Y, Triangle=X, L1/R1 ou L2/R2=L/R, Share=Select, Options=Start."
     );
@@ -1134,8 +1147,10 @@ mod tests {
                 no_patch,
                 load_state,
                 save_state,
+                shader,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
+                assert!(shader.is_none());
                 assert!(headless);
                 assert_eq!(frames, Some(60));
                 assert!(!hash_frames);

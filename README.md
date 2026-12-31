@@ -62,6 +62,12 @@ Interface graphique (option A, UI maison SDL3 en Rust) :
   ports manette/souris/multitap/SuperScope, audio, télémétrie IPS ;
 - **pipeline de recompilation AOT** : modale de suivi avec progression réelle
   par étape/fichier, télémétrie, logs et annulation coopérative ;
+- **backend graphique OpenGL 3.3 core** chargé dynamiquement via `SDL_GL_*`
+  (repli automatique `SDL_Renderer` si indisponible, forcé par
+  `SFCRECOMP_BACKEND=sdl`) et **shaders multi-passes RetroArch `.glslp`**
+  (LUT PNG via `libSDL3_image`, alias, `PassPrevN`, `#pragma parameter`,
+  FBO sRGB, ex. crt-royal externe) via `run --shader`, `SFCRECOMP_SHADER` ou
+  `shader=` dans `settings.conf` ;
 - contrôles clavier, souris et manette ; captures de contrôle
   `SFCRECOMP_UI_SCREENSHOT` ; voir [docs/UI.md](docs/UI.md).
 
@@ -126,6 +132,10 @@ cargo run --release -p sfcrecomp-cli -- library /home/gamer/ROMs/snes_goodsnes
 
 # Exécution fenêtrée SDL3 directe (libSDL3.so.0 / SDL3.dll requis à l'exécution)
 cargo run --release -p sfcrecomp-cli -- run rom.sfc
+
+# Rendu avec un preset de shader RetroArch multi-passes (ex. crt-royal externe)
+cargo run --release -p sfcrecomp-cli -- run --shader /chemin/crt-royale.glslp rom.sfc
+# Repli SDL_Renderer (sans OpenGL) : SFCRECOMP_BACKEND=sdl
 
 # Exécution headless + hashes de frames / dump RGB24 / dump audio WAV 32 040 Hz
 cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
@@ -258,6 +268,14 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
   des bandes noires en haut et en bas (ou sur les côtés en ultra-large) ;
 - `F11` : basculer fenêtré / plein écran ;
 - `F2` : afficher/masquer le compteur IPS ; `F3` : filtre suivant ;
+- **shaders** : le backend OpenGL 3.3 core (par défaut) accepte les presets
+  RetroArch `.glslp` multi-passes (LUT PNG, alias, `PassPrevN`, paramètres
+  `#pragma`), chargés par `run --shader <fichier>`, la variable
+  `SFCRECOMP_SHADER` ou la clé `shader=` de `settings.conf` (chemin relatif au
+  dossier de config). Les shaders tiers (ex. crt-royal GPL) ne sont pas
+  embarqués ; en cas d'OpenGL indisponible ou avec `SFCRECOMP_BACKEND=sdl`, le
+  rendu retombe sur `SDL_Renderer` sans shader. Limites et format détaillés
+  dans [docs/UI.md](docs/UI.md) ;
 - les réglages sont conservés dans `~/.config/sfcrecomp/settings.conf`
   (ou `$XDG_CONFIG_HOME/sfcrecomp/settings.conf`, surchargeable via
   `SFCRECOMP_CONFIG`). La fenêtre est redimensionnable avec conservation du

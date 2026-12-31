@@ -492,6 +492,43 @@ ci-dessus) ; `tools/compare-audio.py` (stdlib) compare deux WAV PCM16
 échantillon par échantillon, la capture de référence restant un petit harnais
 local lié à `MesenCore.so`.
 
+### Backend graphique OpenGL et shaders GLSL
+
+Le backend OpenGL 3.3 core est chargé dynamiquement (`SDL_GL_*`) et retombe
+automatiquement sur `SDL_Renderer` si le contexte est indisponible (CI, driver
+`dummy`) ; `SFCRECOMP_BACKEND=sdl` force ce repli. Aucun asset de shader tiers
+n'est dans le dépôt : les essais crt-royal utilisent une copie locale.
+
+```sh
+# Tests unitaires parseur .glslp, paramètres #pragma et tailles de passes
+cargo test -p sfcrecomp-frontend --lib shader
+
+# Smoke GL sans fenêtre (offscreen + audio dummy), preset 1 passe ou crt-royal externe
+SDL_VIDEODRIVER=offscreen SDL_AUDIODRIVER=dummy SFCRECOMP_NO_SRAM=1 \
+  SFCRECOMP_UI_SCREENSHOT=/tmp/capture.bmp SFCRECOMP_UI_SCREENSHOT_FRAME=3 \
+  ./target/debug/sfcrecomp run --frames 5 --port1 none --port2 none --no-patch \
+  --shader /chemin/externe/crt-royale.glslp rom.sfc
+
+# Repli SDL_Renderer (capture identique au rendu dummy)
+SDL_VIDEODRIVER=offscreen SFCRECOMP_BACKEND=sdl ./target/debug/sfcrecomp run \
+  --frames 5 --port1 none --port2 none rom.sfc
+```
+
+Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
+- preset 1 passe (copie directe) : capture 1280×720 conforme, couleurs et
+  orientation identiques au backend SDL ;
+- **crt-royal** (12 passes, 6 LUT PNG, alias, `PassPrev6/5/3`,
+  `#pragma parameter`, FBO sRGB) : compilation en ~1 s, rendu correct du
+  motif de test et de l'écran titre *F-Zero* (frame 606, capture 1280×720
+  avec masque phosphore, scanlines et bloom) ; orientation, canaux et
+  géométrie vérifiés visuellement ;
+- LUT PNG : nécessite `libSDL3_image` chargée dynamiquement (`IMG_Load` +
+  `SDL_ConvertSurface`) ; absente → erreur explicite ;
+- preset introuvable ou invalide avec `--shader` → code de sortie non nul ;
+  `SFCRECOMP_SHADER` invalide → avertissement sans quitter ;
+- driver `SDL_VIDEODRIVER=dummy` → repli `SDL_Renderer` sans erreur ; smoke
+  `--shader` sur backend forcé `SDL` → erreur explicite.
+
 ## Critères de validation par jalon
 
 - **M1** ✅ : les 512 fichiers SingleStepTests 65816 passent (5 080 400 cas,
@@ -506,6 +543,14 @@ local lié à `MesenCore.so`.
   identique à MesenCE, entrées complètes (dont souris/multitap/SuperScope
   cœur + frontend SDL), horloge/timers/ports alignés, ExHiROM/ExLoROM,
   checklist des 16 ROMs (vidéo/audio/sauvegarde) et GoodSNES 1 859/1 861.
+- **Backend graphique OpenGL + shaders (2026-12-31)** : contexte OpenGL 3.3
+  core dynamique (`SDL_GL_*`), repli `SDL_Renderer`, UI/jeu/captures rendus en
+  GL ; chargeur de presets RetroArch `.glslp` multi-passes (FBO, sRGB, LUT PNG
+  via `libSDL3_image`, alias, `PassPrevN`, `#pragma parameter`, tailles
+  source/original/viewport/absolute) ; CLI `--shader`, env
+  `SFCRECOMP_SHADER`, clé `shader=` de `settings.conf` ; 6 tests unitaires
+  parseur/tailles ; validation locale crt-royal externe (12 passes) et smoke
+  offscreen/dummy/SDL. Détails dans `docs/UI.md` et `docs/TESTING.md`.
 - **UI — refonte maquettes (2026-12-31)** : bibliothèque + inspecteur C11
   (badges C11/BSO/région, lignes Mapping/Checksum/Taille/Région/BSO/Patch/
   Statut AOT), overlay F1 en jeu à 5 onglets (Vidéo/Entrées/Audio/

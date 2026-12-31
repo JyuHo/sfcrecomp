@@ -19,7 +19,9 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod gl;
 mod library;
+mod shader;
 
 use libloading::Library;
 use sfcrecomp_core::cpu::HaltState;
@@ -39,6 +41,7 @@ const SDL_EVENT_QUIT: u32 = 0x100;
 const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
 const SDL_WINDOW_FULLSCREEN: u64 = 0x0001;
 const SDL_WINDOW_RESIZABLE: u64 = 0x0020;
+const SDL_WINDOW_OPENGL: u64 = 0x0002;
 const SDL_BLENDMODE_NONE: c_int = 0;
 const SDL_BLENDMODE_BLEND: c_int = 1;
 const SDL_SCALEMODE_NEAREST: c_int = 0;
@@ -198,6 +201,14 @@ type FnStopTextInput = unsafe extern "C" fn(*mut c_void);
 type FnRenderReadPixels = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
 type FnSaveBmp = unsafe extern "C" fn(*mut c_void, *const c_char) -> u8;
 type FnDestroySurface = unsafe extern "C" fn(*mut c_void);
+type FnConvertSurface = unsafe extern "C" fn(*mut c_void, u32) -> *mut c_void;
+type FnGlSetAttribute = unsafe extern "C" fn(c_int, c_int) -> u8;
+type FnGlCreateContext = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+type FnGlDestroyContext = unsafe extern "C" fn(*mut c_void);
+type FnGlMakeCurrent = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8;
+type FnGlSetSwapInterval = unsafe extern "C" fn(c_int) -> u8;
+type FnGlSwapWindow = unsafe extern "C" fn(*mut c_void) -> u8;
+type FnGlGetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
 
 struct Sdl {
     _lib: Library,
@@ -248,6 +259,14 @@ struct Sdl {
     render_read_pixels: Option<FnRenderReadPixels>,
     save_bmp: Option<FnSaveBmp>,
     destroy_surface: Option<FnDestroySurface>,
+    convert_surface: Option<FnConvertSurface>,
+    gl_set_attribute: Option<FnGlSetAttribute>,
+    gl_create_context: Option<FnGlCreateContext>,
+    gl_destroy_context: Option<FnGlDestroyContext>,
+    gl_make_current: Option<FnGlMakeCurrent>,
+    gl_set_swap_interval: Option<FnGlSetSwapInterval>,
+    gl_swap_window: Option<FnGlSwapWindow>,
+    gl_get_proc_address: Option<FnGlGetProcAddress>,
 }
 
 impl Sdl {
@@ -309,6 +328,22 @@ impl Sdl {
             .map(|p| unsafe { std::mem::transmute::<*const (), FnSaveBmp>(p) });
         let destroy_surface = opt(b"SDL_DestroySurface\0")
             .map(|p| unsafe { std::mem::transmute::<*const (), FnDestroySurface>(p) });
+        let convert_surface = opt(b"SDL_ConvertSurface\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnConvertSurface>(p) });
+        let gl_set_attribute = opt(b"SDL_GL_SetAttribute\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGlSetAttribute>(p) });
+        let gl_create_context = opt(b"SDL_GL_CreateContext\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGlCreateContext>(p) });
+        let gl_destroy_context = opt(b"SDL_GL_DestroyContext\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGlDestroyContext>(p) });
+        let gl_make_current = opt(b"SDL_GL_MakeCurrent\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGlMakeCurrent>(p) });
+        let gl_set_swap_interval = opt(b"SDL_GL_SetSwapInterval\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGlSetSwapInterval>(p) });
+        let gl_swap_window = opt(b"SDL_GL_SwapWindow\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGlSwapWindow>(p) });
+        let gl_get_proc_address = opt(b"SDL_GL_GetProcAddress\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGlGetProcAddress>(p) });
         let sdl = Self {
             init: sym!(b"SDL_Init\0": FnInit),
             init_subsystem: sym!(b"SDL_InitSubSystem\0": FnInitSubSystem),
@@ -357,6 +392,14 @@ impl Sdl {
             render_read_pixels,
             save_bmp,
             destroy_surface,
+            convert_surface,
+            gl_set_attribute,
+            gl_create_context,
+            gl_destroy_context,
+            gl_make_current,
+            gl_set_swap_interval,
+            gl_swap_window,
+            gl_get_proc_address,
             _lib: lib,
         };
         Ok(sdl)
@@ -504,7 +547,7 @@ fn preset_dims(index: usize) -> (i32, i32) {
     (w, h)
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct Settings {
     /// Index dans RES_PRESETS pour la cible de rendu interne (défaut 4K UHD).
     internal_res: usize,
@@ -518,6 +561,9 @@ struct Settings {
     ws_sprites: u8,
     /// Sortie audio active (mutable via le menu F1).
     audio_enabled: bool,
+    /// Preset de shader GLSL RetroArch (`.glslp`) à charger au démarrage
+    /// (relatif au dossier du fichier de configuration).
+    shader: Option<String>,
 }
 
 impl Default for Settings {
@@ -531,6 +577,7 @@ impl Default for Settings {
             show_ips: false,
             ws_sprites: 0,
             audio_enabled: true,
+            shader: None,
         }
     }
 }
@@ -569,6 +616,14 @@ impl Settings {
                 "audio_enabled" => {
                     s.audio_enabled = !matches!(v, "0" | "false" | "non" | "no");
                 }
+                "shader" => {
+                    let v = v.trim();
+                    s.shader = if v.is_empty() {
+                        None
+                    } else {
+                        Some(v.to_string())
+                    };
+                }
                 _ => {}
             }
         }
@@ -576,7 +631,7 @@ impl Settings {
     }
 
     fn serialize(&self) -> String {
-        format!(
+        let mut out = format!(
             "internal_res={}\nfilter={}\nwindow_preset={}\naspect={}\nfullscreen={}\nshow_ips={}\nws_sprites={}\naudio_enabled={}\n",
             self.internal_res,
             self.filter.config_value(),
@@ -586,7 +641,13 @@ impl Settings {
             if self.show_ips { 1 } else { 0 },
             self.ws_sprites,
             if self.audio_enabled { 1 } else { 0 }
-        )
+        );
+        if let Some(shader) = &self.shader {
+            if !shader.is_empty() {
+                out.push_str(&format!("shader={shader}\n"));
+            }
+        }
+        out
     }
 
     fn load() -> Self {
@@ -641,6 +702,22 @@ fn config_path() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Résout un preset de shader relatif au dossier du fichier de configuration.
+fn resolve_shader_path(raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw);
+    if p.is_absolute() {
+        return p;
+    }
+    if let Some(cfg) = config_path() {
+        if let Some(parent) = cfg.parent() {
+            if !parent.as_os_str().is_empty() {
+                return parent.join(p);
+            }
+        }
+    }
+    p
 }
 
 /// Police bitmap 5×7 intégrée (aucune dépendance SDL_ttf ni fichier externe).
@@ -778,6 +855,8 @@ pub struct Frontend {
     sdl: Sdl,
     window: *mut c_void,
     renderer: *mut c_void,
+    gl_ctx: *mut c_void,
+    gl_backend: Option<gl::GlBackend>,
     texture: *mut c_void,
     scene_texture: *mut c_void,
     scene_w: i32,
@@ -834,44 +913,123 @@ impl Frontend {
         let c_title = CString::new(title).unwrap_or_else(|_| CString::new("sfcrecomp").unwrap());
         // Fenêtre 16:9 (1280×720 par défaut).
         let (w, h) = preset_dims(settings.window_preset);
-        let window = unsafe { (sdl.create_window)(c_title.as_ptr(), w, h, SDL_WINDOW_RESIZABLE) };
-        if window.is_null() {
-            let e = sdl.err();
-            unsafe { (sdl.quit)() };
-            return Err(format!("SDL_CreateWindow a échoué : {e}"));
-        }
-        let renderer = unsafe { (sdl.create_renderer)(window, std::ptr::null()) };
-        if renderer.is_null() {
-            let e = sdl.err();
-            unsafe {
-                (sdl.destroy_window)(window);
-                (sdl.quit)();
+        let force_sdl = std::env::var("SFCRECOMP_BACKEND")
+            .map(|v| v.eq_ignore_ascii_case("sdl"))
+            .unwrap_or(false);
+        let mut window: *mut c_void = std::ptr::null_mut();
+        let mut renderer: *mut c_void = std::ptr::null_mut();
+        let mut gl_ctx: *mut c_void = std::ptr::null_mut();
+        let mut gl_backend: Option<gl::GlBackend> = None;
+        if !force_sdl {
+            if let (
+                Some(set_attr),
+                Some(create_ctx),
+                Some(destroy_ctx),
+                Some(make_current),
+                Some(set_swap),
+            ) = (
+                sdl.gl_set_attribute,
+                sdl.gl_create_context,
+                sdl.gl_destroy_context,
+                sdl.gl_make_current,
+                sdl.gl_set_swap_interval,
+            ) {
+                unsafe {
+                    let _ = set_attr(17, 3); // major
+                    let _ = set_attr(18, 3); // minor
+                    let _ = set_attr(20, 0x0001); // core profile
+                }
+                let win = unsafe {
+                    (sdl.create_window)(
+                        c_title.as_ptr(),
+                        w,
+                        h,
+                        SDL_WINDOW_RESIZABLE | SDL_WINDOW_OPENGL,
+                    )
+                };
+                if !win.is_null() {
+                    let ctx = unsafe { create_ctx(win) };
+                    if !ctx.is_null() && unsafe { make_current(win, ctx) } != 0 {
+                        match gl::GlBackend::new(&sdl) {
+                            Ok(backend) => {
+                                unsafe {
+                                    let _ = set_swap(1);
+                                }
+                                eprintln!(
+                                    "sfcrecomp: backend graphique OpenGL actif ({})",
+                                    backend.renderer_name
+                                );
+                                window = win;
+                                gl_ctx = ctx;
+                                gl_backend = Some(backend);
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "sfcrecomp: OpenGL indisponible ({e}), repli SDL_Renderer"
+                                );
+                                unsafe {
+                                    destroy_ctx(ctx);
+                                    (sdl.destroy_window)(win);
+                                }
+                            }
+                        }
+                    } else {
+                        if !ctx.is_null() {
+                            unsafe { destroy_ctx(ctx) };
+                        }
+                        unsafe { (sdl.destroy_window)(win) };
+                    }
+                }
             }
-            return Err(format!("SDL_CreateRenderer a échoué : {e}"));
         }
-        unsafe {
-            let _ = (sdl.set_render_vsync)(renderer, 1);
+        let texture;
+        if gl_backend.is_some() {
+            texture = std::ptr::null_mut();
             if settings.fullscreen {
-                let _ = (sdl.set_window_fullscreen)(window, SDL_WINDOW_FULLSCREEN);
+                unsafe {
+                    let _ = (sdl.set_window_fullscreen)(window, SDL_WINDOW_FULLSCREEN);
+                }
             }
-        }
-        let texture = unsafe {
-            (sdl.create_texture)(
-                renderer,
-                SDL_PIXELFORMAT_XRGB8888,
-                SDL_TEXTUREACCESS_STREAMING,
-                256,
-                239,
-            )
-        };
-        if texture.is_null() {
-            let e = sdl.err();
+        } else {
+            window = unsafe { (sdl.create_window)(c_title.as_ptr(), w, h, SDL_WINDOW_RESIZABLE) };
+            if window.is_null() {
+                let e = sdl.err();
+                unsafe { (sdl.quit)() };
+                return Err(format!("SDL_CreateWindow a échoué : {e}"));
+            }
+            renderer = unsafe { (sdl.create_renderer)(window, std::ptr::null()) };
+            if renderer.is_null() {
+                let e = sdl.err();
+                unsafe {
+                    (sdl.destroy_window)(window);
+                    (sdl.quit)();
+                }
+                return Err(format!("SDL_CreateRenderer a échoué : {e}"));
+            }
             unsafe {
-                (sdl.destroy_renderer)(renderer);
-                (sdl.destroy_window)(window);
-                (sdl.quit)();
+                let _ = (sdl.set_render_vsync)(renderer, 1);
+                if settings.fullscreen {
+                    let _ = (sdl.set_window_fullscreen)(window, SDL_WINDOW_FULLSCREEN);
+                }
             }
-            return Err(format!("SDL_CreateTexture a échoué : {e}"));
+            texture = unsafe {
+                (sdl.create_texture)(
+                    renderer,
+                    SDL_PIXELFORMAT_XRGB8888,
+                    SDL_TEXTUREACCESS_STREAMING,
+                    256,
+                    239,
+                )
+            };
+            if texture.is_null() {
+                let e = sdl.err();
+                unsafe {
+                    (sdl.destroy_renderer)(renderer);
+                    (sdl.destroy_window)(window);
+                    (sdl.quit)();
+                }
+                return Err(format!("SDL_CreateTexture a échoué : {e}"));
+            }
         }
         let input_debug = std::env::var_os("SFCRECOMP_INPUT_DEBUG").is_some();
         let now = Instant::now();
@@ -879,6 +1037,8 @@ impl Frontend {
             sdl,
             window,
             renderer,
+            gl_ctx,
+            gl_backend,
             texture,
             scene_texture: std::ptr::null_mut(),
             scene_w: 0,
@@ -923,6 +1083,25 @@ impl Frontend {
         };
         frontend.try_open_gamepads();
         frontend.try_open_audio();
+        let shader_path = std::env::var_os("SFCRECOMP_SHADER")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                frontend
+                    .settings
+                    .shader
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(resolve_shader_path)
+            });
+        if let Some(path) = shader_path {
+            if let Err(e) = frontend.set_shader_preset(&path) {
+                eprintln!(
+                    "sfcrecomp: preset de shader {} non chargé : {e}",
+                    path.display()
+                );
+            }
+        }
         if input_debug {
             eprintln!(
                 "sfcrecomp: input debug actif (clavier AZERTY/QWERTY + manette) ; \
@@ -935,6 +1114,31 @@ impl Frontend {
     /// Configure les périphériques des deux ports (0 et 1).
     pub fn set_port_devices(&mut self, devices: [InputDevice; 2]) {
         self.port_devices = devices;
+    }
+
+    /// Charge un preset de shader RetroArch GLSL (`.glslp`) sur le backend
+    /// OpenGL. Échoue si le backend GL n'est pas actif ou si la compilation
+    /// échoue (fail-loud).
+    pub fn set_shader_preset(&mut self, path: &Path) -> Result<(), String> {
+        let Some(mut gl) = self.gl_backend.take() else {
+            return Err("backend OpenGL indisponible (repli SDL_Renderer)".to_string());
+        };
+        let result = crate::shader::ShaderPipeline::load(&gl, &self.sdl, path);
+        match result {
+            Ok(pipeline) => {
+                if let Some(mut old) = gl.shader.take() {
+                    old.cleanup(&gl);
+                }
+                gl.shader = Some(pipeline);
+                self.gl_backend = Some(gl);
+                eprintln!("sfcrecomp: shader chargé : {}", path.display());
+                Ok(())
+            }
+            Err(e) => {
+                self.gl_backend = Some(gl);
+                Err(e)
+            }
+        }
     }
 
     /// Définit le répertoire des slots de save states pour cette ROM
@@ -1481,6 +1685,11 @@ impl Frontend {
         if rects.is_empty() {
             return;
         }
+        if let Some(gl) = &self.gl_backend {
+            let (ww, wh) = self.ui_window_pixels();
+            gl.fill_rects(rects, r, g, b, a, blend, ww, wh);
+            return;
+        }
         unsafe {
             let mode = if blend {
                 SDL_BLENDMODE_BLEND
@@ -1494,6 +1703,33 @@ impl Frontend {
             if blend {
                 let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, SDL_BLENDMODE_NONE);
             }
+        }
+    }
+
+    fn clear_rgb(&self, rgb: (u8, u8, u8)) {
+        if let Some(gl) = &self.gl_backend {
+            let (ww, wh) = self.ui_window_pixels();
+            gl.clear(rgb, ww, wh);
+            return;
+        }
+        unsafe {
+            let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, SDL_BLENDMODE_NONE);
+            let _ = (self.sdl.set_draw_color)(self.renderer, rgb.0, rgb.1, rgb.2, 255);
+            let _ = (self.sdl.render_clear)(self.renderer);
+        }
+    }
+
+    fn present_screen(&self) {
+        if self.gl_backend.is_some() {
+            if let Some(swap) = self.sdl.gl_swap_window {
+                unsafe {
+                    let _ = swap(self.window);
+                }
+            }
+            return;
+        }
+        unsafe {
+            let _ = (self.sdl.render_present)(self.renderer);
         }
     }
 
@@ -1535,6 +1771,104 @@ impl Frontend {
         }
     }
 
+    fn present_gl(&mut self, w: i32, h: i32) {
+        let Some(mut gl) = self.gl_backend.take() else {
+            return;
+        };
+        let (ww_i, wh_i) = self.ui_window_pixels();
+        let win_w = ww_i as f32;
+        let win_h = wh_i as f32;
+        let pixel_count = (w * h).max(0) as usize;
+        gl.upload_game_texture(&self.pixels[..pixel_count.min(self.pixels.len())], w, h);
+        let (target_w, target_h) = preset_dims(self.settings.internal_res);
+        let scene_fw = target_w.max(1) as f32;
+        let scene_fh = target_h.max(1) as f32;
+        let fit = (win_w / scene_fw).min(win_h / scene_fh);
+        let dw = (scene_fw * fit).round().max(1.0);
+        let dh = (scene_fh * fit).round().max(1.0);
+        let canvas = FRect {
+            x: ((win_w - dw) * 0.5).floor(),
+            y: ((win_h - dh) * 0.5).floor(),
+            w: dw,
+            h: dh,
+        };
+        let content = content_rect_in_canvas(dw, dh, w as f32, h as f32, self.settings.aspect);
+        let dest = FRect {
+            x: canvas.x + content.x,
+            y: canvas.y + content.y,
+            w: content.w,
+            h: content.h,
+        };
+        self.content_rect = dest;
+        gl.clear((0, 0, 0), ww_i, wh_i);
+        let mut shader = gl.shader.take();
+        let mut shader_failed = false;
+        let shader_ok = if let Some(pipeline) = shader.as_mut() {
+            match pipeline.render(&gl, gl.game_tex, w, h, dest, ww_i, wh_i) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("sfcrecomp: rendu du shader échoué : {e}");
+                    shader_failed = true;
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if shader_failed {
+            if let Some(mut pipeline) = shader.take() {
+                pipeline.cleanup(&gl);
+            }
+        } else {
+            gl.shader = shader;
+        }
+        if !shader_ok {
+            let linear = matches!(
+                self.settings.filter,
+                FilterMode::Linear | FilterMode::Scanlines
+            );
+            gl.draw_texture(gl.game_tex, dest, linear, ww_i, wh_i);
+            if self.settings.filter == FilterMode::Scanlines {
+                let mut lines = Vec::new();
+                let y0 = dest.y.floor() as i32;
+                let y1 = (dest.y + dest.h).ceil() as i32;
+                let mut y = y0;
+                while y < y1 {
+                    lines.push(FRect {
+                        x: dest.x,
+                        y: y as f32,
+                        w: dest.w,
+                        h: 1.0,
+                    });
+                    y += 2;
+                }
+                gl.fill_rects(&lines, 0, 0, 0, 85, true, ww_i, wh_i);
+            }
+        }
+        unsafe {
+            (gl.fns.glBindFramebuffer)(crate::gl::GL_FRAMEBUFFER, 0);
+            (gl.fns.glViewport)(0, 0, ww_i.max(1), wh_i.max(1));
+        }
+        self.gl_backend = Some(gl);
+        self.draw_ui(ww_i, wh_i);
+        self.ui_frame_count += 1;
+        if let Some(path) = std::env::var_os("SFCRECOMP_UI_SCREENSHOT") {
+            let target = std::env::var("SFCRECOMP_UI_SCREENSHOT_FRAME")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(2);
+            if self.ui_frame_count == target {
+                let path = PathBuf::from(path);
+                if let Err(e) = self.ui_screenshot(&path) {
+                    eprintln!("sfcrecomp: capture d'écran impossible : {e}");
+                } else {
+                    eprintln!("sfcrecomp: capture d'écran écrite : {}", path.display());
+                }
+            }
+        }
+        self.present_screen();
+    }
+
     /// Affiche la dernière frame rendue par `snes`.
     pub fn present(&mut self, snes: &Snes) {
         self.ips_frames += 1;
@@ -1548,17 +1882,19 @@ impl Frontend {
         if w != self.width as usize || h != self.height as usize {
             let nw = w as i32;
             let nh = h as i32;
-            unsafe {
-                let new_texture = (self.sdl.create_texture)(
-                    self.renderer,
-                    SDL_PIXELFORMAT_XRGB8888,
-                    SDL_TEXTUREACCESS_STREAMING,
-                    nw,
-                    nh,
-                );
-                if !new_texture.is_null() {
-                    (self.sdl.destroy_texture)(self.texture);
-                    self.texture = new_texture;
+            if self.gl_backend.is_none() {
+                unsafe {
+                    let new_texture = (self.sdl.create_texture)(
+                        self.renderer,
+                        SDL_PIXELFORMAT_XRGB8888,
+                        SDL_TEXTUREACCESS_STREAMING,
+                        nw,
+                        nh,
+                    );
+                    if !new_texture.is_null() {
+                        (self.sdl.destroy_texture)(self.texture);
+                        self.texture = new_texture;
+                    }
                 }
             }
             self.width = nw;
@@ -1571,7 +1907,11 @@ impl Frontend {
             let r = rgb[i * 3] as u32;
             let g = rgb[i * 3 + 1] as u32;
             let b = rgb[i * 3 + 2] as u32;
-            self.pixels[i] = (r << 16) | (g << 8) | b;
+            self.pixels[i] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        }
+        if self.gl_backend.is_some() {
+            self.present_gl(w as i32, h as i32);
+            return;
         }
         // Cible de rendu interne 16:9 (720p → 4K UHD). Le PPU fournit une
         // image native 256×239 ou 512×478, étirée/adaptée dans ce canvas 16:9.
@@ -2233,9 +2573,23 @@ impl Drop for Frontend {
             if !self.scene_texture.is_null() {
                 (self.sdl.destroy_texture)(self.scene_texture);
             }
-            (self.sdl.destroy_texture)(self.texture);
-            (self.sdl.destroy_renderer)(self.renderer);
-            (self.sdl.destroy_window)(self.window);
+            if !self.texture.is_null() {
+                (self.sdl.destroy_texture)(self.texture);
+            }
+            if !self.renderer.is_null() {
+                (self.sdl.destroy_renderer)(self.renderer);
+            }
+            if let Some(mut gl) = self.gl_backend.take() {
+                gl.cleanup();
+            }
+            if !self.gl_ctx.is_null() {
+                if let Some(destroy) = self.sdl.gl_destroy_context {
+                    destroy(self.gl_ctx);
+                }
+            }
+            if !self.window.is_null() {
+                (self.sdl.destroy_window)(self.window);
+            }
             (self.sdl.quit)();
         }
     }
@@ -2250,7 +2604,7 @@ mod tests {
 
     #[test]
     fn settings_parse_serialize_round_trip() {
-        let raw = "internal_res=4k\nfilter=scanlines\nwindow_preset=1440p\naspect=4:3\nfullscreen=oui\nshow_ips=true\n";
+        let raw = "internal_res=4k\nfilter=scanlines\nwindow_preset=1440p\naspect=4:3\nfullscreen=oui\nshow_ips=true\nshader=shaders/crt-royal.glslp\n";
         let s = Settings::parse(raw);
         assert_eq!(s.internal_res, 3);
         assert_eq!(s.filter, FilterMode::Scanlines);
@@ -2258,9 +2612,11 @@ mod tests {
         assert_eq!(s.aspect, AspectMode::Classic4x3);
         assert!(s.fullscreen);
         assert!(s.show_ips);
+        assert_eq!(s.shader.as_deref(), Some("shaders/crt-royal.glslp"));
         let out = s.serialize();
         let s2 = Settings::parse(&out);
         assert_eq!(s, s2);
+        assert_eq!(Settings::parse("shader=\n").shader, None);
     }
 
     #[test]
