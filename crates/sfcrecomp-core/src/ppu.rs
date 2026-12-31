@@ -4399,6 +4399,380 @@ mod tests {
         assert!(ppu.filter_native_bg_sample(0, 9, 1, black).is_some());
     }
 
+    // ------------------------------------------------------------------
+    // M5-A6 : captures/hashes de référence synthétiques (couche par couche)
+    // ------------------------------------------------------------------
+
+    /// Pilote complet d'une trame PPU synthétique (sans CPU), calqué sur
+    /// `Bus::process_dot` : prélecture ligne 0 puis, pour chaque ligne
+    /// visible `v` (1..=visible), `line_tick(v, 340)` (fetch BG + évaluation
+    /// et fetch des sprites), `prepare_line(v, v-1)`, les 256 `render_pixel`
+    /// de la ligne, puis `finish_scanline(v)`. Retourne le hash canonique
+    /// `Ppu::frame_hash()` calculé avant `send_frame` (comme
+    /// `Bus::enter_vblank`, protocole `SFCF` + dimensions + RGB24).
+    fn render_frame_reference(ppu: &mut Ppu, visible_lines: usize) -> u64 {
+        ppu.begin_frame(visible_lines, false);
+        ppu.line_tick(0, 340);
+        ppu.finish_scanline(0);
+        for v in 1..=visible_lines as u16 {
+            let row = (v - 1) as usize;
+            ppu.line_tick(v, 340);
+            ppu.prepare_line(v, row);
+            for x in 0..256 {
+                ppu.render_pixel(x, row);
+            }
+            ppu.finish_scanline(v);
+        }
+        let hash = ppu.frame_hash();
+        ppu.send_frame();
+        hash
+    }
+
+    /// Scène BG de référence : mode 1, BG1+BG2 4 bpp 64 tuiles (512 px),
+    /// tilemap 0x2000/0x2400, CHR 0x0000, scrolls non nuls, 16 tuiles
+    /// déterministes, palettes CGRAM pseudo-aléatoires.
+    fn ref_bg_scene(wide: bool, width: u16) -> Ppu {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 1;
+        ppu.bgsc[0] = 0x21; // tilemap 0x2000, double largeur (64 tuiles)
+        ppu.bgsc[1] = 0x25; // tilemap 0x2400, double largeur
+        ppu.bg_nba = [0, 0, 0, 0]; // CHR 0x0000
+        ppu.bg_hofs[0] = 0x0025;
+        ppu.bg_vofs[0] = 0x0011;
+        ppu.bg_hofs[1] = 0x0137;
+        ppu.bg_vofs[1] = 0x0023;
+        ppu.tm = 0x03;
+        ppu.inidisp = 0x0F;
+        for (i, slot) in ppu.cgram.iter_mut().enumerate() {
+            *slot = ((i as u16).wrapping_mul(0x3B5) ^ 0x5A3A) & 0x7FFF;
+        }
+        ppu.cgram[0] = 0x7C00;
+        // 16 tuiles 4 bpp : 16 mots par tuile, motifs déterministes.
+        for tile in 0..16usize {
+            let base = tile * 16;
+            for row in 0..8usize {
+                ppu.vram[base + row] = ((tile * 131 + row * 37 + 0x25) as u16)
+                    | (((tile * 17 + row * 5) as u16 & 0xFF) << 8);
+                ppu.vram[base + 8 + row] = ((tile * 53 + row * 71 + 0x5A) as u16)
+                    | (((tile * 29 + row * 3) as u16 & 0xFF) << 8);
+            }
+        }
+        // Tilemaps 64 tuiles (2 écrans de 32×32 côte à côte).
+        for layer in 0..2usize {
+            let base = 0x2000 + layer * 0x400;
+            for row in 0..32usize {
+                for col in 0..64usize {
+                    let tile = ((col + row * 3 + layer * 5) % 16) as u16;
+                    let pal = ((col + layer * 2) & 3) as u16;
+                    let prio = ((col + row + layer) & 1) as u16;
+                    let addr =
+                        base + (row & 0x1F) * 32 + (col & 0x1F) + if col >= 32 { 0x400 } else { 0 };
+                    ppu.vram[addr] = tile | (pal << 10) | (prio << 13);
+                }
+            }
+        }
+        ppu.set_widescreen(wide);
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::All,
+            width,
+            bg: [BgWs::On, BgWs::AutoHorVer, BgWs::Off, BgWs::Off],
+            ..WidescreenConfig::default()
+        });
+        ppu
+    }
+
+    /// Scène OBJ de référence : 5 sprites 8×8 (palettes/priorités variées),
+    /// dont deux à cheval sur les bords natifs et deux entièrement en marge.
+    fn ref_obj_scene(wide: bool, width: u16, sprites: WsObj) -> Ppu {
+        let mut ppu = sprite_scene(WsMode::All, sprites);
+        ppu.widescreen_config.width = width;
+        ppu.vram[16] = 0x00FF; // tuile 1 : couleur 1 pleine aussi
+        place_sprite(&mut ppu, 0, 252, 0); // 252..259 : déborde à droite
+        place_sprite(&mut ppu, 1, 10, 1); // natif gauche, palette 1
+        let s1 = 4usize; // entrée OAM du sprite 1
+        ppu.oam[s1 + 3] = (1 << 1) | 0x10; // palette 1, priorité 1
+        ppu.oam[s1 + 2] = 1; // tuile 1
+        place_sprite(&mut ppu, 2, 260, 1); // 260..267 : marge droite seule
+        place_sprite(&mut ppu, 3, 508, 0); // -4..3 : chevauche bord gauche
+        place_sprite(&mut ppu, 4, 504, 4); // -8..-1 : marge gauche seule
+        place_sprite(&mut ppu, 5, 300, 4); // 300..307 : marge droite (W=64)
+        if !wide {
+            ppu.set_widescreen(false);
+        }
+        ppu
+    }
+
+    /// Scène fenêtres + color math de référence : BG1 + OBJ, fenêtres 1/2,
+    /// windowing BG1/OBJ/couleur, color math (halve + add, COLDATA), S2 et
+    /// ignore window Outside.
+    fn ref_window_scene(wide: bool, width: u16) -> Ppu {
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.tm = 0x11; // BG1 + OBJ
+        ppu.tmw = 0x01; // fenêtre active sur BG1 (écran principal)
+        ppu.w12sel = 0x02; // BG1 : fenêtre 1 (non inversée)
+        ppu.wobjsel = 0x02 | 0x20; // OBJ : fenêtre 1 ; couleur : fenêtre 1
+        ppu.wobjlog = 0;
+        ppu.wbglog = 0;
+        ppu.wh = [100, 150, 200, 250];
+        ppu.cgwsel = 2 << 6; // aboveMask = outside (clip à l'intérieur)
+        ppu.cgadsub = 0x50 | 0x01; // OBJ (palette >= 4) + BG1, half add
+        ppu.coldata = [8, 12, 4];
+        ppu.cgram[128 + 1] = 0x001F;
+        ppu.cgram[128 + 64 + 1] = 0x03FF;
+        place_sprite(&mut ppu, 0, 248, 0); // à cheval sur le bord droit natif
+        place_sprite(&mut ppu, 1, 262, 4); // marge droite, palette 4 (color math)
+        place_sprite(&mut ppu, 2, 508, 0); // bord gauche natif
+        ppu.set_widescreen(wide);
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::All,
+            width,
+            bg: [BgWs::On, BgWs::Off, BgWs::Off, BgWs::Off],
+            sprites: WsObj::Unsafe,
+            ignore_window: WsIgnoreWindow::Outside,
+            fallback_x: 128,
+            stretch_window: true,
+            ..WidescreenConfig::default()
+        });
+        ppu
+    }
+
+    /// Scène géométrie/marqueurs de référence : marge 128 (512×224), BG1
+    /// 64 tuiles, marqueur Darken alpha 2.
+    fn ref_marker_scene(wide: bool, width: u16) -> Ppu {
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.set_widescreen(wide);
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::All,
+            width,
+            bg: [BgWs::On, BgWs::Off, BgWs::Off, BgWs::Off],
+            marker: WsMarker {
+                kind: WsMarkerKind::Darken,
+                alpha: 2,
+            },
+            ..WidescreenConfig::default()
+        });
+        ppu
+    }
+
+    /// Scène Mode 7 de référence : matrice identité, texture couleur 1,
+    /// fenêtre couleur + clip outside (marges noircies via fallback 128).
+    fn ref_mode7_scene(wide: bool, width: u16) -> Ppu {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 7;
+        ppu.tm = 0x01;
+        ppu.inidisp = 0x0F;
+        ppu.m7 = [0x0100, 0, 0, 0x0100];
+        ppu.m7sel = 0;
+        ppu.m7_h_latch = 0;
+        ppu.m7_v_latch = 0;
+        ppu.m7x = 0;
+        ppu.m7y = 0;
+        for w in &mut ppu.vram[0..64] {
+            *w = 0x0100;
+        }
+        for i in 64..0x4000usize {
+            ppu.vram[i] = ((i * 37) & 0x00FF) as u16; // tuiles de map variables
+        }
+        ppu.cgram[0] = 0x7C00;
+        ppu.cgram[1] = 0x001F;
+        ppu.cgram[2] = 0x03E0;
+        ppu.wobjsel = 0x20; // fenêtre couleur 1
+        ppu.wh = [64, 192, 0, 0];
+        ppu.cgwsel = 2 << 6; // outside : clip à l'intérieur de 64..192
+        ppu.set_widescreen(wide);
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::Mode7,
+            width,
+            ignore_window: WsIgnoreWindow::Outside,
+            fallback_x: 128,
+            ..WidescreenConfig::default()
+        });
+        ppu
+    }
+
+    fn reference_hashes() -> Vec<(&'static str, u64)> {
+        let mut out = Vec::new();
+        let mut run = |name: &'static str, ppu: &mut Ppu| {
+            let h = render_frame_reference(ppu, 224);
+            out.push((name, h));
+        };
+        run("bg_native", &mut ref_bg_scene(false, 64));
+        run("bg_wide", &mut ref_bg_scene(true, 64));
+        run("obj_native", &mut ref_obj_scene(false, 64, WsObj::Unsafe));
+        run("obj_wide_safe", &mut ref_obj_scene(true, 64, WsObj::Safe));
+        run(
+            "obj_wide_unsafe",
+            &mut ref_obj_scene(true, 64, WsObj::Unsafe),
+        );
+        run("win_native", &mut ref_window_scene(false, 64));
+        run("win_wide", &mut ref_window_scene(true, 64));
+        run("marker_native", &mut ref_marker_scene(false, 128));
+        run("marker_wide", &mut ref_marker_scene(true, 128));
+        run("mode7_native", &mut ref_mode7_scene(false, 64));
+        run("mode7_wide", &mut ref_mode7_scene(true, 64));
+        out
+    }
+
+    #[test]
+    fn widescreen_reference_hashes_layer_by_layer() {
+        let hashes = reference_hashes();
+        if std::env::var_os("SFCRECOMP_PRINT_REF_HASHES").is_some() {
+            for (name, h) in &hashes {
+                eprintln!("REF {name} = 0x{h:016x}");
+            }
+            return;
+        }
+        // Hashes de référence déterministes (Ppu::frame_hash, protocole
+        // `SFCF` + dimensions + RGB24), capturés sur ce driver synthétique ;
+        // toute modification du rendu wide/natif doit être intentionnelle et
+        // mise à jour ici + dans docs/TESTING.md (M5-A6).
+        let expected: &[(&str, u64)] = &[
+            ("bg_native", 0x7798_e9af_9ceb_64d3),
+            ("bg_wide", 0x8a97_d17a_05d4_b125),
+            ("obj_native", 0x0696_e340_b29f_6c89),
+            ("obj_wide_safe", 0x2e79_7432_772e_0616),
+            ("obj_wide_unsafe", 0x3285_fb03_5018_5632),
+            ("win_native", 0x009e_ff35_9226_fe99),
+            ("win_wide", 0xea57_dd77_0b6d_c5b6),
+            ("marker_native", 0xfaad_b528_5d20_a519),
+            ("marker_wide", 0x71c1_8ba4_3571_920b),
+            ("mode7_native", 0x3d78_8746_fadf_4641),
+            ("mode7_wide", 0xd2e8_e095_1795_f60e),
+        ];
+        assert_eq!(hashes.len(), expected.len());
+        for ((name, h), (ename, eh)) in hashes.iter().zip(expected) {
+            assert_eq!(name, ename);
+            assert_eq!(h, eh, "hash de référence {name}");
+        }
+        // Cohérence : les scènes wide diffèrent des natives (marges rendues),
+        // et safe/unsafe diffèrent (sprites entièrement en marge).
+        let get = |n: &str| hashes.iter().find(|(k, _)| *k == n).unwrap().1;
+        assert_ne!(get("bg_native"), get("bg_wide"));
+        assert_ne!(get("obj_native"), get("obj_wide_unsafe"));
+        assert_ne!(get("obj_wide_safe"), get("obj_wide_unsafe"));
+        assert_ne!(get("win_native"), get("win_wide"));
+        assert_ne!(get("marker_native"), get("marker_wide"));
+        assert_ne!(get("mode7_native"), get("mode7_wide"));
+    }
+
+    #[test]
+    fn widescreen_native_43_is_bit_identical_under_hostile_config() {
+        // Configuration widescreen agressive : ne doit jamais toucher une
+        // trame 4:3 (marge nulle).
+        let hostile = WidescreenConfig {
+            mode: WsMode::All,
+            width: 1609,
+            sprites: WsObj::Unsafe,
+            stretch_window: true,
+            ignore_window: WsIgnoreWindow::All,
+            fallback_x: 40,
+            overscan: true,
+            pixel_aspect: true,
+            bg: [BgWs::Disable; 4],
+            marker: WsMarker {
+                kind: WsMarkerKind::Darken,
+                alpha: 1,
+            },
+        };
+        let pairs: Vec<(&str, Ppu, Ppu)> = vec![
+            ("bg", ref_bg_scene(false, 64), ref_bg_scene(false, 64)),
+            (
+                "obj",
+                ref_obj_scene(false, 64, WsObj::Unsafe),
+                ref_obj_scene(false, 64, WsObj::Unsafe),
+            ),
+            (
+                "win",
+                ref_window_scene(false, 64),
+                ref_window_scene(false, 64),
+            ),
+            (
+                "marker",
+                ref_marker_scene(false, 128),
+                ref_marker_scene(false, 128),
+            ),
+            (
+                "mode7",
+                ref_mode7_scene(false, 64),
+                ref_mode7_scene(false, 64),
+            ),
+        ];
+        for (name, mut vanilla, mut hostile_ppu) in pairs {
+            hostile_ppu.set_widescreen(false);
+            hostile_ppu.set_widescreen_config(hostile.clone());
+            let h_vanilla = render_frame_reference(&mut vanilla, 224);
+            let h_hostile = render_frame_reference(&mut hostile_ppu, 224);
+            assert_eq!(
+                h_vanilla, h_hostile,
+                "{name}: 4:3 altéré par config hostile"
+            );
+        }
+        // Marge nulle issue de W (W=0 ou ratio trop étroit) : même rendu natif
+        // que sans widescreen, bien que l'extension soit demandée.
+        let native_bg = render_frame_reference(&mut ref_bg_scene(false, 64), 224);
+        for width in [0u16, 250] {
+            let mut ppu = ref_bg_scene(true, width);
+            ppu.begin_frame(224, false);
+            assert_eq!(ppu.frame_margin(), 0, "W={width}");
+            let mut ppu = ref_bg_scene(true, width);
+            assert_eq!(
+                render_frame_reference(&mut ppu, 224),
+                native_bg,
+                "W={width}"
+            );
+        }
+    }
+
+    fn measure_render_time(wide: bool, width: u16, frames: u32) -> std::time::Duration {
+        let mut best = std::time::Duration::from_secs(u64::MAX);
+        for _ in 0..2 {
+            let mut ppu = ref_bg_scene(wide, width);
+            let t0 = std::time::Instant::now();
+            for _ in 0..frames {
+                let _ = render_frame_reference(&mut ppu, 224);
+            }
+            let dt = t0.elapsed();
+            if dt < best {
+                best = dt;
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn widescreen_perf_budget_synthetic() {
+        // Budget de performance informatif (M5-A6) : coût du rendu élargi
+        // (BG1+BG2, marges échantillonnées hors pipeline) vs natif sur le
+        // driver synthétique de référence. Aucun seuil serré : la CI ne juge
+        // que l'ordre de grandeur (garde-fou anti-régression catastrophique).
+        let frames = 4u32;
+        let native = measure_render_time(false, 48, frames);
+        let wide48 = measure_render_time(true, 48, frames);
+        let wide128 = measure_render_time(true, 128, frames);
+        let ratio48 = wide48.as_secs_f64() / native.as_secs_f64().max(1e-9);
+        let ratio128 = wide128.as_secs_f64() / native.as_secs_f64().max(1e-9);
+        let pix_native = (256 * 239 * frames) as f64;
+        let pix_wide48 = (352 * 224 * frames) as f64;
+        let pix_wide128 = (512 * 224 * frames) as f64;
+        eprintln!(
+            "perf widescreen synthétique : natif {:.1} ms ({:.1} Mpx/s), wide48 {:.1} ms ({:.1} Mpx/s, x{:.2}), wide128 {:.1} ms ({:.1} Mpx/s, x{:.2})",
+            native.as_secs_f64() * 1e3,
+            pix_native / native.as_secs_f64() / 1e6,
+            wide48.as_secs_f64() * 1e3,
+            pix_wide48 / wide48.as_secs_f64() / 1e6,
+            ratio48,
+            wide128.as_secs_f64() * 1e3,
+            pix_wide128 / wide128.as_secs_f64() / 1e6,
+            ratio128,
+        );
+        // Garde-fou très lâche : le ratio attendu en debug est ~1,5–3×.
+        assert!(ratio48 < 15.0, "wide48 anormalement lent : x{ratio48:.2}");
+        assert!(
+            ratio128 < 15.0,
+            "wide128 anormalement lent : x{ratio128:.2}"
+        );
+    }
+
     #[test]
     fn brightness_calibration_matches_mesen() {
         assert_eq!(Ppu::scale_channel(31, 15), 0xFF);

@@ -235,6 +235,13 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
   Codes exacts vérifiés sur le source bsnes-hd : voir
   `crates/sfcrecomp-core/src/widescreen.rs` et
   `docs/RECHERCHE-WIDESCREEN-16-9.md` (§3.1) ;
+- **validation widescreen (M5-A6)** : 11 hashes de référence synthétiques
+  couche par couche (BG, OBJ safe/unsafe, fenêtres/color math/S2, marqueurs,
+  Mode 7) figés dans les tests unitaires (`ppu.rs`), 4:3 bit-identique même
+  sous configuration hostile, budget de perf informatif (wide 48 ≈ 1,4×,
+  wide 128 ≈ 1,9× le natif en debug, garde-fou lâche sans seuil CI serré) ;
+  la comparaison avec bsnes-hd et les hashes sur ROMs locales restent hors
+  dépôt (voir `docs/TESTING.md`) ;
 - le bord d'écran est un canvas **16:9 progressif** ; si la fenêtre ou le
   moniteur n'est pas 16:9 (16:10, 4:3, plein écran), le canvas est centré avec
   des bandes noires en haut et en bas (ou sur les côtés en ultra-large) ;

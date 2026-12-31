@@ -281,7 +281,7 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   SuperScope, préservation de configuration au reset), en-tête WAV 32 040 Hz,
   CLI `--port1/--port2`, mapping pointeur→framebuffer hi-res/standard et
   letterboxé, sérialisation des réglages vidéo.
-- **Widescreen PPU générique (16:9 actif, M5-A1/A2/A3/A4/A5)** : le mode
+- **Widescreen PPU générique (16:9 actif, M5-A1..A6)** : le mode
   d'aspect `16:9 ACTIF` active `Ppu::set_widescreen(true)` (CLI headless :
   `--widescreen`) et un fichier `<rom>.bso` (ou `--bso`) charge une
   `WidescreenConfig` par ROM. Géométrie **dynamique** issue de `W` (marge
@@ -337,6 +337,38 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   actives, sprites unsafe en marge), *Zelda ALTTP*, *Aladdin*, smoke
   géométrie `.bso` W=96/128/1609/1609p1o1 (448/512/384/352 px), smoke GUI SDL
   `dummy` OK.
+- **Widescreen A6 — validation de référence synthétique** : driver
+  `render_frame_reference` (calqué sur `Bus::process_dot`, sans CPU) et 11
+  hashes `Ppu::frame_hash()` figés dans `ppu.rs` (protocole `SFCF` +
+  dimensions + RGB24) pour des scènes déterministes couche par couche :
+  `bg` (BG1+BG2 64 tuiles, scrolls non nuls), `obj` (5 sprites, safe vs
+  unsafe, marges), `win` (fenêtres BG/OBJ/couleur + color math + S2 +
+  ignore Outside), `marker` (ducking/assombrissement, marge 128) et `mode7`
+  (matrice identité + fenêtre couleur). Hashes de référence :
+
+  | scène | natif 4:3 | wide |
+  |---|---|---|
+  | bg (wide 64) | `7798e9af9ceb64d3` | `8a97d17a05d4b125` |
+  | obj (wide 64 safe / unsafe) | `0696e340b29f6c89` | `2e797432772e0616` / `3285fb0350185632` |
+  | win (wide 64, S2+ignore) | `009eff359226fe99` | `ea57dd770b6dc5b6` |
+  | marker (wide 128, darken α2) | `faadb5285d20a519` | `71c18ba43571920b` |
+  | mode7 (wide 64) | `3d788746fadf4641` | `d2e8e0951795f60e` |
+
+  Chaque scène wide diffère de sa référence native (marges rendues) ;
+  `widescreen_native_43_is_bit_identical_under_hostile_config` vérifie
+  qu'une configuration hostile (mode All, `disable`, S2, ignore All, marqueur,
+  sprites unsafe, ratio 1609) ne change **aucun** hash natif 4:3, et que
+  `W=0`/ratio trop étroit (marge 0) redonne exactement le hash natif. Les
+  hashes 4:3 et wide par défaut sur ROMs locales (*F-Zero*, *Zelda ALTTP*,
+  *Aladdin*) restent hors dépôt (validation locale). Budget de performance
+  informatif (`widescreen_perf_budget_synthetic`, scène BG2 couches, 4
+  trames, debug) : wide 48 ≈ **1,4×** et wide 128 ≈ **1,9×** le temps natif
+  (proportionnel aux pixels rendus ; garde-fou lâche `< 15×`, aucun seuil
+  serré en CI). Non-régression audio/IPS : suites existantes `apu` et
+  `rom_patch` ré-exécutées par `cargo test --workspace --locked`.
+  Reste **local** (non embarqué en CI) : comparaison pixel à pixel avec
+  bsnes-hd (binaire externe, patchs/BSO non versionnés) et les hashes sur
+  ROMs commerciales ; le dépôt ne contient que les scènes synthétiques.
 - **Overlay vidéo SDL3** : canvas **16:9 progressif**, cible interne ARGB8888
   `720P`/`1080P`/`1440P`/`4K UHD` (3840×2160, défaut), modes d'aspect
   `16:9 ACTIF` (défaut)/`4:3`/`NATIF`, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`,
