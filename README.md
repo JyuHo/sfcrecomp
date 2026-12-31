@@ -115,7 +115,18 @@ cargo run --release -p sfcrecomp-cli -- run --port1 mouse --port2 superscope rom
 # Recompilation hybride M4 puis exécution via le backend recompilé
 cargo run --release -p sfcrecomp-cli -- recompile rom.sfc -o build/game
 cargo run --release -p sfcrecomp-cli -- run --recompiled build/game rom.sfc
+
+# Patch IPS/BPS appliqué en mémoire (ou découvert : <rom>.bps / <rom>.ips)
+cargo run --release -p sfcrecomp-cli -- run --patch game.bps rom.sfc
+cargo run --release -p sfcrecomp-cli -- recompile --patch game.bps rom.sfc -o build/game
+# Empreintes CRC32/SHA-1/SHA-256 et correspondance DAT No-Intro/Redump local
+cargo run --release -p sfcrecomp-cli -- identify --dat db.dat rom.sfc
 ```
+
+Le pipeline patch/hash M5-B applique IPS/BPS avant `run`/`recompile` (header
+copier retiré, CRC32 source/cible/patch vérifiés, tailles bornées), découvre
+automatiquement `<rom>.bps`/`<rom>.ips` (`--no-patch` pour ignorer) et identifie
+les ROMs via un DAT local sans embarquer de hashs commerciaux.
 
 L'audio est actif par défaut en mode fenêtré (flux SDL3 S16 stéréo, S-DSP
 fourni à 32 040 Hz puis rééchantillonné par SDL vers le périphérique de sortie)

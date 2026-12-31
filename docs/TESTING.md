@@ -433,6 +433,17 @@ local lié à `MesenCore.so`.
   identique à MesenCE, entrées complètes (dont souris/multitap/SuperScope
   cœur + frontend SDL), horloge/timers/ports alignés, ExHiROM/ExLoROM,
   checklist des 16 ROMs (vidéo/audio/sauvegarde) et GoodSNES 1 859/1 861.
+- **M5-B (patchs/hashs, 2026-12-31)** : applicateurs IPS/BPS dans
+  `sfcrecomp-core` (`rom_patch.rs`) avec contrôles CRC32 source/cible/patch,
+  tailles/offsets bornés et retrait du header copier ; CRC32/SHA-1/SHA-256 et
+  DAT No-Intro/Redump XML local (`hash_db.rs`), commandes CLI `--patch`,
+  `--no-patch`, découverte `.bps`/`.ips` et `identify --dat` ; tests unitaires
+  vecteurs connus + BPS 4 actions/RLE/erreurs CRC + IPS overwrite/RLE/extension
+  + tests CLI synthétiques (patch explicite/auto/`--no-patch`, recompile patché
+  et mismatch de manifeste, identify/DAT) ; validation locale sur ROMs
+  GoodSNES extraites : empreintes et patchs IPS/BPS comparés à Python sur
+  *ActRaiser* (USA/EUR/JAP), 200 ROMs GoodSNES en smoke headless 3 frames
+  (200 OK, 0 échec).
 - **M4** ✅ (2026-12-31) : `recompile` génère `bank_XX_N.c` + `dispatch.c`
   (table de hachage) + manifeste FNV-1a, compilation GCC/Clang/MSVC en
   bibliothèque dynamique (ABI v3), repli interpréteur pour WRAM/sauts

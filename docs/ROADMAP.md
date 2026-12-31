@@ -317,6 +317,12 @@ documenté ; build Linux/GCC + Windows/MSVC validé en CI ; passe UBSan OK.
 | B3 | Intégration `recompile`/runtime/BSO : manifeste sur ROM patchée, erreur explicite de hash si `--recompiled` ne correspond plus, profil + BSO associés au ROM patché | P1 | 1–2 j | patch → recompile → run OK ; mismatch de hash clair |
 | B4 | Tests CLI/CI et règle zéro ROM/patch tiers dans le dépôt | P1 | 1 j | CI verte sur fixtures synthétiques/libres |
 
+**M5-B livré (2026-12-31)** : `rom_patch.rs` (IPS/BPS + CRC32 + découverte),
+`hash_db.rs` (CRC32/SHA-1/SHA-256, DAT XML/TSV local), CLI `--patch`,
+`--no-patch` et `identify --dat` ; intégration `run`/`recompile` (manifeste sur
+ROM patchée, mismatch refusé) ; tests unitaires/CLI CI et validation locale
+GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
+
 ### M5-C — Outils d'auteur + overrides/hooks par jeu (P1–P2, ~12–20 j + profils)
 
 | ID | Tâche | Prio | Effort | Critère de sortie |
