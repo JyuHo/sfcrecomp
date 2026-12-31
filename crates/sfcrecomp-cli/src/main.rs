@@ -387,8 +387,8 @@ fn not_yet_implemented(command: &str, milestone: &str, details: &str) -> ExitCod
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::error::ErrorKind;
     use clap::CommandFactory;
+    use clap::error::ErrorKind;
 
     #[test]
     fn cli_definition_is_valid() {
