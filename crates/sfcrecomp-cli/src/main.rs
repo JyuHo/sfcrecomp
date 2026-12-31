@@ -244,6 +244,7 @@ fn run_gui(
     result.and(save_result)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_headless(
     rom: &std::path::Path,
     frames: u32,
