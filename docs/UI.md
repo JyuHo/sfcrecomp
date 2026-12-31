@@ -173,6 +173,11 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   les visuels de cartouches sont générés procéduralement.
 - Les réglages par jeu restent portés par les fichiers `.bso`/`.overrides.json` ;
   l'éditeur graphique par couche/sprites/fenêtres viendra en UI-2.
+- Avec un `.bso` de largeur `W` > 48 (ratios 2:1/21:9, `p`/`o`, marqueurs),
+  l'overlay F1 propose pour l'instant les trois modes d'aspect génériques
+  (16:9/4:3/natif) : la gestion fine ratio/PAR/overscan/marqueurs à l'écran
+  sera branchée en UI-2 (le PPU expose déjà `config.margin()` et
+  `frame_dimensions()`).
 - Overlay F1 : navigation clavier/souris (pas encore de navigation manette
   dédiée dans l'overlay).
 - HiDPI : mise à l'échelle globale par facteur `hauteur/734` (coordonnées

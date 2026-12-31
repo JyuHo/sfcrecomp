@@ -308,6 +308,31 @@ documenté ; build Linux/GCC + Windows/MSVC validé en CI ; passe UBSan OK.
 | A5 | Fenêtres/color math : `ignore window` (`none`/`outside`/`outside&always`/`all`), x de repli `I` réglable, stretch windowing `S2` (`f(x)=2x−128`) | P1 | 2–3 j | tests fenêtres/HDMA/color math ; F-Zero/FF VI scenarios synthétiques |
 | A6 | Validation widescreen : captures/diffs par frame, comparaison locale bsnes-hd (pas MesenCE), tests synthétiques couche par couche, budget de performance | P1 | 2 j | suite unitaire + captures de référence ; 4:3 bit-identique ; pas de régression audio/IPS |
 
+**M5-A livré au 2026-12-31 (A1–A5, A6 partiel)** :
+- **A1** `WidescreenConfig`, parseur/sérialiseur `.bso`, découverte `<rom>.bso`, CLI `--bso` ;
+- **A3** sprites dans les marges (`safe`/`unsafe`/`clip`), OAM X 9 bits, buffers
+  512 dots (marge max 128), `safe` exclut x=256 (micro-divergence assumée) ;
+- **A4** politiques BG par couche (`w1/All`, `autoHor`, `autoHor&Ver`, `crop`,
+  `cropAuto`, `disable`, seuils `<N`/`>N`, repli backdrop), Mode 7 par défaut
+  inchangé ;
+- **A5** fenêtres/color math dans les marges à sémantique bsnes-hd
+  (`ignore_window` `none`/`outside`/`outside&always`/`all`, repli `fallback_x`
+  `I`, stretch `S2` `f(x)=2x−128`, above/below séparés, basse et haute
+  résolution, fenêtres HDMA par ligne) ; le centre garde ses fenêtres natives,
+  seul le smoke custom `w1s1W48b0B0c0C0` diffère (évaluation au pixel natif le
+  plus proche au lieu de 128 en marge : sémantique bsnes-hd voulue) ;
+- **A2** géométrie variable `WidescreenConfig::margin()` (colonnes multiples de
+  8 ou ratios `WWWH` avec `p`/`o`), framebuffers jusqu'à 1024×478, largeur
+  `256+2m`/`512+4m`, marqueurs `m` (lignes pointillées / assombrissement dans
+  les marges), clés `p`/`o` exposées et documentées ; marge 0 = géométrie native
+  256×239/512×478 exacte ;
+- **A6 partiel** : tests synthétiques couche par couche (fenêtres, HDMA,
+  marqueurs, géométrie, CropAuto hi-res par demi-pixel), hashes 4:3 et wide par
+  défaut identiques avant/après A5/A2 (F-Zero/Zelda/Aladdin 120–900 frames) ;
+  restent la comparaison locale bsnes-hd et le branchement UI-2
+  ratio/PAR/overscan/marqueurs dans l'overlay F1 (le PPU expose déjà
+  `config.margin()`, `frame_dimensions()`).
+
 ### M5-B — Pipeline ROM BPS/IPS + base de hashs (P0–P1, ~5–7 j)
 
 | ID | Tâche | Prio | Effort | Critère de sortie |
