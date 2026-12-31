@@ -86,6 +86,13 @@ enum Command {
         #[arg(long, conflicts_with = "patch")]
         no_patch: bool,
     },
+    /// Interface graphique : bibliothèque de ROMs, réglages et lancement de jeux
+    /// (UI maison SDL3 ; option A).
+    Library {
+        /// Dossiers de ROMs à ajouter à la bibliothèque (persistés dans
+        /// `library.conf` ; sans argument, utilise les dossiers déjà enregistrés).
+        dirs: Vec<PathBuf>,
+    },
     /// Affiche l'identité d'une ROM (CRC32/SHA-1/SHA-256) et l'éventuelle
     /// correspondance dans un DAT No-Intro/Redump local.
     Identify {
@@ -230,6 +237,13 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Library { dirs } => match run_library(&dirs) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("sfcrecomp: {msg}");
+                ExitCode::from(1)
+            }
+        },
         Command::Identify {
             rom,
             patch,
@@ -288,6 +302,11 @@ fn load_cartridge_with_patch(
             format: patched.format,
         }),
     ))
+}
+
+fn run_library(dirs: &[std::path::PathBuf]) -> Result<(), String> {
+    let mut frontend = sfcrecomp_frontend::Frontend::new("sfcrecomp")?;
+    frontend.run_library(dirs)
 }
 
 fn run_identify(
@@ -805,6 +824,18 @@ mod tests {
         match cli.command {
             Command::Run { recompiled, .. } => {
                 assert_eq!(recompiled, Some(PathBuf::from("build/game")));
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_library_command() {
+        let cli = Cli::try_parse_from(["sfcrecomp", "library", "roms", "autres"])
+            .expect("arguments valides");
+        match cli.command {
+            Command::Library { dirs } => {
+                assert_eq!(dirs, vec![PathBuf::from("roms"), PathBuf::from("autres")]);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }

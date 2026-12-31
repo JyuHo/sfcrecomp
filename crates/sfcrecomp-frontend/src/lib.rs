@@ -19,6 +19,8 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+mod library;
+
 use libloading::Library;
 use sfcrecomp_core::cpu::HaltState;
 use sfcrecomp_core::{InputDevice, Region, Snes, SuperScopeInput};
@@ -145,6 +147,8 @@ type FnRenderFillRects = unsafe extern "C" fn(*mut c_void, *const FRect, c_int) 
 type FnSetWindowSize = unsafe extern "C" fn(*mut c_void, c_int, c_int) -> u8;
 type FnSetWindowFullscreen = unsafe extern "C" fn(*mut c_void, u64) -> u8;
 type FnGetWindowSizeInPixels = unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int) -> u8;
+type FnStartTextInput = unsafe extern "C" fn(*mut c_void) -> u8;
+type FnStopTextInput = unsafe extern "C" fn(*mut c_void);
 
 struct Sdl {
     _lib: Library,
@@ -190,6 +194,8 @@ struct Sdl {
     set_window_size: FnSetWindowSize,
     set_window_fullscreen: FnSetWindowFullscreen,
     get_window_size_in_pixels: FnGetWindowSizeInPixels,
+    start_text_input: Option<FnStartTextInput>,
+    stop_text_input: Option<FnStopTextInput>,
 }
 
 impl Sdl {
@@ -241,6 +247,10 @@ impl Sdl {
             .map(|p| unsafe { std::mem::transmute::<*const (), FnGetMouseState>(p) });
         let get_relative_mouse_state = opt(b"SDL_GetRelativeMouseState\0")
             .map(|p| unsafe { std::mem::transmute::<*const (), FnGetRelativeMouseState>(p) });
+        let start_text_input = opt(b"SDL_StartTextInput\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnStartTextInput>(p) });
+        let stop_text_input = opt(b"SDL_StopTextInput\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnStopTextInput>(p) });
         let sdl = Self {
             init: sym!(b"SDL_Init\0": FnInit),
             init_subsystem: sym!(b"SDL_InitSubSystem\0": FnInitSubSystem),
@@ -284,6 +294,8 @@ impl Sdl {
             set_window_size: sym!(b"SDL_SetWindowSize\0": FnSetWindowSize),
             set_window_fullscreen: sym!(b"SDL_SetWindowFullscreen\0": FnSetWindowFullscreen),
             get_window_size_in_pixels: sym!(b"SDL_GetWindowSizeInPixels\0": FnGetWindowSizeInPixels),
+            start_text_input,
+            stop_text_input,
             _lib: lib,
         };
         Ok(sdl)
@@ -606,6 +618,15 @@ fn glyph_rows(c: char) -> [u8; 7] {
         '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
         '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
         '+' => [0x00, 0x04, 0x04, 0x1F, 0x04, 0x04, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0E, 0x11, 0x01, 0x02, 0x04, 0x00, 0x04],
+        '&' => [0x0C, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0D],
+        '#' => [0x0A, 0x0A, 0x1F, 0x0A, 0x1F, 0x0A, 0x0A],
+        '%' => [0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03],
+        '*' => [0x00, 0x04, 0x15, 0x0E, 0x15, 0x04, 0x00],
+        '[' => [0x0E, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0E],
+        ']' => [0x0E, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0E],
+        ';' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x08],
         _ => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
     }
 }
@@ -660,6 +681,9 @@ pub struct Frontend {
     ips_frames: u32,
     ips_t0: Instant,
     pub quit: bool,
+    /// Vrai si la fermeture vient de la fenêtre (SDL_EVENT_QUIT), à distinguer
+    /// d'Échap en jeu pour revenir à la bibliothèque.
+    window_close: bool,
     gamepads: [*mut c_void; 8],
     gamepad_ids: [u32; 8],
     gamepad_names: [String; 8],
@@ -755,6 +779,7 @@ impl Frontend {
             ips_frames: 0,
             ips_t0: now,
             quit: false,
+            window_close: false,
             gamepads: [std::ptr::null_mut(); 8],
             gamepad_ids: [0; 8],
             gamepad_names: std::array::from_fn(|_| String::new()),
@@ -1121,6 +1146,7 @@ impl Frontend {
             let ty = u32::from_le_bytes([ev[0], ev[1], ev[2], ev[3]]);
             if ty == SDL_EVENT_QUIT {
                 self.quit = true;
+                self.window_close = true;
             }
         }
     }

@@ -450,6 +450,14 @@ local lié à `MesenCore.so`.
   identique à MesenCE, entrées complètes (dont souris/multitap/SuperScope
   cœur + frontend SDL), horloge/timers/ports alignés, ExHiROM/ExLoROM,
   checklist des 16 ROMs (vidéo/audio/sauvegarde) et GoodSNES 1 859/1 861.
+- **UI-1 (bibliothèque SDL3, 2026-12-31)** : sous-commande `library`,
+  scan récursif virtualisé `.sfc`/`.smc` (dossiers persistés `library.conf`),
+  recherche texte SDL3, filtres région/favoris, tri, panneau détails
+  (`Cartridge`), page Réglages globaux, souris/clavier/manette, lancement
+  jeu avec patch IPS/BPS + BSO + SRAM et retour bibliothèque sur Échap ;
+  tests unitaires scan/filtres/préférences + smoke SDL `dummy`
+  (`SFCRECOMP_UI_FRAMES=5`) sur les 11 337 ROMs GoodSNES sans crash ; détails
+  et limites dans `docs/UI.md`.
 - **M5-B (patchs/hashs, 2026-12-31)** : applicateurs IPS/BPS dans
   `sfcrecomp-core` (`rom_patch.rs`) avec contrôles CRC32 source/cible/patch,
   tailles/offsets bornés et retrait du header copier ; CRC32/SHA-1/SHA-256 et

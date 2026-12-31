@@ -82,6 +82,7 @@ crates/sfcrecomp-cli/    Binaire `sfcrecomp` (clap) : run / recompile / test
 crates/sfcrecomp-recomp/ Recompilateur AOT 65816 → C11 (analyse CFG, génération, compilation, runtime ABI)
 docs/ROADMAP.md          Jalons M0–M6, critères de sortie, risques
 docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
+docs/UI.md               Interface graphique option A (bibliothèque SDL3, UI-1)
 docs/adr/                Décisions d'architecture (ADR 0001–0005)
 scripts/fetch-test-roms.sh   Télécharge les ROMs de test libres (tests/roms/, ignoré)
 tools/run-mesen-harness.sh   Harnais de hashes de frames via Mesen2 headless
@@ -102,7 +103,10 @@ SFCRECOMP_RUN_CPU_TESTS=1 cargo test -p sfcrecomp-core --release \
 ./scripts/fetch-test-roms.sh
 ./tools/run-mesen-harness.sh tests/roms/snes-test-roms/hdma-2100-glitch.sfc 120
 
-# Exécution fenêtrée SDL3 (libSDL3.so.0 / SDL3.dll requis à l'exécution)
+# Interface graphique : bibliothèque, réglages et lancement de jeux (UI-1)
+cargo run --release -p sfcrecomp-cli -- library /home/gamer/ROMs/snes_goodsnes
+
+# Exécution fenêtrée SDL3 directe (libSDL3.so.0 / SDL3.dll requis à l'exécution)
 cargo run --release -p sfcrecomp-cli -- run rom.sfc
 
 # Exécution headless + hashes de frames / dump RGB24 / dump audio WAV 32 040 Hz
