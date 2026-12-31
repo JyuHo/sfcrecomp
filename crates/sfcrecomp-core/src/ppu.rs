@@ -7,6 +7,7 @@
 //! dots actifs et `prepare_line` au début de chaque ligne visible.
 
 use crate::Region;
+use crate::widescreen::{WidescreenConfig, WsMode};
 
 /// Marge horizontale (en dots basse résolution) ajoutée de chaque côté en mode
 /// 16:9 : 256 + 2×48 = 352 dots, soit 16:9 étiré avec le PAR SNES (référence
@@ -176,6 +177,10 @@ pub struct Ppu {
     line_v: u16,
     /// Extension 16:9 demandée (appliquée à la trame suivante).
     widescreen_requested: bool,
+    /// Configuration widescreen chargée (fichier `.bso`/CLI) : le mode `w`
+    /// est appliqué à la trame suivante ; les autres clés sont consommées par
+    /// les jalons M5-A2+ (elles sont stockées ici dès M5-A1).
+    widescreen_config: WidescreenConfig,
     /// Marge horizontale de la trame courante (0 en mode natif).
     frame_margin: usize,
 }
@@ -293,14 +298,28 @@ impl Ppu {
             mosaic_counter: 0,
             line_v: 0,
             widescreen_requested: false,
+            widescreen_config: WidescreenConfig::default(),
             frame_margin: 0,
         }
     }
 
     /// Active ou désactive l'extension horizontale 16:9 (BG élargis sur les
     /// côtés). Sans effet sur le timing CPU/PPU ; appliquée à `begin_frame`.
+    /// L'activation effective dépend aussi du mode `w` de la
+    /// [`WidescreenConfig`] courante : `off` force le 4:3 même si `enabled`.
     pub fn set_widescreen(&mut self, enabled: bool) {
         self.widescreen_requested = enabled;
+    }
+
+    /// Applique une configuration widescreen (fichier `.bso` ou CLI). Le
+    /// changement est pris en compte à la trame suivante.
+    pub fn set_widescreen_config(&mut self, config: WidescreenConfig) {
+        self.widescreen_config = config;
+    }
+
+    /// Configuration widescreen courante (défaut : Mode 7, 352×224).
+    pub fn widescreen_config(&self) -> &WidescreenConfig {
+        &self.widescreen_config
     }
 
     pub fn widescreen(&self) -> bool {
@@ -514,11 +533,12 @@ impl Ppu {
         self.hires = double_width;
         self.high_res_output = high_res_output;
         self.screen_interlace = screen_interlace;
-        self.frame_margin = if self.widescreen_requested {
-            WIDESCREEN_MARGIN
-        } else {
-            0
-        };
+        self.frame_margin =
+            if self.widescreen_requested && self.widescreen_config.mode != WsMode::None {
+                WIDESCREEN_MARGIN
+            } else {
+                0
+            };
         let active_lines = visible_lines.min(239);
         if self.frame_margin > 0 {
             // 16:9 : largeur étendue, lignes actives recadrées (pas de bandes
@@ -3099,6 +3119,7 @@ fn tile_pixel_color(bpp: u8, chr_data: &[u16; 4], shift: u32) -> u8 {
 mod tests {
     use super::*;
     use crate::Region;
+    use crate::widescreen::{WidescreenConfig, WsMode};
 
     #[test]
     fn brightness_calibration_matches_mesen() {
@@ -3267,6 +3288,39 @@ mod tests {
         ppu.set_widescreen(false);
         ppu.begin_frame(224, false);
         assert_eq!((ppu.width, ppu.height, ppu.row_offset), (512, 478, 7));
+    }
+
+    #[test]
+    fn widescreen_config_mode_gates_the_extension() {
+        // Le mode `w` du fichier .bso commande l'extension, indépendamment de
+        // la demande géométrique `set_widescreen`.
+        let mut ppu = Ppu::new(Region::Ntsc);
+        // Défaut Mode 7 : l'extension est active quand demandée.
+        assert_eq!(ppu.widescreen_config().mode, WsMode::Mode7);
+        ppu.set_widescreen(true);
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.frame_margin(), WIDESCREEN_MARGIN);
+
+        // `w0` (off) : 4:3 forcé, même si l'extension est demandée.
+        let cfg = WidescreenConfig {
+            mode: WsMode::None,
+            ..WidescreenConfig::default()
+        };
+        ppu.set_widescreen_config(cfg);
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.frame_margin(), 0);
+        // Géométrie native complète (239 lignes, row_offset 7), pas 224.
+        assert_eq!((ppu.width, ppu.height), (256, 239));
+
+        // Recommutation en Mode 7 : extension rétablie à la trame suivante.
+        ppu.set_widescreen_config(WidescreenConfig::default());
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.frame_margin(), WIDESCREEN_MARGIN);
+
+        // Désactivation de la demande géométrique : 4:3 à nouveau.
+        ppu.set_widescreen(false);
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.frame_margin(), 0);
     }
 
     #[test]

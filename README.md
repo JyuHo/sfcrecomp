@@ -144,6 +144,16 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
   - **taille de fenêtre 16:9** : 1280×720, 1920×1080, 2560×1440 ou
     3840×2160 ;
   - **plein écran** et **affichage des IPS** ;
+- **fichier `.bso` par ROM** (format bsnes-hd, M5-A1) : un fichier
+  `<rom>.bso` placé à côté de la ROM est découvert automatiquement (ou imposé
+  par `--bso <fichier>`, y compris en headless) et chargé dans
+  `WidescreenConfig`. En M5-A1, seule la clé `w` pilote déjà le rendu
+  (`0` aucune = 4:3 forcé, `2` Mode 7 par défaut, `1` toutes scènes) ; les
+  autres clés (`s`, `W`, `b/B/c/C`, `m`, `i`, `I`, `S`, `p`, `o`) sont
+  analysées, validées et sérialisables dès maintenant et seront consommées
+  par les jalons M5-A2 à A5. Codes exacts vérifiés sur le source bsnes-hd :
+  voir `crates/sfcrecomp-core/src/widescreen.rs` et
+  `docs/RECHERCHE-WIDESCREEN-16-9.md` (§3.1) ;
 - le bord d'écran est un canvas **16:9 progressif** ; si la fenêtre ou le
   moniteur n'est pas 16:9 (16:10, 4:3, plein écran), le canvas est centré avec
   des bandes noires en haut et en bas (ou sur les côtés en ultra-large) ;
@@ -176,6 +186,7 @@ existant — détails dans [docs/TESTING.md](docs/TESTING.md).
 
 - [Roadmap](docs/ROADMAP.md)
 - [Tests et validation](docs/TESTING.md)
+- [Recherche 16:9 / patchs ASM](docs/RECHERCHE-WIDESCREEN-16-9.md)
 - ADR : [frontière Rust/C](docs/adr/0001-frontiere-rust-c-et-abi.md),
   [temps et synchro](docs/adr/0002-modele-temporel-et-synchronisation.md),
   [état et save states](docs/adr/0003-etat-et-save-states.md),

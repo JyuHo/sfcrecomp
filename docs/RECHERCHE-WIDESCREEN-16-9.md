@@ -81,14 +81,25 @@ dans le C généré) → validation et repli 4:3 fail-closed**.
   (ex. zone ombrée de F-Zero, FF VI/III : `ignore window outside`), les
   sprites, et les réglages par couche/ligne (HyperZone `BG2 > 100`, Top Gear 2
   `crop`, Super Punch-Out `BG3` désactivé).
-- **Fichier `.bso`** (bsnes-hd) : paires lettre/valeur, ex. `w1s1W48S2i0o1p1b1B1c1`.
-  Clés : `w` mode (0 off, 1 all, 2 Mode 7), `s` sprites (0 safe, 1 unsafe,
-  2 none, 3 clip), `W` largeur/ratio (≤200 colonnes, >200 ratio ex. 1609),
-  `b/B/c/C` BG1–4 (`0` off, `1` on, `12` crop, `13` cropAuto, `14` disable,
-  `15` autoHor, `16` autoHor&Ver, `1000+ligne`/`2000+ligne` seuils),
-  `m` marqueurs, `i` ignore window (0–3), `I` x de repli, `S` stretch
-  windowing (2), `p` PAR, `o` overscan.
+- **Fichier `.bso`** (bsnes-hd) : paires lettre/valeur, `%` bascule les
+  commentaires, ex. `w1s1W48S2i0o1p1b1B1c1`. **Codes vérifiés dans le source**
+  `bsnes/target-libretro/program.cpp` (le README bsnes-hd est ambigu/erroné
+  sur `b/B/c/C` et `s`) :
+  - `w` : `0` aucune, `1` toutes scènes, `2` Mode 7 (défaut) ;
+  - `s` : `0` safe (défaut), `1` unsafe, `2` clip (pas de « none » en BSO) ;
+  - `W` : ≤ 200 colonnes par côté (arrondi au multiple de 8), > 200 ratio
+    décimal (ex. `1609` = 16:9) ;
+  - `b/B/c/C` (BG1–4) : `0` off, `1` on, `2` auto H+V, `3` auto H,
+    `10` crop, `11` cropAuto, `20` disable (couche entière),
+    `1000+N` = étendu pour y ≥ N, `2000+N` = étendu pour y < N ;
+  - `m` : `0` off, `1..10` lignes, `11..20` assombrir (alpha `1..10`) ;
+  - `i` : `0` none, `1` outside (défaut), `2` outside&always, `3` all ;
+  - `I` : x de repli des fenêtres (`> 255` → 128, défaut 128) ;
+  - `S` : `2` = stretch windowing (`f(x)=2x−128`) ;
+  - `p`/`o` : PAR/overscan (affichage, `1` = activé).
   Le patch SMW écrit aussi une signature/dummy vectors à `$FFE0` (`$22 $51…`).
+  Implémentation sfcrecomp (M5-A1) : `crates/sfcrecomp-core/src/widescreen.rs`
+  (parseur/sérialiseur, découverte `<rom>.bso`, option CLI `--bso`).
 
 ### 3.2 Catalogue des modifications de code jeu (avec exemples réels)
 

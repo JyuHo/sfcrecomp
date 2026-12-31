@@ -15,6 +15,7 @@ pub mod cartridge;
 pub mod cpu;
 pub mod ppu;
 pub mod system;
+pub mod widescreen;
 
 pub use bus::{InputDevice, SuperScopeInput};
 pub use system::{RecompiledBackend, Snes};

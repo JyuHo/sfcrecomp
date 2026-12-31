@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::widescreen::{WidescreenConfig, WsMode, discover_bso, parse_bso};
 use sfcrecomp_core::{InputDevice, Snes};
 
 #[derive(Debug, Parser)]
@@ -52,9 +53,14 @@ enum Command {
         #[arg(long)]
         recompiled: Option<PathBuf>,
         /// Active l'extension horizontale 16:9 du PPU (352×224, BG élargis
-        /// sur les côtés, sans patch de gameplay ; headless).
+        /// sur les côtés, sans patch de gameplay ; headless). Écrase le mode
+        /// `w0` (off) d'un fichier .bso associé.
         #[arg(long)]
         widescreen: bool,
+        /// Fichier .bso de réglages widescreen au format bsnes-hd (défaut :
+        /// `<rom>.bso` découvert automatiquement à côté de la ROM).
+        #[arg(long)]
+        bso: Option<PathBuf>,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -107,6 +113,7 @@ fn main() -> ExitCode {
             port2,
             recompiled,
             widescreen,
+            bso,
         } => {
             let result = if headless {
                 run_headless(
@@ -119,6 +126,7 @@ fn main() -> ExitCode {
                     port2,
                     recompiled.as_deref(),
                     widescreen,
+                    bso.as_deref(),
                 )
             } else if hash_frames || dump_frame.is_some() || dump_audio.is_some() {
                 Err(
@@ -132,6 +140,7 @@ fn main() -> ExitCode {
                     port1,
                     port2,
                     recompiled.as_deref(),
+                    bso.as_deref(),
                 )
             };
             match result {
@@ -177,6 +186,54 @@ fn main() -> ExitCode {
 
 fn load_cartridge(rom: &std::path::Path) -> Result<Cartridge, String> {
     Cartridge::from_file(rom).map_err(|e| format!("{}: {e}", rom.display()))
+}
+
+/// Résout la configuration widescreen : `--bso` explicite, sinon découverte
+/// `<rom>.bso` à côté de la ROM, sinon défauts (Mode 7, 48 colonnes). Un
+/// fichier illisible ou incompréhensible est ignoré avec un avertissement ;
+/// les clés inconnues sont signalées (parité d'analyse bsnes-hd).
+fn resolve_widescreen_config(
+    rom: &std::path::Path,
+    bso: Option<&std::path::Path>,
+    force_widescreen: bool,
+) -> (Option<PathBuf>, WidescreenConfig) {
+    let path = match bso {
+        Some(p) => Some(p.to_path_buf()),
+        None => discover_bso(rom),
+    };
+    let Some(path) = path else {
+        return (None, WidescreenConfig::default());
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => {
+            let parsed = parse_bso(&text);
+            if !parsed.ignored_keys.is_empty() {
+                let keys: Vec<String> = parsed
+                    .ignored_keys
+                    .iter()
+                    .map(|(key, value)| format!("{key}{value}"))
+                    .collect();
+                eprintln!(
+                    "sfcrecomp: clés inconnues ignorées dans {} : {}",
+                    path.display(),
+                    keys.join(" ")
+                );
+            }
+            let mut config = parsed.config;
+            // `--widescreen` explicite l'emporte sur un `w0` du fichier.
+            if force_widescreen && config.mode == WsMode::None {
+                config.mode = WsMode::Mode7;
+            }
+            (Some(path), config)
+        }
+        Err(e) => {
+            eprintln!(
+                "sfcrecomp: fichier .bso ignoré (lecture de {} : {e})",
+                path.display()
+            );
+            (None, WidescreenConfig::default())
+        }
+    }
 }
 
 fn write_wav_s16_stereo(
@@ -255,6 +312,7 @@ fn run_gui(
     port1: PortDeviceArg,
     port2: PortDeviceArg,
     recompiled: Option<&std::path::Path>,
+    bso: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
     let title = if cart.title.is_empty() {
@@ -266,6 +324,18 @@ fn run_gui(
     let mut snes = Snes::new(cart, None);
     snes.set_port_device(0, devices[0]);
     snes.set_port_device(1, devices[1]);
+    let (bso_source, widescreen_config) = resolve_widescreen_config(rom, bso, false);
+    snes.bus
+        .ppu
+        .set_widescreen_config(widescreen_config.clone());
+    if let Some(source) = &bso_source {
+        eprintln!(
+            "sfcrecomp: profil 16:9 chargé ({}) : w={}, W={}",
+            source.display(),
+            widescreen_config.mode.label(),
+            widescreen_config.width
+        );
+    }
     if let Some(dir) = recompiled {
         sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
         eprintln!("sfcrecomp: backend recompilé actif ({})", dir.display());
@@ -292,6 +362,7 @@ fn run_headless(
     port2: PortDeviceArg,
     recompiled: Option<&std::path::Path>,
     widescreen: bool,
+    bso: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
     println!("ROM : {}", rom.display());
@@ -323,6 +394,18 @@ fn run_headless(
     let mut snes = Snes::new(cart, None);
     snes.set_port_device(0, InputDevice::from(port1));
     snes.set_port_device(1, InputDevice::from(port2));
+    let (bso_source, widescreen_config) = resolve_widescreen_config(rom, bso, widescreen);
+    snes.bus
+        .ppu
+        .set_widescreen_config(widescreen_config.clone());
+    if let Some(source) = &bso_source {
+        println!(
+            "Profil 16:9 : {} (w={}, W={})",
+            source.display(),
+            widescreen_config.mode.label(),
+            widescreen_config.width
+        );
+    }
     if let Some(dir) = recompiled {
         sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
         println!("Backend : recompilé ({})", dir.display());
@@ -461,6 +544,7 @@ mod tests {
                 port2,
                 recompiled,
                 widescreen,
+                bso,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(headless);
@@ -472,6 +556,7 @@ mod tests {
                 assert_eq!(port2, PortDeviceArg::Standard);
                 assert!(recompiled.is_none());
                 assert!(!widescreen);
+                assert!(bso.is_none());
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
@@ -549,6 +634,26 @@ mod tests {
                 .expect("arguments valides");
         match cli.command {
             Command::Run { widescreen, .. } => assert!(widescreen),
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_bso_option() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "run",
+            "--headless",
+            "--bso",
+            "roms/game.bso",
+            "roms/game.sfc",
+        ])
+        .expect("arguments valides");
+        match cli.command {
+            Command::Run { bso, rom, .. } => {
+                assert_eq!(bso, Some(PathBuf::from("roms/game.bso")));
+                assert_eq!(rom, PathBuf::from("roms/game.sfc"));
+            }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
     }
