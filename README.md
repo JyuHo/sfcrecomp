@@ -18,10 +18,10 @@ Recompilateur expérimental SNES (65816 → C11 portable) avec cœur matériel e
 
 ## Statut
 
-**M0, M1, M2, M3 livrés (2026-12-31) et M4 v1 livré** (recompilateur hybride
-65816 → C11 avec repli interpréteur) — prochain jalon : **M5** (outils,
-widescreen bsnes-hd/BSO, pipeline BPS/IPS, overrides par jeu). M2 apporte le
-PPU Rust dot-level (modes 0–7,
+**M0, M1, M2, M3 et M4 livrés (2026-12-31)** (M4 = recompilateur hybride
+65816 → C11 avec repli interpréteur) — jalon suivant : **M5** (outils,
+widescreen bsnes-hd/BSO, pipeline BPS/IPS, overrides par jeu, en cours). M2
+apporte le PPU Rust dot-level (modes 0–7,
 sprites, fenêtres, color math, mosaic, brightness), DMA/HDMA, timers/IRQ H/V,
 NMI/VBlank, SPC700 + protocole IPL sans ROM propriétaire, et le frontend
 SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
@@ -51,7 +51,7 @@ SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
   échantillon. Voir [docs/ROADMAP.md](docs/ROADMAP.md) et
   [docs/TESTING.md](docs/TESTING.md).
 
-M4 v1 (recompilation hybride) :
+M4 (recompilation hybride) :
 - `sfcrecomp recompile rom.sfc -o build/` analyse le CFG 65816 (reset/NMI/IRQ,
   appels directs, tables de saut encadrées, pile PHP/PLP), génère des blocs C11
   par banque + manifeste (FNV-1a de la ROM, ABI v3) et compile une bibliothèque
@@ -62,12 +62,16 @@ M4 v1 (recompilation hybride) :
   inconnus, opcodes non compilés) ; manifeste/ROM incompatibles rejetés ;
 - dispatch C par table de hachage, callbacks runtime allégés (drapeaux NMI/IRQ
   lus par pointeur, flag I écrit aux changements), blocs regroupés par 512 ;
-- validation interpréteur = recompilé sur 6 ROMs locales représentatives
-  (*Chrono Trigger* 1200/1200 frames, *F-Zero* 600/600, *Aladdin*, *Zelda
-  ALTTP*, *Ys III*, *FF IV* 300/300) + test CI synthétique (compilation,
-  hashes, mauvaise ROM rejetée) ; gain mesuré sur *F-Zero* : ~4,6 s vs ~4,9 s
-  sur 600 frames (~5,7 %, cœur bus/PPU/APU partagé), ~1,4 % sur *Chrono
-  Trigger* (repli WRAM) ; campagne de validation 16/16 ROMs à compléter.
+- validation interpréteur = recompilé sur **16/16 ROMs locales** : *Chrono
+  Trigger* 1200/1200 frames, *F-Zero* 600/600, 14 autres titres 300/300
+  (hashes strictement identiques) ; audio WAV 32 040 Hz identique (MD5) ;
+  passe UBSan du C généré (ROM synthétique + *F-Zero* 120 frames : 0 UB) ;
+  test CI Linux/Windows (MSVC) sur ROM LoROM synthétique (recompile → run,
+  hashes identiques, mauvaise ROM/manifeste absent rejetés) ; smoke GUI SDL
+  `dummy` avec `--recompiled` OK ; gain mesuré selon ROM/fallback : ~12 %
+  (*Aladdin*), ~8 % (*Bahamut Lagoon*), ~3,5–5,7 % (*F-Zero*), ~0–3 % sur
+  les RPG (bus/PPU/APU partagés ; repli WRAM ~8 % des instructions sur
+  *Chrono Trigger*).
 
 ## Structure
 
@@ -75,6 +79,7 @@ M4 v1 (recompilation hybride) :
 crates/sfcrecomp-core/   Cœur matériel Rust (cartouche, bus, 65816, PPU, APU/SPC700+S-DSP, DMA/HDMA)
 crates/sfcrecomp-frontend/ Frontend SDL3 chargé dynamiquement (vidéo, audio, clavier/manettes, frame pacing)
 crates/sfcrecomp-cli/    Binaire `sfcrecomp` (clap) : run / recompile / test
+crates/sfcrecomp-recomp/ Recompilateur AOT 65816 → C11 (analyse CFG, génération, compilation, runtime ABI)
 docs/ROADMAP.md          Jalons M0–M6, critères de sortie, risques
 docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
 docs/adr/                Décisions d'architecture (ADR 0001–0005)

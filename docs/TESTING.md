@@ -433,16 +433,17 @@ local lié à `MesenCore.so`.
   identique à MesenCE, entrées complètes (dont souris/multitap/SuperScope
   cœur + frontend SDL), horloge/timers/ports alignés, ExHiROM/ExLoROM,
   checklist des 16 ROMs (vidéo/audio/sauvegarde) et GoodSNES 1 859/1 861.
-- **M4 v1** ✅ (2026-12-31, validation 6/16 ROMs puis campagne complète) :
-  `recompile` génère `bank_XX_N.c` + `dispatch.c` (table de hachage) +
-  manifeste FNV-1a, compilation GCC/Clang/MSVC en bibliothèque dynamique
-  (ABI v3), repli interpréteur pour WRAM/sauts indirects/opcodes non
-  compilés ; test d'intégration CI Linux/Windows sur ROM LoROM synthétique
-  (recompile → run, hashes identiques, mauvaise ROM rejetée, manifeste absent
-  rejeté) ; comparaison interpréteur vs recompilé : *Chrono Trigger*
-  1200/1200, *F-Zero* 600/600, *Aladdin*/*Zelda ALTTP*/*Ys III*/*FF IV*
-  300/300 frames identiques ; perf *F-Zero* 600f ~4,6 s vs ~4,9 s (~5,7 %),
-  *Chrono* ~1,4 % ; **passe UBSan** (`-fsanitize=undefined
-  -fno-sanitize-recover=all`) sur ROM synthétique et *F-Zero* 120 frames
-  (hashes identiques, zéro UB) ; smoke GUI SDL `dummy` avec backend
-  recompilé OK.
+- **M4** ✅ (2026-12-31) : `recompile` génère `bank_XX_N.c` + `dispatch.c`
+  (table de hachage) + manifeste FNV-1a, compilation GCC/Clang/MSVC en
+  bibliothèque dynamique (ABI v3), repli interpréteur pour WRAM/sauts
+  indirects/opcodes non compilés ; test d'intégration CI Linux/Windows
+  (MSVC) sur ROM LoROM synthétique (recompile → run, hashes identiques,
+  mauvaise ROM rejetée, manifeste absent rejeté) ; **campagne 16/16 ROMs
+  locales** : interpréteur = recompilé sur toutes les ROMs (Chrono 1200/1200,
+  F-Zero 600/600, 14 autres 300/300 hashes identiques, 0 divergence) ; audio
+  WAV interpréteur vs recompilé identique (MD5 *F-Zero* 300f) ; **passe
+  UBSan** (`-fsanitize=undefined -fno-sanitize-recover=all`) sur ROM
+  synthétique et *F-Zero* 120 frames (hashes identiques, zéro UB) ; smoke GUI
+  SDL `dummy` avec backend recompilé OK ; gain mesuré *Aladdin* ~12 %,
+  *Bahamut Lagoon* ~8 %, *F-Zero* ~3,5–5,7 %, RPG ~0–3 % (callbacks
+  bus/PPU/APU partagés et repli WRAM).

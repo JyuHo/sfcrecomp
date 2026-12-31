@@ -31,24 +31,23 @@
 | **M1** | 65816 + bus + cartouche + CLI headless | 3–5 sem. | CPU validé instruction par instruction contre la référence |
 | **M2** | PPU Rust + synchro + frontend SDL3 | 6–10 sem. | Premiers jeux du corpus jouables (image exacte, sans son) |
 | **M3** | APU (SPC700 + S-DSP), audio, entrées, sauvegardes | 4–8 sem. | Les 16 ROMs du corpus jouables de bout en bout ; oracle maison fiable — ✅ 2026-12-31 |
-| **M4** | Recompilateur 65816 → C11 v1 (hybride) | 6–10 sem. | Corpus identique interpréteur vs recompilé ; gain mesuré ; build MSVC |
+| **M4** | Recompilateur 65816 → C11 v1 (hybride) | 6–10 sem. | Corpus identique interpréteur vs recompilé ; gain mesuré ; build MSVC — ✅ 2026-12-31 |
 | **M5** | Outils, robustesse, confort | 8–12 sem. (continu) | Widescreen bsnes-hd/BSO, pipeline BPS/IPS + hashs, overrides par jeu, save states, debug, packaging |
 | **M6** | Extension ludothèque (mappings, coprocesseurs) | long terme | Matrice de compatibilité mesurée sur DAT |
 
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
 support au cas par cas.
 
-**Statut :** M0, M1, M2, M3 et **M4 v1 livrés (2026-12-31)** ; prochain
-jalon : **M5**. M3 apporte un S-DSP **audio PCM identique échantillon par
+**Statut :** M0, M1, M2, M3 et **M4 livrés (2026-12-31)** ; jalon suivant :
+**M5** (en cours). M3 apporte un S-DSP **audio PCM identique échantillon par
 échantillon à MesenCE sur les 16 ROMs locales (1 200 frames) et 17 ROMs
 synthétiques**, SRAM `.srm` persistante, horloge master/SPC, timers, ports et
 auto-joypad alignés, ExHiROM/ExLoROM, souris/multitap/SuperScope cœur +
 frontend SDL, checklist des 16 ROMs locales et ludothèque GoodSNES vérifiée
 (1 859/1 861 archives OK, 2 fichiers non-jeux <32 Ko rejetés proprement).
-M4 v1 ajoute la recompilation hybride 65816 → C11 (ABI v3, dispatch par table
-de hachage, repli interpréteur), validée sur 6 ROMs locales représentatives
-et par test CI synthétique Linux/Windows ; la campagne 16/16 et UBSan généré
-restent à compléter (voir M4).
+M4 ajoute la recompilation hybride 65816 → C11 (ABI v3, dispatch par table de
+hachage, repli interpréteur), validée sur **16/16 ROMs locales** et par test
+CI synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
 
 ---
 
@@ -228,7 +227,7 @@ bit-exact, sauvegardes `.srm` identiques à MesenCE), aucun crash, oracle
 maison fiable pour M4. Seule limite connue non bloquante : frame 1 transitoire
 de *Final Fantasy IV* et harnais de capture PCM audio non versionné.
 
-## M4 — Recompilateur 65816 → C11 v1 (6–10 semaines) — 🟡 v1 livrée le 2026-12-31
+## M4 — Recompilateur 65816 → C11 v1 (6–10 semaines) — ✅ terminé le 2026-12-31
 
 **Objectif :** le cœur du projet — générer du C natif pour le code 65816, avec
 repli interpréteur transparent.
@@ -255,7 +254,7 @@ repli interpréteur transparent.
 - Validation : pour chaque ROM du corpus, le chemin recompilé produit **les mêmes
   hashes frame/audio** que l'interpréteur ; comparaison de vitesse ; tests MSVC.
 
-**Livré au 2026-12-31 (v1 hybride) :**
+**Livré au 2026-12-31 :**
 - crate `sfcrecomp-recomp` : analyse CFG par racines reset/NMI/IRQ/BRK/COP,
   propagation des modes M/X/E, suivi de pile PHP/PLP pour les modes restaurés,
   scan borné des tables `JMP/JSR (abs,X)` avec plafond de nœuds ; génération
@@ -269,22 +268,26 @@ repli interpréteur transparent.
 - CLI `sfcrecomp recompile rom -o DIR` et `run --recompiled DIR` (headless +
   GUI), repli interpréteur transparent pour WRAM/sauts indirects/opcodes non
   compilés, rejet clair des ROM/manifestes incompatibles ;
-- validation : test d'intégration CI sur ROM LoROM synthétique (recompile →
-  exécution → hashes identiques → mauvaise ROM rejetée), hashes interpréteur =
-  recompilé sur *Chrono Trigger* 1200/1200 frames, *F-Zero* 600/600,
-  *Aladdin*/*Zelda ALTTP*/*Ys III*/*FF IV* 300/300 ; perf mesurée *F-Zero*
-  600 frames : ~4,6 s vs ~4,9 s (~5,7 %, cœur bus/PPU/APU partagé), *Chrono*
-  ~1,4 % (repli WRAM) ; compilation C ~29 s (*F-Zero*) à ~1 min 46 (*Chrono*,
-  4 jobs) ;
+- validation : test d'intégration CI Linux/Windows (MSVC) sur ROM LoROM
+  synthétique (recompile → exécution → hashes identiques → mauvaise ROM et
+  manifeste absent rejetés) ; **campagne 16/16 ROMs locales** : interpréteur =
+  recompilé sur toutes les ROMs (*Chrono Trigger* 1200/1200, *F-Zero* 600/600,
+  14 autres 300/300, 0 divergence) ; audio WAV interpréteur vs recompilé
+  identique (MD5 *F-Zero* 300 frames) ;
+- performance : *Aladdin* ~12 %, *Bahamut Lagoon* ~8 %, *F-Zero* ~3,5–5,7 %
+  (600 frames), RPG ~0–3 % (callbacks bus/PPU/APU partagés ~89 % du temps C,
+  repli WRAM ~8 % des instructions sur Chrono) ; compilation C ~6 s à ~2 min
+  selon la ROM (4 jobs, `SFCRECOMP_JOBS`) ;
 - passe UBSan du C généré : ROM synthétique + *F-Zero* 120 frames, 0 UB,
   hashes identiques ; smoke GUI SDL `dummy` avec `--recompiled` OK ;
-- limites v1 : couverture statique partielle (le repli interpréteur reste
-  majoritaire sur Chrono ~8 % des instructions) ; perf limitée par les
-  callbacks bus partagés (~89 % du temps C) et le rendu PPU/APU.
+- limites : couverture statique partielle (repli interpréteur obligatoire pour
+  WRAM/sauts indirects inconnus/opcodes non compilés) ; gain limité par le
+  cœur bus/PPU/APU partagé ; optimisation des blocs C et extension des
+  overrides laissées à M5.
 
-**Sortie M4 :** 🟡 v1 livrée — build Linux/GCC et CI Windows/MSVC en place via
-le test synthétique ; résultats identiques sur les 6 ROMs recompilées de
-validation ; gain mesuré documenté ; campagne 16/16 et UBSan à terminer.
+**Sortie M4 :** ✅ atteinte — les 16 ROMs locales tournent via le chemin
+recompilé avec des résultats identiques à l'interpréteur ; gain mesuré et
+documenté ; build Linux/GCC + Windows/MSVC validé en CI ; passe UBSan OK.
 
 ## M5 — Outils, robustesse, confort (8–12 semaines, puis continu)
 
