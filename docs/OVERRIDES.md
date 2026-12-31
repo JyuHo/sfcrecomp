@@ -122,11 +122,13 @@ Chaque règle produit un bloc encadré :
     majuscules, caractères non alphanumériques → `_`, ex. `spawn-test` →
     `SFCRECOMP_WS_SPAWN_TEST`).
 - **Marge horizontale** : `sfc_set_wide_margin(N)` (borné à 128) est exposé
-  par la bibliothèque ; le runtime lit `SFCRECOMP_WS_MARGIN` (entier
-  `0..=128`, défaut 0 ; valeur invalide → erreur explicite). Le branchement
-  automatique sur la géométrie de trame réelle du PPU (M5-A2) et sur le
-  réglage UI/BSO sera fait avec l'intégration UI-2/A2 ; d'ici là ce réglage
-  explicite sert aux tests et à l'auteur de profil.
+  par la bibliothèque. Par défaut le runtime la synchronise sur la géométrie
+  réelle de la trame PPU (`Ppu::frame_margin()`, M5-A2) : 0 en 4:3 strict,
+  `WidescreenConfig::margin()` quand le widescreen est actif (`--widescreen`,
+  aspect GUI, `.bso`). `SFCRECOMP_WS_MARGIN=N` (entier `0..=128`, valeur
+  invalide → erreur explicite) fige une marge d'auteur/de test et court-circuite
+  la synchronisation automatique ; sans cette variable, chaque changement de
+  marge PPU est répercuté dans le C avant le pas compilé suivant.
 
 ## API runtime exportée par la bibliothèque générée
 
@@ -140,15 +142,17 @@ Toujours présents (additif, ABI v3 inchangée) :
   `recompile_cart_with_overrides`, `discover_override_profile`.
 
 En mode `SFCRECOMP_RECOMP_STATS=1`, le runtime affiche le profil appliqué, le
-masque de fonctionnalités et la marge.
+masque de fonctionnalités et la marge (fixe par env ou synchronisée PPU).
 
 ## Limites et suite (M5-C)
 
-- Les ancres sont textuelles pour l'instant ; l'import de symboles WLA-DX
-  `.sym` et la cartographie symbole → bloc C viendront avec les outils
-  d'auteur M5-C1.
-- Le branchement automatique marge ↔ PPU/frame et l'édition graphique des
-  profils viendront avec M5-A2 et UI-2.
+- Les ancres sont textuelles pour l'instant ; l'import WLA-DX `.sym` et la
+  cartographie symbole → bloc C sont disponibles via `recompile --sym`
+  (`symbols.json`, voir [OUTILS-AUTEUR.md](OUTILS-AUTEUR.md)), mais les règles
+  ne référencent pas encore un symbole par son nom.
+- La marge des hooks est synchronisée sur `Ppu::frame_margin()` (A2) ; il
+  reste à intégrer l'édition graphique des profils, les gates de scène et les
+  réglages par jeu dans l'UI (UI-2).
 - Les hooks sont du C local de confiance : un profil commercial n'est pas
   versionné dans le dépôt (règle zéro ROM/patch/hash tiers non licencié) ; on
   versionne le framework, les tests synthétiques et la documentation des

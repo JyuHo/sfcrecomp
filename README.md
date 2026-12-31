@@ -84,10 +84,12 @@ docs/ROADMAP.md          Jalons M0–M6, critères de sortie, risques
 docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
 docs/UI.md               Interface graphique option A (bibliothèque SDL3, UI-1)
 docs/OVERRIDES.md        Framework d'overrides/hooks par profil sur le C généré (M5-C2)
+docs/OUTILS-AUTEUR.md    Symboles WLA-DX, trace PPU par frame, captures/diffs (M5-C1)
 docs/adr/                Décisions d'architecture (ADR 0001–0005)
 scripts/fetch-test-roms.sh   Télécharge les ROMs de test libres (tests/roms/, ignoré)
 tools/run-mesen-harness.sh   Harnais de hashes de frames via Mesen2 headless
 tools/compare-audio.py       Comparaison PCM16 échantillon par échantillon
+tools/frame-diff.py          Diff RGB24 de captures frame par frame
 ```
 
 ## Démarrage
@@ -120,6 +122,11 @@ cargo run --release -p sfcrecomp-cli -- run --port1 mouse --port2 superscope rom
 # Recompilation hybride M4 puis exécution via le backend recompilé
 cargo run --release -p sfcrecomp-cli -- recompile rom.sfc -o build/game
 cargo run --release -p sfcrecomp-cli -- run --recompiled build/game rom.sfc
+
+# Outils d'auteur : symboles WLA-DX, trace PPU JSONL, captures RGB24 par frame
+cargo run --release -p sfcrecomp-cli -- recompile --sym jeu.sym rom.sfc -o build/game
+cargo run --release -p sfcrecomp-cli -- run --headless --frames 120 \
+  --trace-ppu trace.jsonl --dump-frames captures/a rom.sfc
 
 # Overrides/hooks par profil JSON (ou découvert : <rom>.overrides.json)
 cargo run --release -p sfcrecomp-cli -- recompile --overrides profil.json rom.sfc -o build/game

@@ -125,19 +125,22 @@ fn override_flags_from_env(features: &[String]) -> u32 {
     mask
 }
 
-fn wide_margin_from_env() -> Result<u32, String> {
+fn wide_margin_from_env() -> Result<Option<u32>, String> {
     match std::env::var(ENV_WIDE_MARGIN) {
         Ok(v) => {
             let trimmed = v.trim();
             if trimmed.is_empty() {
-                return Ok(0);
+                return Ok(Some(0));
             }
             let parsed = trimmed.parse::<u32>().map_err(|_| {
                 format!("{ENV_WIDE_MARGIN} invalide `{trimmed}` (entier 0..=128 attendu)")
             })?;
-            Ok(parsed.min(crate::overrides::MAX_WIDE_MARGIN))
+            Ok(Some(parsed.min(crate::overrides::MAX_WIDE_MARGIN)))
         }
-        Err(_) => Ok(0),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(format!("{ENV_WIDE_MARGIN} invalide (encodage non UTF-8)"))
+        }
     }
 }
 
@@ -153,6 +156,9 @@ pub struct RecompiledProgram {
     hit_modes: [u64; 8],
     miss_modes: [u64; 8],
     bank_modes: [u8; 256],
+    set_margin: Option<SetMarginFn>,
+    margin_fixed: bool,
+    margin_current: u32,
 }
 
 impl RecompiledProgram {
@@ -227,18 +233,25 @@ impl RecompiledProgram {
         if let Some(set_flags) = set_flags {
             unsafe { set_flags(flags) };
         }
-        let margin = wide_margin_from_env()?;
+        let env_margin = wide_margin_from_env()?;
+        let margin_fixed = env_margin.is_some();
+        let margin = env_margin.unwrap_or(0);
         if let Some(set_margin) = set_margin {
             unsafe { set_margin(margin) };
         }
         if std::env::var_os("SFCRECOMP_RECOMP_STATS").is_some() {
             if let Some(ov) = &manifest.overrides {
                 eprintln!(
-                    "sfcrecomp: overrides: profil={} regles={} flags=0x{:08X} marge={}",
+                    "sfcrecomp: overrides: profil={} regles={} flags=0x{:08X} marge={}{}",
                     ov.profile_id,
                     ov.rules.len(),
                     flags,
-                    margin
+                    margin,
+                    if margin_fixed {
+                        " (fixe par env)"
+                    } else {
+                        " (synchronisée sur frame_margin PPU)"
+                    }
                 );
             } else if margin != 0 {
                 eprintln!("sfcrecomp: overrides: marge={margin} (aucun profil)");
@@ -260,6 +273,9 @@ impl RecompiledProgram {
             hit_modes: [0; 8],
             miss_modes: [0; 8],
             bank_modes,
+            set_margin,
+            margin_fixed,
+            margin_current: margin,
         })
     }
 
@@ -270,6 +286,17 @@ impl RecompiledProgram {
 
 impl RecompiledBackend for RecompiledProgram {
     fn try_step(&mut self, cpu: &mut Cpu, bus: &mut Bus) -> Option<u32> {
+        // Marge réelle de la trame PPU courante (0 en 4:3 strict) transmise
+        // aux hooks C ; `SFCRECOMP_WS_MARGIN` fixe une valeur d'auteur.
+        if !self.margin_fixed {
+            let m = (bus.ppu.frame_margin() as u32).min(crate::overrides::MAX_WIDE_MARGIN);
+            if m != self.margin_current {
+                if let Some(set_margin) = self.set_margin {
+                    unsafe { set_margin(m) };
+                }
+                self.margin_current = m;
+            }
+        }
         let pc24 = ((cpu.state.pbr as u32) << 16) | cpu.state.pc as u32;
         let m16 = cpu.state.p & FLAG_M == 0;
         let x16 = cpu.state.p & FLAG_X == 0;

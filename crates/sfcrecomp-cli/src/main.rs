@@ -44,6 +44,15 @@ enum Command {
         /// Écrit la sortie audio S-DSP en WAV PCM16 stéréo 32 040 Hz.
         #[arg(long)]
         dump_audio: Option<PathBuf>,
+        /// Trace JSON Lines par frame de l'état PPU (BGMODE/BGSC/HOFS/VOFS/
+        /// OAM/HDMAEN, dimensions, hash OAM) pour diagnostiquer scènes et
+        /// hooks widescreen.
+        #[arg(long)]
+        trace_ppu: Option<PathBuf>,
+        /// Écrit chaque frame en RGB24 brut dans ce répertoire
+        /// (`frame_000001.rgb`, …) pour captures/diffs image par image.
+        #[arg(long)]
+        dump_frames: Option<PathBuf>,
         /// Périphérique du port manette 1 (défaut : standard).
         #[arg(long, value_enum, default_value = "standard")]
         port1: PortDeviceArg,
@@ -92,6 +101,10 @@ enum Command {
         /// Ignore le profil d'overrides découvert automatiquement.
         #[arg(long, conflicts_with = "overrides")]
         no_overrides: bool,
+        /// Fichier de symboles WLA-DX `.sym` à cartographier vers les blocs C
+        /// générés (`symbols.json` dans le répertoire de sortie).
+        #[arg(long)]
+        sym: Option<PathBuf>,
     },
     /// Interface graphique : bibliothèque de ROMs, réglages et lancement de jeux
     /// (UI maison SDL3 ; option A).
@@ -154,6 +167,8 @@ fn main() -> ExitCode {
             hash_frames,
             dump_frame,
             dump_audio,
+            trace_ppu,
+            dump_frames,
             port1,
             port2,
             recompiled,
@@ -169,6 +184,8 @@ fn main() -> ExitCode {
                     hash_frames,
                     dump_frame.as_deref(),
                     dump_audio.as_deref(),
+                    trace_ppu.as_deref(),
+                    dump_frames.as_deref(),
                     port1,
                     port2,
                     recompiled.as_deref(),
@@ -177,9 +194,14 @@ fn main() -> ExitCode {
                     patch.as_deref(),
                     no_patch,
                 )
-            } else if hash_frames || dump_frame.is_some() || dump_audio.is_some() {
+            } else if hash_frames
+                || dump_frame.is_some()
+                || dump_audio.is_some()
+                || trace_ppu.is_some()
+                || dump_frames.is_some()
+            {
                 Err(
-                    "--hash-frames, --dump-frame et --dump-audio nécessitent --headless"
+                    "--hash-frames, --dump-frame, --dump-audio, --trace-ppu et --dump-frames nécessitent --headless"
                         .to_string(),
                 )
             } else {
@@ -209,6 +231,7 @@ fn main() -> ExitCode {
             no_patch,
             overrides,
             no_overrides,
+            sym,
         } => {
             let result = (|| -> Result<(), String> {
                 let (cart, patch_info) =
@@ -226,6 +249,10 @@ fn main() -> ExitCode {
                     Some(path)
                 } else {
                     sfcrecomp_recomp::discover_override_profile(&rom)
+                };
+                let sym_table = match &sym {
+                    Some(sym_path) => Some(sfcrecomp_recomp::SymbolTable::load(sym_path)?),
+                    None => None,
                 };
                 let report = sfcrecomp_recomp::recompile_cart_with_overrides(
                     &cart,
@@ -255,6 +282,20 @@ fn main() -> ExitCode {
                     report.library_path.display(),
                     report.compiler
                 );
+                if let Some(table) = &sym_table {
+                    let mapping = table.map_to_manifest(&report.manifest);
+                    let json = serde_json::to_string_pretty(&mapping)
+                        .map_err(|e| format!("sérialisation symbols.json : {e}"))?;
+                    let mapping_path = report.output_dir.join("symbols.json");
+                    std::fs::write(&mapping_path, json)
+                        .map_err(|e| format!("écriture {} : {e}", mapping_path.display()))?;
+                    println!(
+                        "Symboles : {} ({} mappés) → {}",
+                        mapping.symbol_count,
+                        mapping.mapped_count,
+                        mapping_path.display()
+                    );
+                }
                 Ok(())
             })();
             match result {
@@ -572,6 +613,8 @@ fn run_headless(
     hash_frames: bool,
     dump_frame: Option<&std::path::Path>,
     dump_audio: Option<&std::path::Path>,
+    trace_ppu: Option<&std::path::Path>,
+    dump_frames: Option<&std::path::Path>,
     port1: PortDeviceArg,
     port2: PortDeviceArg,
     recompiled: Option<&std::path::Path>,
@@ -638,12 +681,47 @@ fn run_headless(
     let target = frames as u64;
     let capture_audio = dump_audio.is_some();
     let mut audio_samples: Vec<i16> = Vec::new();
-    let mut last_audio_frame = snes.bus.frames;
+    let mut last_frame = snes.bus.frames;
+    let mut trace_out = match trace_ppu {
+        Some(path) => {
+            let file = std::fs::File::create(path)
+                .map_err(|e| format!("création {}: {e}", path.display()))?;
+            Some(std::io::BufWriter::new(file))
+        }
+        None => None,
+    };
+    if let Some(dir) = dump_frames {
+        std::fs::create_dir_all(dir).map_err(|e| format!("création {}: {e}", dir.display()))?;
+    }
+    let mut dumped_frames = 0u64;
     while snes.bus.frames < target {
         snes.step();
-        if capture_audio && snes.bus.frames != last_audio_frame {
-            last_audio_frame = snes.bus.frames;
-            snes.drain_audio(&mut audio_samples);
+        if snes.bus.frames != last_frame {
+            last_frame = snes.bus.frames;
+            if capture_audio {
+                snes.drain_audio(&mut audio_samples);
+            }
+            if let Some(writer) = trace_out.as_mut() {
+                use std::io::Write as _;
+                let line = ppu_trace_json(last_frame, &snes);
+                writeln!(writer, "{line}").map_err(|e| format!("écriture trace PPU: {e}"))?;
+            }
+            if let Some(dir) = dump_frames {
+                let (w, h) = snes.frame_dimensions();
+                let rgb = snes.frame_rgb();
+                if rgb.len() != w * h * 3 {
+                    return Err(format!(
+                        "frame RGB inattendue : {} octets pour {}×{}",
+                        rgb.len(),
+                        w,
+                        h
+                    ));
+                }
+                let path = dir.join(format!("frame_{:06}.rgb", last_frame));
+                std::fs::write(&path, rgb)
+                    .map_err(|e| format!("écriture {}: {e}", path.display()))?;
+                dumped_frames += 1;
+            }
         }
         if snes.cpu.halt == sfcrecomp_core::cpu::HaltState::Stopped {
             break;
@@ -651,6 +729,19 @@ fn run_headless(
     }
     if capture_audio {
         snes.drain_audio(&mut audio_samples);
+    }
+    if let Some(mut writer) = trace_out {
+        use std::io::Write as _;
+        writer
+            .flush()
+            .map_err(|e| format!("flush trace PPU: {e}"))?;
+    }
+    if let Some(dir) = dump_frames {
+        let (w, h) = snes.frame_dimensions();
+        println!(
+            "Frames écrites : {dumped_frames} fichier(s) RGB24 {w}×{h} dans {}",
+            dir.display()
+        );
     }
     let hashes = snes.bus.frame_hashes.clone();
     let emitted = (target as usize).min(hashes.len());
@@ -721,6 +812,53 @@ fn run_headless(
     Ok(())
 }
 
+/// Trace JSON d'une frame PPU terminée (une ligne JSON Lines).
+fn ppu_trace_json(frame: u64, snes: &Snes) -> String {
+    use std::fmt::Write as _;
+    let ppu = &snes.bus.ppu;
+    let (width, height) = snes.frame_dimensions();
+    let mut out = String::new();
+    let _ = write!(
+        out,
+        "{{\"frame\":{frame},\"width\":{width},\"height\":{height},\"bgmode\":{},\"bgsc\":[{},{},{},{}],\"hofs\":[{},{},{},{}],\"vofs\":[{},{},{},{}],\"mosaic\":{},\"inidisp\":{},\"tm\":{},\"ts\":{},\"setini\":{},\"hdmaen\":{},\"oam_hash\":\"{:016x}\",\"oam\":[",
+        ppu.bgmode,
+        ppu.bgsc[0],
+        ppu.bgsc[1],
+        ppu.bgsc[2],
+        ppu.bgsc[3],
+        ppu.bg_hofs[0],
+        ppu.bg_hofs[1],
+        ppu.bg_hofs[2],
+        ppu.bg_hofs[3],
+        ppu.bg_vofs[0],
+        ppu.bg_vofs[1],
+        ppu.bg_vofs[2],
+        ppu.bg_vofs[3],
+        ppu.mosaic,
+        ppu.inidisp,
+        ppu.tm,
+        ppu.ts,
+        ppu.setini,
+        snes.bus.hdma_enable,
+        sfcrecomp_recomp::codegen::fnv1a64(&ppu.oam),
+    );
+    for idx in 0..128usize {
+        if idx > 0 {
+            out.push(',');
+        }
+        let x_low = ppu.oam[idx * 4];
+        let y = ppu.oam[idx * 4 + 1];
+        let tile = ppu.oam[idx * 4 + 2];
+        let attr = ppu.oam[idx * 4 + 3];
+        let high = ppu.oam[0x200 + (idx >> 2)];
+        let x_high = (high >> ((idx & 3) * 2)) & 1;
+        let x9 = u16::from(x_low) | (u16::from(x_high) << 8);
+        let _ = write!(out, "[{x9},{y},{tile},{attr}]");
+    }
+    out.push_str("]}");
+    out
+}
+
 fn not_yet_implemented(command: &str, milestone: &str, details: &str) -> ExitCode {
     eprintln!(
         "sfcrecomp: la commande `{command}` n'est pas encore implémentée (jalon {milestone}).\n\
@@ -759,6 +897,8 @@ mod tests {
                 hash_frames,
                 dump_frame,
                 dump_audio,
+                trace_ppu,
+                dump_frames,
                 port1,
                 port2,
                 recompiled,
@@ -773,6 +913,8 @@ mod tests {
                 assert!(!hash_frames);
                 assert!(dump_frame.is_none());
                 assert!(dump_audio.is_none());
+                assert!(trace_ppu.is_none());
+                assert!(dump_frames.is_none());
                 assert_eq!(port1, PortDeviceArg::Standard);
                 assert_eq!(port2, PortDeviceArg::Standard);
                 assert!(recompiled.is_none());
@@ -807,6 +949,7 @@ mod tests {
                 no_patch,
                 overrides,
                 no_overrides,
+                sym,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert_eq!(output, PathBuf::from("out"));
@@ -814,6 +957,7 @@ mod tests {
                 assert!(!no_patch);
                 assert!(overrides.is_none());
                 assert!(!no_overrides);
+                assert!(sym.is_none());
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }

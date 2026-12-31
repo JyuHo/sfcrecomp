@@ -468,6 +468,15 @@ local lié à `MesenCore.so`.
   identique à MesenCE, entrées complètes (dont souris/multitap/SuperScope
   cœur + frontend SDL), horloge/timers/ports alignés, ExHiROM/ExLoROM,
   checklist des 16 ROMs (vidéo/audio/sauvegarde) et GoodSNES 1 859/1 861.
+- **M5-C1 (outils d'auteur, partiel, 2026-12-31)** : import WLA-DX `.sym`
+  (`recompile --sym`, `symbols.json` : blocs exacts par mode + bloc englobant
+  heuristique, erreurs de format explicites) ; trace PPU JSON Lines par frame
+  (`run --headless --trace-ppu` : BGMODE/BGSC/HOFS/VOFS/OAM 9 bits/hash OAM/
+  HDMAEN/dimensions) ; captures RGB24 par frame (`--dump-frames`) et
+  `tools/frame-diff.py` (stdlib) ; tests unitaires symboles + test CLI
+  synthétique (trace 3 frames, 3 captures 256×239×3, mapping Reset/Mid,
+  `.sym` malformé rejeté). Recherche automatique de variables caméra et gates
+  de scène restent à faire (`docs/OUTILS-AUTEUR.md`).
 - **M5-C2 (overrides/hooks, 2026-12-31)** : profil JSON déclaratif lié à la
   ROM (FNV-1a 64, taille/SHA-256 optionnels), au format, au codegen et à
   l'ABI ; règles `insert_before`/`insert_after`/`replace` ancrées sur le C

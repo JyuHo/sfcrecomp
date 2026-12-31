@@ -1,0 +1,148 @@
+# Outils d'auteur (M5-C1, partiel)
+
+*Capturer, tracer et diagnostiquer une scène sans debugger externe — 2026-12-31.*
+
+Ce document décrit les outils livrés avec M5-C1 pour préparer un profil
+d'overrides (M5-C2, voir [OVERRIDES.md](OVERRIDES.md)) : import de symboles
+WLA-DX, cartographie vers le C généré, trace PPU par frame et captures/diffs
+RGB24. La recherche automatique de variables caméra et les gates de scène
+intégrés restent à faire (voir limites).
+
+## 1. Symboles WLA-DX `.sym`
+
+```sh
+sfcrecomp recompile --sym jeu.sym rom.sfc -o build/jeu
+```
+
+Le fichier `.sym` est lu avant la compilation (une erreur de format échoue
+immédiatement). Sections reconnues : `[labels]` et `[symbols]` au format
+WLA-DX `BB:AAAA nom` (banque et adresse hexadécimales, commentaires `;`
+ignorés, espaces autour tolérés). Les autres sections (`[definitions]`,
+`[equates]`, `[source-files]`, `[addr-to-line-mapping]`, …) sont ignorées.
+Une ligne malformée dans `[labels]`/`[symbols]`, un fichier sans ces sections
+ou sans symbole est refusé avec le numéro de ligne.
+
+Le projet généré contient alors `symbols.json` :
+
+```json
+{
+  "format_version": 1,
+  "rom_fnv1a64": "…",
+  "symbol_count": 2,
+  "mapped_count": 2,
+  "symbols": [
+    {
+      "bank": 0, "addr": "8000", "pc24": "008000",
+      "name": "Reset", "kind": "label",
+      "blocks": [
+        { "function": "sfc_blk_00_8000_1", "source": "bank_00_0.c", "mode": 1 }
+      ],
+      "containing": null
+    },
+    {
+      "bank": 0, "addr": "8001", "pc24": "008001",
+      "name": "Mid", "kind": "label",
+      "blocks": [],
+      "containing": { "function": "sfc_blk_00_8000_1", "source": "bank_00_0.c", "mode": 1 }
+    }
+  ]
+}
+```
+
+- `blocks` liste les blocs dont le point d'entrée est exactement l'adresse du
+  symbole (un par mode M/X/E compilé) — c'est le cas des étiquettes de code
+  ciblées par un saut/appel, qui sont des leaders de bloc.
+- `containing` donne, à défaut, le bloc précédent le plus proche dans la même
+  banque (étiquette interne ou donnée dans un bloc) ; c'est une heuristique
+  sans taille de bloc, pas une garantie de découpage instruction par
+  instruction.
+- Les symboles de WRAM (`7E:xxxx`, `7F:xxxx`) figurent dans `symbols.json`
+  avec `blocks: []` et `containing: null` ; ils servent d'aide-mémoire pour
+  les variables (caméra, mode de scène).
+- Le fichier sert à retrouver le fichier C et le commentaire d'instruction
+  (`/* 008021: 29 And Imm */`) à utiliser comme ancre dans un profil
+  d'overrides. Les ancres par nom de symbole directement dans les règles ne
+  sont pas encore branchées.
+
+## 2. Trace PPU par frame
+
+```sh
+sfcrecomp run --headless --frames 300 --trace-ppu trace.jsonl rom.sfc
+```
+
+Une ligne JSON par frame terminée (échantillonnage à la frontière de frame,
+après la trame) :
+
+| Champ | Contenu |
+|---|---|
+| `frame` | numéro de frame (1…) |
+| `width`, `height` | dimensions du framebuffer (256×239 natif, 512×478 hi-res, largeur étendue en widescreen) |
+| `bgmode` | `$2105` (mode BG + bits taille/mosaïque) |
+| `bgsc` | 4 valeurs `$210B/$210C` (taille de tilemap BG1–4) |
+| `hofs`, `vofs` | décalages horizontaux/verticaux BG1–4 (`$210D–$2114`) |
+| `mosaic` | `$2106` |
+| `inidisp`, `tm`, `ts`, `setini` | registres PPU correspondants |
+| `hdmaen` | `$420C` courant |
+| `oam_hash` | FNV-1a 64 des 544 octets OAM (comparaison rapide) |
+| `oam` | 128 entrées `[x9, y, tile, attr]` ; `x9` = X sur 9 bits reconstruit avec la table haute OAM (0–511, convention SNES ; 384–511 = négatif) |
+
+La trace est un état **par frame** (pas par scanline) : elle suffit à
+identifier mode BG, tilemaps, scrolls, OAM et HDMA d'une scène ou à diffuser
+deux exécutions (interpréteur vs recompilé) ; les effets split-screen
+intra-ligne ne sont pas échantillonnés.
+
+## 3. Captures et diffs frame par frame
+
+```sh
+# Une frame RGB24 (dernière) ou toutes les frames dans un répertoire
+sfcrecomp run --headless --frames 120 --dump-frame frame.rgb rom.sfc
+sfcrecomp run --headless --frames 120 --dump-frames captures/a rom.sfc
+
+# Hashes déterministes (même format que le harnais Mesen2)
+sfcrecomp run --headless --frames 120 --hash-frames rom.sfc
+
+# Diff de deux captures (fichiers ou répertoires de frame_*.rgb)
+tools/frame-diff.py --width 256 --height 239 captures/a captures/b
+```
+
+`--dump-frames DIR` écrit `frame_000001.rgb`, `frame_000002.rgb`, … en RGB24
+brut (largeur × hauteur × 3 octets, dimensions rappelées par `--trace-ppu` ou
+la sortie finale). `tools/frame-diff.py` (stdlib uniquement) compare deux
+fichiers ou répertoires, affiche par frame le nombre de pixels différents, la
+différence maximale par canal et la boîte englobante des différences, puis
+renvoie 0 si tout est identique et 1 sinon. Pour un diff 4:3 strict, comparer
+l'interpréteur et le recompilé avec la même configuration et `marge=0`.
+
+## 4. Workflow conseillé pour un profil widescreen
+
+1. Capturer la référence 4:3 (`--dump-frames`, `--hash-frames`) et une trace
+   PPU d'une scène ; noter les `bgmode`/`bgsc`/`hofs`/`oam` de la scène.
+2. Recompiler avec `--sym` pour obtenir `symbols.json` et repérer les blocs C
+   (`bank_XX_N.c`, fonction `sfc_blk_...`) des routines de cull, spawn, OAM,
+   caméra, HUD et fenêtres.
+3. Écrire les règles du profil JSON (ancres exactes sur le commentaire
+   d'instruction + ligne d'appel ; `replace` pour conserver le natif dans le
+   `else`), déclarer une fonctionnalité par famille de hooks (P14) et utiliser
+   `sfc_ws_extra()` pour que `marge=0` reste bit-identique (P16).
+4. Recompiler avec le profil, vérifier :
+   - `SFCRECOMP_WS_MARGIN=0` → hashes identiques à la référence interpréteur ;
+   - `SFCRECOMP_WS_MARGIN=48` → différence attendue sur la scène ;
+   - `SFCRECOMP_WS_<FEATURE>=0` → retour au comportement natif ;
+   - `--trace-ppu` / `--dump-frames` avant/après pour vérifier OAM et image
+     dans les marges (sprites 9 bits, HUD, pas de rebouclage).
+
+## 5. Limites actuelles
+
+- **Recherche automatique de variables caméra** : pas encore d'outil dédié
+  (il faudrait enregistrer les deltas WRAM par frame et les corréler aux
+  `hofs`/`vofs` du PPU, avec un script d'entrées pour déplacer la caméra).
+  En attendant : repérer les variables par symboles WRAM `.sym` et
+  expérimentation dans les hooks.
+- **Gates de scène** : pas de format de gate intégré au runtime. Un hook peut
+  utiliser l'état CPU (`cpu->…`), la marge (`sfc_ws_extra()`) et les bits
+  `sfc_override_feature()` ; **ne pas appeler `rt->read8` dans un hook** pour
+  lire la WRAM : le callback runtime consomme un cycle bus et synchronise
+  PPU/APU, ce qui fausserait le timing et la simulation (P16). Une lecture
+  WRAM sans effet de bord nécessitera une extension d'API dédiée.
+- La trace PPU est par frame, pas par scanline/HDMA ; l'extension par ligne
+  pourra s'ajouter sans casser le format JSONL (champs supplémentaires).

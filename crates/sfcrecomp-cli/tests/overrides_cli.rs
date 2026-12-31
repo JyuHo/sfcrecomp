@@ -289,6 +289,84 @@ fn profile_hooks_margin_zero_kill_switches_and_errors() {
         String::from_utf8_lossy(&bad_env.stderr)
     );
 
+    // Synchronisation automatique sur la géométrie PPU (M5-A2) : sans
+    // SFCRECOMP_WS_MARGIN, --widescreen active la marge 48 dans les hooks.
+    let interp_wide = run_cli(
+        &[
+            "run",
+            "--headless",
+            "--frames",
+            "4",
+            "--hash-frames",
+            "--widescreen",
+            rom_str,
+        ],
+        &[],
+    );
+    assert!(
+        interp_wide.status.success(),
+        "interpréteur wide : {}",
+        String::from_utf8_lossy(&interp_wide.stderr)
+    );
+    let wide_ref = hash_lines(&interp_wide);
+    assert_ne!(wide_ref, base, "--widescreen doit élargir la frame");
+    let recomp_wide = run_cli(
+        &[
+            "run",
+            "--headless",
+            "--frames",
+            "4",
+            "--hash-frames",
+            "--widescreen",
+            "--recompiled",
+            proj_str,
+            rom_str,
+        ],
+        &[],
+    );
+    assert!(recomp_wide.status.success());
+    assert_ne!(
+        hash_lines(&recomp_wide),
+        wide_ref,
+        "le hook doit voir la marge 48 synchronisée sur le PPU"
+    );
+    let recomp_wide_killed = run_cli(
+        &[
+            "run",
+            "--headless",
+            "--frames",
+            "4",
+            "--hash-frames",
+            "--widescreen",
+            "--recompiled",
+            proj_str,
+            rom_str,
+        ],
+        &[("SFCRECOMP_WS_CULL", "0")],
+    );
+    assert!(recomp_wide_killed.status.success());
+    assert_eq!(
+        hash_lines(&recomp_wide_killed),
+        wide_ref,
+        "kill-switch doit rendre le rendu wide identique à l'interpréteur"
+    );
+    // Sans --widescreen et sans marge forcée : marge PPU 0 → natif.
+    let recomp_auto_4_3 = run_cli(
+        &[
+            "run",
+            "--headless",
+            "--frames",
+            "4",
+            "--hash-frames",
+            "--recompiled",
+            proj_str,
+            rom_str,
+        ],
+        &[],
+    );
+    assert!(recomp_auto_4_3.status.success());
+    assert_eq!(hash_lines(&recomp_auto_4_3), base);
+
     // --no-overrides : projet vanilla, le hook n'existe pas.
     let project_vanilla = dir.join("project_vanilla");
     let vanilla = run_cli(

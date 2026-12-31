@@ -325,14 +325,20 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 
 ### M5-C — Outils d'auteur + overrides/hooks par jeu (P1–P2, ~12–20 j + profils)
 
+> **M5-C1 partiel (2026-12-31)** : import de symboles WLA-DX `.sym` et
+> cartographie vers les blocs C (`symbols.json`), trace PPU JSONL par frame
+> (`--trace-ppu`), captures RGB24 par frame (`--dump-frames`) et
+> `tools/frame-diff.py` (`docs/OUTILS-AUTEUR.md`) ; recherche automatique de
+> variables caméra et gates de scène restent à faire.
+>
 > **M5-C2 livré (2026-12-31)** : framework d'overrides/hooks déclaratif
 > (`overrides.rs`, `docs/OVERRIDES.md`) — profil JSON par hash ROM/versions
 > codegen/ABI, règles `insert_before`/`insert_after`/`replace` ancrées sur le
 > C généré, marqueurs idempotents, fail-loud transactionnel, kill-switches
 > runtime par fonctionnalité, marge 0 = 4:3 bit-identique, tests synthétiques
-> CI Linux/Windows. C1 (outils d'auteur), C3–C5 (profils/checklist/shadow
-> tilemap) restent à faire ; le branchement de la marge sur la géométrie PPU
-> A2/UI-2 suivra A2.
+> CI Linux/Windows ; marge des hooks synchronisée sur `Ppu::frame_margin()`
+> (M5-A2, `SFCRECOMP_WS_MARGIN` pour figer). C1 (recherche caméra/gates),
+> C3–C5 (profils/checklist/shadow tilemap) restent à faire.
 
 | ID | Tâche | Prio | Effort | Critère de sortie |
 |----|-------|------|--------|-------------------|
