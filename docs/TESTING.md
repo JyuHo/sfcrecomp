@@ -281,27 +281,44 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   SuperScope, préservation de configuration au reset), en-tête WAV 32 040 Hz,
   CLI `--port1/--port2`, mapping pointeur→framebuffer hi-res/standard et
   letterboxé, sérialisation des réglages vidéo.
-- **Widescreen PPU générique (16:9 actif)** : le mode d'aspect `16:9 ACTIF`
-  active `Ppu::set_widescreen(true)` (CLI headless : `--widescreen`). Sortie
-  **352×224** en basse résolution (48 colonnes ajoutées de chaque côté,
-  référence SNESLab/bsnes-hd) et **704×448** en hi-res/entrelacé, avec
-  recadrage sur les lignes actives (224, ou 239 si overscan). Les BG sont
-  échantillonnées hors pipeline de fetch dans les marges. Politique
-  conservatrice (défaut bsnes-hd « Widescreen: Mode 7 ») : seules les scènes
-  **Mode 7** sont étendues ; les tilemaps BG des autres modes (colonnes non
-  initialisées/rebouclages constatés sur Chrono Trigger) sont laissées au
-  PPU natif et les marges affichent le fond/backdrop. Les helpers
-  d'échantillonnage direct BG (modes 0–4/5–6, tilemaps 64 tuiles, bornes de
-  carte) restent testés unitairement pour de futurs réglages/patchs par jeu.
-  Fenêtres/color math évaluées au centre 128 comme `ignore window: outside`
-  de bsnes-hd. Les sprites restent strictement dans la zone native 256 px :
-  aucun patch de caméra/apparition n'est appliqué.
-  Le mode natif reste inchangé (256×239 / 512×478, hashes M3 identiques) ;
-  tests unitaires : dimensions natives/wide/hi-res/overscan, parité des
-  échantillonneurs BG basse et haute résolution avec le pipeline natif,
-  rendu des marges ; validation manuelle : *F-Zero* (Mode 7, 352×224, coeur
-  256×224 identique au natif, marges actives) et *Chrono Trigger*
-  (zone centrale identique au natif), smoke GUI SDL `dummy` OK.
+- **Widescreen PPU générique (16:9 actif, M5-A1/A3/A4)** : le mode d'aspect
+  `16:9 ACTIF` active `Ppu::set_widescreen(true)` (CLI headless :
+  `--widescreen`) et un fichier `<rom>.bso` (ou `--bso`) charge une
+  `WidescreenConfig` par ROM. Sortie **352×224** en basse résolution
+  (48 colonnes ajoutées de chaque côté, référence SNESLab/bsnes-hd) et
+  **704×448** en hi-res/entrelacé, avec recadrage sur les lignes actives
+  (224, ou 239 si overscan). Les BG des marges sont échantillonnés hors
+  pipeline de fetch (helpers directs testés en parité avec le pipeline natif
+  pour modes 0–4/5–6, tuiles 8×8/16×16, tilemaps 32/64 tuiles et bornes de
+  carte). Politique par défaut (bsnes-hd « Widescreen: Mode 7 ») : seules
+  les scènes **Mode 7** sont étendues, `bg[]` y est ignoré ; en mode `w1`
+  (toutes scènes), chaque couche BG 0–6 suit sa politique `bg[layer]` :
+  `off`, `on`, `autoHor`/`autoHorVer` (coupé si tuiles 8×8 et scroll nul),
+  `crop`/`cropAuto` (8 px extrêmes masqués, noirs retirés + suite amorcée à
+  gauche), `disable` (couche masquée), `beforeLine`/`afterLine` (seuils de
+  ligne), avec rebouclage 32 tuiles seulement si l'extension est demandée et
+  fallback backdrop sinon ; les politiques ne s'appliquent qu'en trame
+  élargie (4:3 natif strictement inchangé).
+  **Sprites dans les marges (M5-A3)** : buffers étendus à la zone visible
+  max `[-128, 384)` (marge max 128 pour A2) ; OAM X 9 bits décodé en anneau
+  widescreen (0–383 positifs, 384–511 → −128…−1) en trame élargie, décodage
+  signé historique (dont cas −256) conservé en 4:3 natif ; `s=0` safe
+  (sprite intersectant la zone native, pixels débordant dans les marges),
+  `s=1` unsafe (tout sprite de la zone visible étendue), `s=2` clip (bords
+  natifs 256) ; priorité OAM, palette, color math OBJ, hi-res modes 5/6 et
+  limite 32 sprites/scanline respectées (pas d'extension du budget pour
+  l'instant). Fenêtres/color math évaluées au centre 128 comme
+  `ignore window: outside` de bsnes-hd (A5 à venir).
+  Le mode natif reste inchangé (256×239 / 512×478, hashes 4:3 identiques
+  avant/après sur *F-Zero*, *Zelda ALTTP*, *Aladdin*, 120 frames) ; tests
+  unitaires : dimensions natives/wide/hi-res/overscan, parité des
+  échantillonneurs BG, mapping OAM X 9 bits, sprites safe/unsafe/clip +
+  chevauchement, priorité/palette/color math/hi-res/limite 32, politiques
+  BG par mode/couche/ligne/crop/disable et non-application en 4:3 ; validation
+  manuelle : *F-Zero* (Mode 7, 352×224, coeur 256×224 identique au natif,
+  marges actives, sprites unsafe en marge à 1500 frames), *Zelda ALTTP* et
+  *Aladdin* (`w1`+`b1` étend les BG, `auto` coupe les écrans fixes), smoke
+  GUI SDL `dummy` OK.
 - **Overlay vidéo SDL3** : canvas **16:9 progressif**, cible interne ARGB8888
   `720P`/`1080P`/`1440P`/`4K UHD` (3840×2160, défaut), modes d'aspect
   `16:9 ACTIF` (défaut)/`4:3`/`NATIF`, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`,

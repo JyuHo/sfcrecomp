@@ -151,24 +151,37 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
   - **filtre** : `NEAREST`, `LINEAIRE`, `SCANLINES` ;
   - **aspect** : `16:9 ACTIF` (défaut), `4:3` ou `NATIF` ;
     en `16:9 ACTIF`, le PPU étend le rendu à **352×224** (48 colonnes
-    supplémentaires de chaque côté, 704×448 en hi-res) pour les **scènes
-    Mode 7** (même réglage par défaut que bsnes-hd) ; les autres modes BG
-    gardent le PPU natif et les marges affichent le fond/backdrop (les
-    tilemaps SNES 32/64 tuiles contiennent des colonnes non initialisées ou
-    rebouclent, ce qui nécessite des réglages/patchs par jeu). Les sprites
-    restent limités à la zone native 256 px (pas de patch de gameplay) ;
+    supplémentaires de chaque côté, 704×448 en hi-res). Par défaut (réglage
+    bsnes-hd « Mode 7 »), seules les **scènes Mode 7** sont étendues ; les
+    autres modes BG gardent le PPU natif et les marges affichent le
+    fond/backdrop. Les **sprites** suivent le mode `s` du `.bso` (M5-A3) :
+    `safe` (défaut) laisse un sprite à cheval sur la zone native déborder
+    dans les marges, `unsafe` rend aussi les sprites entièrement en marge,
+    `clip` les coupe aux bords natifs 256 px ; en mode « Mode 7 », une scène
+    non-Mode 7 clippe toujours les sprites ; OAM X 9 bits étendu (0–383
+    positifs, 384–511 → −128…−1), limite 32 sprites/scanline inchangée ;
   - **taille de fenêtre 16:9** : 1280×720, 1920×1080, 2560×1440 ou
     3840×2160 ;
   - **plein écran** et **affichage des IPS** ;
-- **fichier `.bso` par ROM** (format bsnes-hd, M5-A1) : un fichier
+- **fichier `.bso` par ROM** (format bsnes-hd, M5-A1/A3/A4) : un fichier
   `<rom>.bso` placé à côté de la ROM est découvert automatiquement (ou imposé
   par `--bso <fichier>`, y compris en headless) et chargé dans
-  `WidescreenConfig`. En M5-A1, seule la clé `w` pilote déjà le rendu
-  (`0` aucune = 4:3 forcé, `2` Mode 7 par défaut, `1` toutes scènes) ; les
-  autres clés (`s`, `W`, `b/B/c/C`, `m`, `i`, `I`, `S`, `p`, `o`) sont
-  analysées, validées et sérialisables dès maintenant et seront consommées
-  par les jalons M5-A2 à A5. Codes exacts vérifiés sur le source bsnes-hd :
-  voir `crates/sfcrecomp-core/src/widescreen.rs` et
+  `WidescreenConfig`. Clés actives dans le rendu aujourd'hui :
+  - `w` : `0` aucune (4:3 forcé), `2` Mode 7 (défaut), `1` toutes scènes —
+    en `w1`, les couches BG 0–6 sont étendues selon `bg[]` et les sprites
+    selon `s` ;
+  - `s` : `0` safe, `1` unsafe, `2` clip (sprites, cf. ci-dessus) ;
+  - `b/B/c/C` (BG1–4, modes 0–6 uniquement, `bg[]` ignoré en Mode 7 qui
+    reste toujours étendu) : `0` off, `1` on, `2` auto H+V, `3` auto H,
+    `10` crop, `11` cropAuto, `20` disable (couche masquée), `1000+N` =
+    étendu pour y ≥ N, `2000+N` = étendu pour y < N ; règles bsnes-hd
+    (`auto` : tuiles 8×8 et scroll nul ; `crop` : 8 px extrêmes masqués ;
+    `cropAuto` : idem + pixels noirs des zones de crop et suite amorcée à
+    gauche).
+  Les clés `W`, `m`, `i`, `I`, `S`, `p`, `o` sont analysées, validées et
+  sérialisables mais leur effet (géométrie variable, marqueurs, fenêtres,
+  affichage) arrivera en M5-A2/A5. Codes exacts vérifiés sur le source
+  bsnes-hd : voir `crates/sfcrecomp-core/src/widescreen.rs` et
   `docs/RECHERCHE-WIDESCREEN-16-9.md` (§3.1) ;
 - le bord d'écran est un canvas **16:9 progressif** ; si la fenêtre ou le
   moniteur n'est pas 16:9 (16:10, 4:3, plein écran), le canvas est centré avec

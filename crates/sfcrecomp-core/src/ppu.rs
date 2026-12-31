@@ -7,7 +7,7 @@
 //! dots actifs et `prepare_line` au début de chaque ligne visible.
 
 use crate::Region;
-use crate::widescreen::{WidescreenConfig, WsMode, WsObj};
+use crate::widescreen::{BgWs, WidescreenConfig, WsMode, WsObj};
 
 /// Marge horizontale (en dots basse résolution) ajoutée de chaque côté en mode
 /// 16:9 : 256 + 2×48 = 352 dots, soit 16:9 étiré avec le PAR SNES (référence
@@ -195,6 +195,11 @@ pub struct Ppu {
     line_drawn: usize,
     mosaic_counter: u8,
     line_v: u16,
+    /// État par ligne du `cropAuto` bsnes-hd : suite de pixels noirs amorcée
+    /// dans la zone de crop gauche, par couche BG et par demi-pixel hi-res
+    /// (0 = sous-écran/gauche, 1 = écran principal/droite). Remis à zéro à
+    /// chaque ligne visible.
+    crop_auto_black: [[bool; 2]; 4],
     /// Extension 16:9 demandée (appliquée à la trame suivante).
     widescreen_requested: bool,
     /// Configuration widescreen chargée (fichier `.bso`/CLI) : le mode `w`
@@ -317,6 +322,7 @@ impl Ppu {
             line_drawn: 0,
             mosaic_counter: 0,
             line_v: 0,
+            crop_auto_black: [[false; 2]; 4],
             widescreen_requested: false,
             widescreen_config: WidescreenConfig::default(),
             frame_margin: 0,
@@ -447,6 +453,7 @@ impl Ppu {
         self.hires_prev_sub_present = false;
         self.width = 256;
         self.height = 239;
+        self.crop_auto_black = [[false; 2]; 4];
         self.frame_margin = 0;
         self.line_prepared = false;
         self.line_drawn = 0;
@@ -1676,6 +1683,7 @@ impl Ppu {
         self.line_prepared = true;
         self.line_v = v_line;
         self.line_drawn = 0;
+        self.crop_auto_black = [[false; 2]; 4];
         self.m7_h_latch = self.m7hofs;
         self.m7_v_latch = self.m7vofs;
         self.sprite_row[..SPRITE_BUF_W].fill(0);
@@ -2279,13 +2287,102 @@ impl Ppu {
         }
     }
 
-    /// Compatibilité bsnes-hd (réglage par défaut « Mode 7 ») : seules les
-    /// scènes Mode 7 sont étendues. Les tilemaps BG des autres modes peuvent
-    /// contenir des colonnes non initialisées ou reboucler aux bords (marges
-    /// sales) ; elles nécessitent des réglages/patchs par jeu pour être
-    /// activées proprement. Hors Mode 7, les marges affichent donc le fond.
-    fn wide_bg_layer_enabled(&self, _layer: usize) -> bool {
-        (self.bgmode & 7) == 7
+    /// Politique `bg[layer]` effective pour la scène courante, ou `None` si
+    /// les réglages par couche ne s'appliquent pas :
+    /// - 4:3 natif (marge nulle) : aucune politique (rendu natif inchangé) ;
+    /// - scène Mode 7 : toujours étendue, `bg[]` ignoré (parité bsnes-hd,
+    ///   `renderBackground` délègue à `renderMode7` avant `wsbg`) ;
+    /// - mode `Mode 7` hors scène Mode 7 : aucune extension ;
+    /// - mode `All` sur les modes 0–6 : `bg[layer]` est appliqué.
+    fn effective_bg_policy(&self, layer: usize) -> Option<BgWs> {
+        if self.frame_margin == 0 || (self.bgmode & 7) == 7 {
+            return None;
+        }
+        if self.widescreen_config.mode != WsMode::All {
+            return None;
+        }
+        Some(self.widescreen_config.bg[layer])
+    }
+
+    /// La couche `layer` est-elle étendue dans les marges pour la ligne
+    /// active `row` (0 = première ligne visible) ?
+    ///
+    /// — Mode 7 : toujours étendu quand le mode l'autorise (marge > 0).
+    /// — Modes 0–6 : politique `bg[layer]` (règles bsnes-hd vérifiées dans
+    ///   `ppu-fast/background.cpp`) :
+    ///   * `On` : étendu ; `Off` : natif seul ;
+    ///   * `AutoHor` : coupé si tuiles 8×8 et `hoffset == 0` ;
+    ///   * `AutoHorVer` : coupé si tuiles 8×8 et `hoffset == 0` et
+    ///     `voffset == 0` ;
+    ///   * `Crop`/`CropAuto` : pas d'extension (le rendu natif est filtré) ;
+    ///   * `Disable` : couche masquée (rendu natif aussi) ;
+    ///   * `BeforeLine(n)` : étendu si `row < n` (haut de l'écran) ;
+    ///   * `AfterLine(n)` : étendu si `row >= n` (bas de l'écran).
+    fn wide_bg_layer_enabled(&self, layer: usize, row: usize) -> bool {
+        if (self.bgmode & 7) == 7 {
+            return true;
+        }
+        let Some(policy) = self.effective_bg_policy(layer) else {
+            return false;
+        };
+        let large_tiles = self.bgmode & (0x10 << layer) != 0;
+        match policy {
+            BgWs::On => true,
+            BgWs::Off | BgWs::Crop | BgWs::CropAuto | BgWs::Disable => false,
+            BgWs::AutoHor => !(!large_tiles && self.bg_hofs[layer] == 0),
+            BgWs::AutoHorVer => {
+                !(!large_tiles && self.bg_hofs[layer] == 0 && self.bg_vofs[layer] == 0)
+            }
+            BgWs::BeforeLine(n) => row < usize::from(n),
+            BgWs::AfterLine(n) => row >= usize::from(n),
+        }
+    }
+
+    /// Filtre de politique `bg[layer]` sur un échantillon du rendu natif
+    /// `x ∈ [0, 256)` : `Disable` masque la couche, `Crop` retire les 8 px
+    /// extrêmes gauche/droite ([0, 8) et [248, 256)), `CropAuto` retire en
+    /// plus les pixels noirs des zones de crop et la suite contiguë de noirs
+    /// amorcée à gauche (sémantique `autoCrop` de bsnes-hd).
+    fn filter_native_bg_sample(
+        &mut self,
+        layer: usize,
+        x: usize,
+        half: usize,
+        sample: Option<LayerPixel>,
+    ) -> Option<LayerPixel> {
+        let Some(policy) = self.effective_bg_policy(layer) else {
+            return sample;
+        };
+        match policy {
+            BgWs::Disable => None,
+            BgWs::Crop => {
+                if (8..248).contains(&x) {
+                    sample
+                } else {
+                    None
+                }
+            }
+            BgWs::CropAuto => {
+                let state = &mut self.crop_auto_black[layer][half & 1];
+                match sample {
+                    None => {
+                        *state = false;
+                        None
+                    }
+                    Some(px) => {
+                        let black = px.r == 0 && px.g == 0 && px.b == 0;
+                        if black && (*state || !(8..248).contains(&x)) {
+                            *state = true;
+                            None
+                        } else {
+                            *state = false;
+                            Some(px)
+                        }
+                    }
+                }
+            }
+            _ => sample,
+        }
     }
 
     /// Vérifie qu'une colonne de tuile demandée dans une marge tombe bien
@@ -2295,7 +2392,12 @@ impl Ppu {
             return true;
         }
         if self.bgsc[layer] & 1 == 0 {
-            return false;
+            // Tilemap 32 tuiles (256 px) : pas de contenu hors écran ; si la
+            // politique `bg[layer]` demande explicitement l'extension (on /
+            // auto autorisé), l'échantillonnage reboucle sur la carte comme
+            // le pipeline natif et bsnes-hd (le défaut `autoHor`/`off` évite
+            // ce rebouclage sur les écrans fixes).
+            return true;
         }
         let hscroll = (self.bg_hofs[layer] & 0x01FF) as i32;
         let raw = column + (hscroll >> 3);
@@ -2654,7 +2756,7 @@ impl Ppu {
         let win_x = Self::wide_window_x(x);
         for layer in 0..4 {
             let bit = 1u8 << layer;
-            if (self.tm | self.ts) & bit == 0 || !self.wide_bg_layer_enabled(layer) {
+            if (self.tm | self.ts) & bit == 0 || !self.wide_bg_layer_enabled(layer, row_active) {
                 continue;
             }
             let (m, s) = self.sample_bg_halves_wide(layer, x, row_active);
@@ -2699,7 +2801,9 @@ impl Ppu {
     fn compute_wide_rgb(&self, x: i32, row_active: usize) -> (u8, u8, u8) {
         let mut bg_samples: [Option<LayerPixel>; 4] = [None; 4];
         for (layer, sample) in bg_samples.iter_mut().enumerate() {
-            if (self.tm | self.ts) & (1 << layer) == 0 || !self.wide_bg_layer_enabled(layer) {
+            if (self.tm | self.ts) & (1 << layer) == 0
+                || !self.wide_bg_layer_enabled(layer, row_active)
+            {
                 continue;
             }
             *sample = self.sample_bg_wide(layer, x, row_active);
@@ -2864,6 +2968,8 @@ impl Ppu {
                 continue;
             }
             let (m, s) = self.sample_bg_halves(layer, x, row_active);
+            let m = self.filter_native_bg_sample(layer, usize::from(x), 1, m);
+            let s = self.filter_native_bg_sample(layer, usize::from(x), 0, s);
             let win = self.layer_win_mask(layer, x);
             if let Some(px) = m {
                 if self.tm & bit != 0
@@ -3093,7 +3199,7 @@ impl Ppu {
         (b5 << 3) | (b5 >> 2)
     }
 
-    fn compute_standard_rgb(&self, x: usize, row_active: usize) -> (u8, u8, u8) {
+    fn compute_standard_rgb(&mut self, x: usize, row_active: usize) -> (u8, u8, u8) {
         let x16 = x as u16;
 
         let mut bg_samples: [Option<LayerPixel>; 4] = [None; 4];
@@ -3101,7 +3207,8 @@ impl Ppu {
             if (self.tm | self.ts) & (1 << layer) == 0 {
                 continue;
             }
-            *sample = self.sample_bg(layer, x16, row_active);
+            let px = self.sample_bg(layer, x16, row_active);
+            *sample = self.filter_native_bg_sample(layer, x, 0, px);
         }
         let sprite_sample = if (self.tm | self.ts) & 0x10 != 0 {
             self.sprite_pixel_at(x)
@@ -3280,7 +3387,7 @@ fn tile_pixel_color(bpp: u8, chr_data: &[u16; 4], shift: u32) -> u8 {
 mod tests {
     use super::*;
     use crate::Region;
-    use crate::widescreen::{WidescreenConfig, WsMode, WsObj};
+    use crate::widescreen::{BgWs, WidescreenConfig, WsMode, WsObj};
 
     /// Scène synthétique sprite : backdrop bleu, tuile 0 pleine couleur 1
     /// (rouge en palette 0, vert en palette 1), OBJ seuls, luminosité max.
@@ -3383,6 +3490,56 @@ mod tests {
     fn assert_all(row: &[(u8, u8, u8)], expected: (u8, u8, u8), what: &str) {
         for (i, &px) in row.iter().enumerate() {
             assert_eq!(px, expected, "{what} x={i}");
+        }
+    }
+
+    /// Scène BG1 synthétique (BGMODE 1, 4 bpp, tuiles 8×8, CHR à 0x0000,
+    /// tilemap à 0x1000) : tuile 0 = couleur 1 (rouge), tuile 1 = couleur 2
+    /// (noire), tuile 2 = transparente ; backdrop bleu. `bgsc` choisit 0x10
+    /// (32 tuiles) ou 0x11 (64 tuiles).
+    fn bg_scene(bgsc: u8, hofs: u16, vofs: u16) -> Ppu {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 1;
+        ppu.bgsc[0] = bgsc;
+        ppu.bg_nba[0] = 0;
+        ppu.bg_hofs[0] = hofs;
+        ppu.bg_vofs[0] = vofs;
+        ppu.tm = 0x01;
+        ppu.inidisp = 0x0F;
+        ppu.cgram[0] = 0x7C00; // backdrop bleu
+        ppu.cgram[1] = 0x001F; // couleur 1 : rouge
+        ppu.cgram[2] = 0x0000; // couleur 2 : noire
+        ppu.vram[0] = 0x00FF; // tuile 0, plan 0 : couleur 1 sur la ligne 0
+        ppu.vram[16 + 8] = 0x00FF; // tuile 1, plan 1 : couleur 2 (noire)
+        // Tilemap ligne 0 : toutes les colonnes = tuile 0 (rouge).
+        for col in 0..64usize {
+            ppu.vram[0x1000 + col] = 0;
+        }
+        ppu
+    }
+
+    /// Renseigne la tuile de la ligne 0 de tilemap pour la colonne `col`.
+    fn set_map_col(ppu: &mut Ppu, col: usize, tile: u16) {
+        ppu.vram[0x1000 + col] = tile;
+    }
+
+    /// Remplit le cache de prélecture BG de la ligne 0 (pour `sample_bg` /
+    /// `compute_standard_rgb`).
+    fn prefetch_bg_line(ppu: &mut Ppu) {
+        ppu.cur_scanline = 0;
+        ppu.h_offset = 0;
+        ppu.v_offset = 0;
+        ppu.fetch_bg_start = 0;
+        ppu.fetch_bg_end = 0;
+        ppu.fetch_bg_to(263);
+    }
+
+    /// Configuration `mode = All` avec seule la politique BG1 choisie.
+    fn all_bg1(policy: BgWs) -> WidescreenConfig {
+        WidescreenConfig {
+            mode: WsMode::All,
+            bg: [policy, BgWs::Off, BgWs::Off, BgWs::Off],
+            ..WidescreenConfig::default()
         }
     }
 
@@ -3962,31 +4119,313 @@ mod tests {
     }
 
     #[test]
-    fn wide_policy_skips_32_tile_maps_and_wraps() {
+    fn wide_policy_default_mode7_and_column_bounds() {
         let mut ppu = Ppu::new(Region::Ntsc);
         ppu.bgmode = 1;
-        ppu.bgsc[0] = 0x10; // 32 tuiles : pas de contenu hors écran
-        ppu.bg_nba[0] = 0;
+        ppu.bgsc[0] = 0x10; // 32 tuiles
         ppu.bg_hofs[0] = 0x0020;
         ppu.bg_vofs[0] = 0x0010;
         ppu.tm = 0x01;
         ppu.inidisp = 0x0F;
-        for i in 0..1024usize {
-            ppu.vram[i] = 0x1111;
-            ppu.cgram[i % 256] = (i as u16) & 0x7FFF;
-        }
-        assert!(!ppu.wide_bg_layer_enabled(0));
-        ppu.bgsc[0] = 0x11; // 64 tuiles mais mode 1 : pas d'extension par défaut
-        assert!(!ppu.wide_bg_layer_enabled(0));
-        assert!(ppu.sample_bg_wide(0, 256, 0).is_none());
+        ppu.set_widescreen(true);
+        ppu.begin_frame(224, false);
+        // Défaut Mode 7 : la couche n'est pas étendue hors Mode 7.
+        assert!(!ppu.wide_bg_layer_enabled(0, 0));
+        ppu.bgsc[0] = 0x11; // 64 tuiles : toujours pas d'extension par défaut
+        assert!(!ppu.wide_bg_layer_enabled(0, 0));
+        // Bornes de tilemap (64 tuiles = 512 px, sans rebouclage de bord).
         assert!(ppu.wide_column_in_map(0, 32));
         assert!(!ppu.wide_column_in_map(0, 64));
         ppu.bg_hofs[0] = 0;
         assert!(!ppu.wide_column_in_map(0, -1));
         // Mode 7 : extension autorisée.
         ppu.bgmode = 7;
-        assert!(ppu.wide_bg_layer_enabled(0));
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
         assert!(ppu.wide_column_in_map(0, 999));
+    }
+
+    #[test]
+    fn wide_policy_all_experimental_and_layer_on() {
+        // Défaut Mode 7 : 64 tuiles + scroll non nul -> marges = backdrop.
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.set_widescreen(true);
+        ppu.begin_frame(224, false);
+        assert!(!ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+        assert!(ppu.sample_bg_wide(0, 260, 0).is_some());
+
+        // w1 (All) + b1 (On) : la couche est étendue dans les marges.
+        ppu.set_widescreen_config(all_bg1(BgWs::On));
+        ppu.begin_frame(224, false);
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+
+        // b0 (Off) : pas d'extension -> backdrop.
+        ppu.set_widescreen_config(all_bg1(BgWs::Off));
+        ppu.begin_frame(224, false);
+        assert!(!ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+
+        // Tilemap 32 tuiles + b1 : rebouclage façon bsnes-hd (demandé).
+        let mut ppu32 = bg_scene(0x10, 0x0020, 0);
+        ppu32.set_widescreen(true);
+        ppu32.set_widescreen_config(all_bg1(BgWs::On));
+        ppu32.begin_frame(224, false);
+        assert!(ppu32.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu32.compute_wide_rgb(260, 0), RED);
+    }
+
+    #[test]
+    fn wide_policy_all_auto_hor_rules() {
+        // Tuiles 8×8, hscroll = 0, vscroll = 0 : auto coupe l'extension.
+        let mut ppu = bg_scene(0x11, 0, 0);
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_bg1(BgWs::AutoHorVer));
+        ppu.begin_frame(224, false);
+        assert!(!ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+        ppu.set_widescreen_config(all_bg1(BgWs::AutoHor));
+        ppu.begin_frame(224, false);
+        assert!(!ppu.wide_bg_layer_enabled(0, 0));
+
+        // hscroll non nul : AutoHor et AutoHorVer étendent.
+        ppu.bg_hofs[0] = 4;
+        ppu.set_widescreen_config(all_bg1(BgWs::AutoHor));
+        ppu.begin_frame(224, false);
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+        ppu.set_widescreen_config(all_bg1(BgWs::AutoHorVer));
+        ppu.begin_frame(224, false);
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
+
+        // hscroll nul, vscroll non nul : AutoHorVer étend, AutoHor coupe.
+        ppu.bg_hofs[0] = 0;
+        ppu.bg_vofs[0] = 4;
+        ppu.set_widescreen_config(all_bg1(BgWs::AutoHorVer));
+        ppu.begin_frame(224, false);
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
+        ppu.set_widescreen_config(all_bg1(BgWs::AutoHor));
+        ppu.begin_frame(224, false);
+        assert!(!ppu.wide_bg_layer_enabled(0, 0));
+
+        // Grandes tuiles 16×16 (bit 4 de BGMODE) : auto ne coupe jamais.
+        ppu.bgmode = 1 | 0x10;
+        ppu.bg_hofs[0] = 0;
+        ppu.bg_vofs[0] = 0;
+        ppu.set_widescreen_config(all_bg1(BgWs::AutoHorVer));
+        ppu.begin_frame(224, false);
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
+        ppu.set_widescreen_config(all_bg1(BgWs::AutoHor));
+        ppu.begin_frame(224, false);
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
+    }
+
+    #[test]
+    fn wide_policy_line_thresholds_and_disable() {
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.set_widescreen(true);
+
+        // BeforeLine(10) : étendu seulement pour row < 10 (haut).
+        ppu.set_widescreen_config(all_bg1(BgWs::BeforeLine(10)));
+        ppu.begin_frame(224, false);
+        assert!(ppu.wide_bg_layer_enabled(0, 9));
+        assert!(!ppu.wide_bg_layer_enabled(0, 10));
+        assert_eq!(ppu.compute_wide_rgb(260, 9), RED);
+        assert_eq!(ppu.compute_wide_rgb(260, 10), BLUE);
+
+        // AfterLine(10) : étendu seulement pour row >= 10 (bas).
+        ppu.set_widescreen_config(all_bg1(BgWs::AfterLine(10)));
+        ppu.begin_frame(224, false);
+        assert!(!ppu.wide_bg_layer_enabled(0, 9));
+        assert!(ppu.wide_bg_layer_enabled(0, 10));
+        assert_eq!(ppu.compute_wide_rgb(260, 9), BLUE);
+        assert_eq!(ppu.compute_wide_rgb(260, 10), RED);
+
+        // Disable : couche masquée partout (natifs + marges).
+        ppu.set_widescreen_config(all_bg1(BgWs::Disable));
+        ppu.begin_frame(224, false);
+        assert!(!ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+        prefetch_bg_line(&mut ppu);
+        assert_eq!(ppu.compute_standard_rgb(64, 0), BLUE);
+    }
+
+    #[test]
+    fn wide_policy_off_and_crop_native_rendering() {
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.set_widescreen(true);
+
+        // Off : centre intact, marges = backdrop.
+        ppu.set_widescreen_config(all_bg1(BgWs::Off));
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+        prefetch_bg_line(&mut ppu);
+        assert_eq!(ppu.compute_standard_rgb(64, 0), RED);
+
+        // Crop : pas d'extension ; 8 px extrêmes du natif masqués.
+        ppu.set_widescreen_config(all_bg1(BgWs::Crop));
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+        prefetch_bg_line(&mut ppu);
+        for x in [0usize, 7, 248, 255] {
+            assert_eq!(ppu.compute_standard_rgb(x, 0), BLUE, "crop x={x}");
+        }
+        for x in [8usize, 127, 247] {
+            assert_eq!(ppu.compute_standard_rgb(x, 0), RED, "crop x={x}");
+        }
+    }
+
+    #[test]
+    fn wide_policy_crop_auto_black_rules() {
+        const BLACK: (u8, u8, u8) = (0, 0, 0);
+        // col0 = noire, col1 = rouge, col2 = noire, col31 = noire.
+        let mut ppu = bg_scene(0x10, 0, 0);
+        for col in 0..32usize {
+            let tile = if matches!(col, 0 | 2 | 31) { 1 } else { 0 };
+            set_map_col(&mut ppu, col, tile);
+        }
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_bg1(BgWs::CropAuto));
+        ppu.begin_frame(224, false);
+        // Pas d'extension dans les marges.
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+        prefetch_bg_line(&mut ppu);
+        for x in 0..8usize {
+            assert_eq!(
+                ppu.compute_standard_rgb(x, 0),
+                BLUE,
+                "noir bord gauche x={x}"
+            );
+        }
+        for x in 8..16usize {
+            assert_eq!(ppu.compute_standard_rgb(x, 0), RED, "rouge x={x}");
+        }
+        for x in 16..24usize {
+            // Suite de noirs hors zone de crop : conservée.
+            assert_eq!(ppu.compute_standard_rgb(x, 0), BLACK, "noir visible x={x}");
+        }
+        for x in 24..32usize {
+            assert_eq!(ppu.compute_standard_rgb(x, 0), RED, "rouge x={x}");
+        }
+        for x in 240..248usize {
+            assert_eq!(ppu.compute_standard_rgb(x, 0), RED, "rouge droite x={x}");
+        }
+        for x in 248..256usize {
+            assert_eq!(
+                ppu.compute_standard_rgb(x, 0),
+                BLUE,
+                "noir bord droit x={x}"
+            );
+        }
+
+        // Suite de noirs amorcée dans le crop gauche : masquée jusqu'au
+        // premier pixel non noir (col0 et col1 noires, col2 rouge, col3 noire).
+        let mut ppu = bg_scene(0x10, 0, 0);
+        for col in 0..32usize {
+            let tile = match col {
+                0 | 1 | 3 => 1,
+                _ => 0,
+            };
+            set_map_col(&mut ppu, col, tile);
+        }
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_bg1(BgWs::CropAuto));
+        ppu.begin_frame(224, false);
+        prefetch_bg_line(&mut ppu);
+        for x in 0..16usize {
+            assert_eq!(ppu.compute_standard_rgb(x, 0), BLUE, "suite noire x={x}");
+        }
+        for x in 16..24usize {
+            assert_eq!(ppu.compute_standard_rgb(x, 0), RED, "reset x={x}");
+        }
+        for x in 24..32usize {
+            assert_eq!(
+                ppu.compute_standard_rgb(x, 0),
+                BLACK,
+                "nouvelle suite x={x}"
+            );
+        }
+
+        // Un pixel transparent (tuile 2) réinitialise la suite.
+        let mut ppu = bg_scene(0x10, 0, 0);
+        for col in 0..32usize {
+            let tile = match col {
+                0 | 2 => 1,
+                1 => 2,
+                _ => 0,
+            };
+            set_map_col(&mut ppu, col, tile);
+        }
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_bg1(BgWs::CropAuto));
+        ppu.begin_frame(224, false);
+        prefetch_bg_line(&mut ppu);
+        for x in 0..16usize {
+            assert_eq!(
+                ppu.compute_standard_rgb(x, 0),
+                BLUE,
+                "crop/transparent x={x}"
+            );
+        }
+        for x in 16..24usize {
+            assert_eq!(
+                ppu.compute_standard_rgb(x, 0),
+                BLACK,
+                "après transparent x={x}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_policy_mode7_always_extended_when_mode_allows() {
+        // Scène Mode 7 synthétique : matrice identité, texture = couleur 1.
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 7;
+        ppu.tm = 0x01;
+        ppu.inidisp = 0x0F;
+        ppu.m7 = [0x0100, 0, 0, 0x0100];
+        ppu.m7sel = 0;
+        ppu.m7_h_latch = 0;
+        ppu.m7_v_latch = 0;
+        ppu.m7x = 0;
+        ppu.m7y = 0;
+        for w in &mut ppu.vram[0..64] {
+            *w = 0x0100; // entrée de map (tuile 0) + texel ligne 0 non nul
+        }
+        ppu.cgram[0] = 0x7C00; // backdrop bleu
+        ppu.cgram[1] = 0x001F; // couleur 1 : rouge
+        ppu.set_widescreen(true);
+        ppu.begin_frame(224, false);
+        // Mode 7 par défaut : étendu.
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+        // Mode All + bg[0] = Disable : le Mode 7 ignore bg[] (toujours étendu).
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::All,
+            bg: [BgWs::Disable; 4],
+            ..WidescreenConfig::default()
+        });
+        ppu.begin_frame(224, false);
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+    }
+
+    #[test]
+    fn wide_policy_not_applied_in_native_4_3() {
+        // Même avec mode All et bg[0] = Disable, une trame 4:3 (marge nulle)
+        // reste strictement native : aucune politique n'est appliquée.
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::All,
+            bg: [BgWs::Disable; 4],
+            ..WidescreenConfig::default()
+        });
+        ppu.set_widescreen(false);
+        ppu.begin_frame(224, false);
+        assert_eq!(ppu.frame_margin(), 0);
+        assert_eq!(ppu.effective_bg_policy(0), None);
+        prefetch_bg_line(&mut ppu);
+        assert_eq!(ppu.compute_standard_rgb(64, 0), RED);
     }
 
     #[test]
