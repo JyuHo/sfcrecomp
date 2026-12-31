@@ -34,7 +34,8 @@ enum Command {
         /// (`HASH <frame> <hex>` puis `DONE ...`).
         #[arg(long)]
         hash_frames: bool,
-        /// Écrit la dernière frame en RGB24 brut (256×239×3 ou 512×478×3 octets).
+        /// Écrit la dernière frame en RGB24 brut (256×239×3 ou 512×478×3
+        /// octets en natif ; 352×224×3 ou 704×448×3 en widescreen).
         #[arg(long)]
         dump_frame: Option<PathBuf>,
         /// Écrit la sortie audio S-DSP en WAV PCM16 stéréo 32 040 Hz.
@@ -46,6 +47,10 @@ enum Command {
         /// Périphérique du port manette 2 (défaut : standard).
         #[arg(long, value_enum, default_value = "standard")]
         port2: PortDeviceArg,
+        /// Active l'extension horizontale 16:9 du PPU (352×224, BG élargis
+        /// sur les côtés, sans patch de gameplay ; headless).
+        #[arg(long)]
+        widescreen: bool,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -96,6 +101,7 @@ fn main() -> ExitCode {
             dump_audio,
             port1,
             port2,
+            widescreen,
         } => {
             let result = if headless {
                 run_headless(
@@ -106,6 +112,7 @@ fn main() -> ExitCode {
                     dump_audio.as_deref(),
                     port1,
                     port2,
+                    widescreen,
                 )
             } else if hash_frames || dump_frame.is_some() || dump_audio.is_some() {
                 Err(
@@ -245,6 +252,7 @@ fn run_headless(
     dump_audio: Option<&std::path::Path>,
     port1: PortDeviceArg,
     port2: PortDeviceArg,
+    widescreen: bool,
 ) -> Result<(), String> {
     let cart = load_cartridge(rom)?;
     println!("ROM : {}", rom.display());
@@ -277,6 +285,7 @@ fn run_headless(
     snes.set_port_device(0, InputDevice::from(port1));
     snes.set_port_device(1, InputDevice::from(port2));
     snes.reset();
+    snes.bus.ppu.set_widescreen(widescreen);
     load_sram_file(&mut snes, rom);
     if hash_frames {
         snes.bus.record_hashes = true;
@@ -378,8 +387,8 @@ fn not_yet_implemented(command: &str, milestone: &str, details: &str) -> ExitCod
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
     use clap::error::ErrorKind;
+    use clap::CommandFactory;
 
     #[test]
     fn cli_definition_is_valid() {
@@ -407,6 +416,7 @@ mod tests {
                 dump_audio,
                 port1,
                 port2,
+                widescreen,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(headless);
@@ -416,6 +426,7 @@ mod tests {
                 assert!(dump_audio.is_none());
                 assert_eq!(port1, PortDeviceArg::Standard);
                 assert_eq!(port2, PortDeviceArg::Standard);
+                assert!(!widescreen);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
         }
@@ -461,6 +472,17 @@ mod tests {
                 assert_eq!(port1, PortDeviceArg::Mouse);
                 assert_eq!(port2, PortDeviceArg::Superscope);
             }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_widescreen_option() {
+        let cli =
+            Cli::try_parse_from(["sfcrecomp", "run", "--headless", "--widescreen", "rom.sfc"])
+                .expect("arguments valides");
+        match cli.command {
+            Command::Run { widescreen, .. } => assert!(widescreen),
             other => panic!("sous-commande inattendue : {other:?}"),
         }
     }

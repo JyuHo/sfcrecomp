@@ -281,9 +281,25 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   SuperScope, préservation de configuration au reset), en-tête WAV 32 040 Hz,
   CLI `--port1/--port2`, mapping pointeur→framebuffer hi-res/standard et
   letterboxé, sérialisation des réglages vidéo.
+- **Widescreen PPU générique (16:9 actif)** : le mode d'aspect `16:9 ACTIF`
+  active `Ppu::set_widescreen(true)` (CLI headless : `--widescreen`). Sortie
+  **352×224** en basse résolution (48 colonnes ajoutées de chaque côté,
+  référence SNESLab/bsnes-hd) et **704×448** en hi-res/entrelacé, avec
+  recadrage sur les lignes actives (224, ou 239 si overscan). Les BG sont
+  échantillonnées hors pipeline de fetch dans les marges (modes 0–4, 5–6 et
+  Mode 7 ; autoHor&Ver : une BG fixe large comme l'écran et de scroll (0,0)
+  n'est pas étendue ; fenêtres/color math évaluées au centre 128 comme
+  `ignore window: outside` de bsnes-hd). Les sprites restent strictement dans
+  la zone native 256 px : aucun patch de caméra/apparition n'est appliqué.
+  Le mode natif reste inchangé (256×239 / 512×478, hashes M3 identiques) ;
+  tests unitaires : dimensions natives/wide/hi-res/overscan, parité des
+  échantillonneurs BG basse et haute résolution avec le pipeline natif,
+  rendu des marges ; validation manuelle : *F-Zero* (Mode 7, 352×224, coeur
+  256×224 identique au natif, marges actives) et *Chrono Trigger*
+  (zone centrale identique au natif), smoke GUI SDL `dummy` OK.
 - **Overlay vidéo SDL3** : canvas **16:9 progressif**, cible interne ARGB8888
   `720P`/`1080P`/`1440P`/`4K UHD` (3840×2160, défaut), modes d'aspect
-  `16:9` (défaut)/`4:3`/`NATIF`, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`,
+  `16:9 ACTIF` (défaut)/`4:3`/`NATIF`, filtres `NEAREST`/`LINEAIRE`/`SCANLINES`,
   fenêtres 16:9 (1280×720 à 3840×2160), plein écran (`F11`), compteur IPS
   (`F2`), filtre suivant (`F3`) et menu `F1` ; bandes noires automatiques
   haut/bas si la fenêtre/le moniteur est plus haut que 16:9, fenêtre

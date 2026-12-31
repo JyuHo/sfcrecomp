@@ -375,7 +375,7 @@ impl AspectMode {
 
     fn label(self) -> &'static str {
         match self {
-            AspectMode::Widescreen16x9 => "16:9",
+            AspectMode::Widescreen16x9 => "16:9 ACTIF",
             AspectMode::Classic4x3 => "4:3",
             AspectMode::Native => "NATIF",
         }
@@ -1560,6 +1560,9 @@ impl Frontend {
     /// `max_frames` est `Some(n)`, s'arrête après n frames.
     pub fn run(&mut self, snes: &mut Snes, max_frames: Option<u64>) -> Result<(), String> {
         snes.reset();
+        snes.bus
+            .ppu
+            .set_widescreen(self.settings.aspect == AspectMode::Widescreen16x9);
         let start_frame = snes.frames();
         let mut done = 0u64;
         // Période moyenne d'une frame : NTSC 60,0988 Hz (357 366 clocks
@@ -1572,6 +1575,9 @@ impl Frontend {
         while !self.quit {
             self.poll_events();
             self.handle_hotkeys();
+            snes.bus
+                .ppu
+                .set_widescreen(self.settings.aspect == AspectMode::Widescreen16x9);
             let kb = if self.menu_open { 0 } else { self.read_keys() };
             let pads = self.poll_gamepads();
             let mut mouse_rel: Option<(i16, i16, u32)> = None;

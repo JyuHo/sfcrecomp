@@ -8,6 +8,16 @@
 
 use crate::Region;
 
+/// Marge horizontale (en dots basse résolution) ajoutée de chaque côté en mode
+/// 16:9 : 256 + 2×48 = 352 dots, soit 16:9 étiré avec le PAR SNES (référence
+/// SNESLab/bsnes-hd : 352×224, 48 colonnes ajoutées de chaque côté). En
+/// hi-res, chaque dot produit 2 pixels : 512 + 4×48 = 704 pixels.
+pub const WIDESCREEN_MARGIN: usize = 48;
+/// Capacité maximale des framebuffers (hi-res élargi).
+const FB_MAX_W: usize = 512 + WIDESCREEN_MARGIN * 4;
+const FB_MAX_H: usize = 478;
+const FB_MAX_BYTES: usize = FB_MAX_W * FB_MAX_H * 3;
+
 #[derive(Debug, Clone, Copy, Default)]
 struct LayerPixel {
     r: u8,
@@ -164,6 +174,10 @@ pub struct Ppu {
     line_drawn: usize,
     mosaic_counter: u8,
     line_v: u16,
+    /// Extension 16:9 demandée (appliquée à la trame suivante).
+    widescreen_requested: bool,
+    /// Marge horizontale de la trame courante (0 en mode natif).
+    frame_margin: usize,
 }
 
 impl Ppu {
@@ -257,8 +271,8 @@ impl Ppu {
             sprite_priority: [0xFF; 256],
             sprite_colors: [0; 256],
             sprite_palette: [0; 256],
-            fb: vec![0u8; 512 * 478 * 3],
-            fb_backup: vec![0u8; 512 * 478 * 3],
+            fb: vec![0u8; FB_MAX_BYTES],
+            fb_backup: vec![0u8; FB_MAX_BYTES],
             width: 256,
             height: 239,
             visible_lines: height,
@@ -278,7 +292,23 @@ impl Ppu {
             line_drawn: 0,
             mosaic_counter: 0,
             line_v: 0,
+            widescreen_requested: false,
+            frame_margin: 0,
         }
+    }
+
+    /// Active ou désactive l'extension horizontale 16:9 (BG élargis sur les
+    /// côtés). Sans effet sur le timing CPU/PPU ; appliquée à `begin_frame`.
+    pub fn set_widescreen(&mut self, enabled: bool) {
+        self.widescreen_requested = enabled;
+    }
+
+    pub fn widescreen(&self) -> bool {
+        self.frame_margin != 0
+    }
+
+    pub fn frame_margin(&self) -> usize {
+        self.frame_margin
     }
 
     pub fn reset(&mut self) {
@@ -378,6 +408,7 @@ impl Ppu {
         self.hires_prev_sub_present = false;
         self.width = 256;
         self.height = 239;
+        self.frame_margin = 0;
         self.line_prepared = false;
         self.line_drawn = 0;
     }
@@ -398,27 +429,35 @@ impl Ppu {
     fn maybe_convert_to_hires(&mut self) {
         let live_dw = self.live_double_width();
         let live_int = self.live_screen_interlace();
+        let base_w = 256 + self.frame_margin * 2;
+        let base_h = if self.frame_margin > 0 {
+            self.height
+        } else {
+            239
+        };
         if self.high_res_output
             || !(live_dw || live_int)
             || self.cur_scanline == 0
             || self.vblank
-            || self.width != 256
-            || self.height != 239
+            || self.width != base_w
+            || self.height != base_h
         {
             return;
         }
-        let old = self.fb[..256 * 239 * 3].to_vec();
-        let mut newfb = vec![0u8; 512 * 478 * 3];
+        let old = self.fb[..base_w * base_h * 3].to_vec();
+        let new_w = base_w * 2;
+        let new_h = base_h * 2;
+        let mut newfb = vec![0u8; FB_MAX_BYTES];
         let scanline = (self.cur_scanline as usize).saturating_sub(1) + self.row_offset;
-        if scanline < 239 {
+        if scanline < base_h {
             let mut copy_row = |i: usize, prefix: usize| {
-                if i >= 239 {
+                if i >= base_h {
                     return;
                 }
-                let src_base = i * 256 * 3;
-                let dst_even = (i * 2) * 512 * 3;
-                let dst_odd = (i * 2 + 1) * 512 * 3;
-                for x in 0..prefix.min(256) {
+                let src_base = i * base_w * 3;
+                let dst_even = (i * 2) * new_w * 3;
+                let dst_odd = (i * 2 + 1) * new_w * 3;
+                for x in 0..prefix.min(base_w) {
                     let s = src_base + x * 3;
                     let r = old[s];
                     let g = old[s + 1];
@@ -440,15 +479,15 @@ impl Ppu {
                 }
             };
             for i in 0..scanline {
-                copy_row(i, 256);
+                copy_row(i, base_w);
             }
-            if scanline < 239 && self.line_drawn > 0 {
+            if scanline < base_h && self.line_drawn > 0 {
                 copy_row(scanline, self.line_drawn);
             }
         }
         self.fb = newfb;
-        self.width = 512;
-        self.height = 478;
+        self.width = new_w;
+        self.height = new_h;
         self.high_res_output = true;
         self.hires = live_dw;
         self.screen_interlace = live_int;
@@ -466,8 +505,7 @@ impl Ppu {
     pub fn begin_frame(&mut self, visible_lines: usize, overscan: bool) {
         std::mem::swap(&mut self.fb, &mut self.fb_backup);
         if self.interlaced_frame {
-            let bytes = 512 * 478 * 3;
-            self.fb[..bytes].copy_from_slice(&self.fb_backup[..bytes]);
+            self.fb[..FB_MAX_BYTES].copy_from_slice(&self.fb_backup[..FB_MAX_BYTES]);
         }
         let mode = self.bgmode & 7;
         let double_width = (self.setini & 0x08) != 0 || mode == 5 || mode == 6;
@@ -476,10 +514,33 @@ impl Ppu {
         self.hires = double_width;
         self.high_res_output = high_res_output;
         self.screen_interlace = screen_interlace;
-        self.width = if high_res_output { 512 } else { 256 };
-        self.height = if high_res_output { 478 } else { 239 };
-        self.visible_lines = visible_lines.min(239);
-        self.row_offset = if overscan { 0 } else { 7 };
+        self.frame_margin = if self.widescreen_requested {
+            WIDESCREEN_MARGIN
+        } else {
+            0
+        };
+        let active_lines = visible_lines.min(239);
+        if self.frame_margin > 0 {
+            // 16:9 : largeur étendue, lignes actives recadrées (pas de bandes
+            // noires d'overscan intégrées) ; même taille de pixel qu'en 4:3.
+            self.width = if high_res_output {
+                512 + self.frame_margin * 4
+            } else {
+                256 + self.frame_margin * 2
+            };
+            self.height = if high_res_output {
+                active_lines * 2
+            } else {
+                active_lines
+            };
+            self.visible_lines = active_lines;
+            self.row_offset = 0;
+        } else {
+            self.width = if high_res_output { 512 } else { 256 };
+            self.height = if high_res_output { 478 } else { 239 };
+            self.visible_lines = active_lines;
+            self.row_offset = if overscan { 0 } else { 7 };
+        }
         self.overscan_frame = overscan;
         self.time_over = false;
         self.range_over = false;
@@ -495,7 +556,7 @@ impl Ppu {
     /// noires haute/basse si la trame n'est pas en overscan. Appelé après le
     /// hash de fin de trame (Mesen émet EndFrame avant SendFrame).
     pub fn send_frame(&mut self) {
-        if self.overscan_frame {
+        if self.overscan_frame || self.frame_margin > 0 {
             return;
         }
         let top = if self.high_res_output { 14 } else { 7 };
@@ -1501,6 +1562,55 @@ impl Ppu {
         self.hires_prev_main = [0; 3];
         self.hires_prev_allow = false;
         self.hires_prev_sub_present = false;
+        if self.frame_margin > 0 && _row < self.visible_lines {
+            let margin = self.frame_margin;
+            let double_width = self.live_double_width();
+            if self.high_res_output && double_width {
+                for i in 0..margin {
+                    let vx = -(margin as i32) + i as i32;
+                    self.render_wide_hires_dot(vx, _row, i, i == 0);
+                }
+            } else if self.high_res_output {
+                let interlace = self.live_screen_interlace();
+                let scanline = _row + self.row_offset;
+                let y0 = scanline * 2;
+                let write_pair = |ppu: &mut Ppu, out_dot: usize, rgb: (u8, u8, u8)| {
+                    if interlace {
+                        let y = y0 + if ppu.field { 1 } else { 0 };
+                        ppu.write_pixel(y, out_dot * 2, rgb);
+                        ppu.write_pixel(y, out_dot * 2 + 1, rgb);
+                    } else {
+                        for y in [y0, y0 + 1] {
+                            ppu.write_pixel(y, out_dot * 2, rgb);
+                            ppu.write_pixel(y, out_dot * 2 + 1, rgb);
+                        }
+                    }
+                };
+                for i in 0..margin {
+                    let vx = -(margin as i32) + i as i32;
+                    let rgb = self.compute_wide_rgb(vx, _row);
+                    write_pair(self, i, rgb);
+                }
+                for i in 0..margin {
+                    let vx = 256 + i as i32;
+                    let rgb = self.compute_wide_rgb(vx, _row);
+                    write_pair(self, 256 + margin + i, rgb);
+                }
+            } else {
+                let out_row = _row + self.row_offset;
+                for i in 0..margin {
+                    let vx = -(margin as i32) + i as i32;
+                    let rgb = self.compute_wide_rgb(vx, _row);
+                    self.write_pixel(out_row, i, rgb);
+                }
+                for i in 0..margin {
+                    let vx = 256 + i as i32;
+                    let rgb = self.compute_wide_rgb(vx, _row);
+                    self.write_pixel(out_row, 256 + margin + i, rgb);
+                }
+                self.line_drawn = self.width;
+            }
+        }
     }
 
     fn cgram_rgb(&self, idx: u8) -> (u8, u8, u8) {
@@ -1634,7 +1744,7 @@ impl Ppu {
     fn sample_bg(&self, layer: usize, x: u16, row: usize) -> Option<LayerPixel> {
         let mode = self.bgmode & 7;
         if mode == 7 {
-            return self.sample_mode7(layer, x, row);
+            return self.sample_mode7(layer, x as i32, row);
         }
         if mode == 5 || mode == 6 {
             return None;
@@ -1726,7 +1836,7 @@ impl Ppu {
         })
     }
 
-    fn sample_mode7(&self, layer: usize, x: u16, row: usize) -> Option<LayerPixel> {
+    fn sample_mode7(&self, layer: usize, x: i32, row: usize) -> Option<LayerPixel> {
         let extbg = self.setini & 0x40 != 0;
         if layer == 1 && !extbg {
             return None;
@@ -1784,7 +1894,7 @@ impl Ppu {
             x_step = -x_step;
             y_step = -y_step;
         }
-        let xi = x as i32;
+        let xi = x;
         x_value = x_value.wrapping_add(x_step.wrapping_mul(xi));
         y_value = y_value.wrapping_add(y_step.wrapping_mul(xi));
         let mut tx = x_value >> 8;
@@ -2011,6 +2121,541 @@ impl Ppu {
         (main_px, sub_px)
     }
 
+    // ------------------------------------------------ widescreen (16:9)
+
+    /// Coordonnée X utilisée pour évaluer fenêtres/color math dans les zones
+    /// latérales : repli au centre de l'écran natif (128), comme le réglage
+    /// `ignore window: outside` de bsnes-hd, pour ne pas noircir les bords
+    /// avec les fenêtres prévues pour la zone 256 px.
+    fn wide_window_x(x: i32) -> u16 {
+        if (0..=255).contains(&x) {
+            x as u16
+        } else {
+            128
+        }
+    }
+
+    /// AutoHor&Ver (bsnes-hd) : une BG fixe, large comme l'écran et de
+    /// position (0,0), est probablement un HUD/menu ; on ne l'étend pas dans
+    /// les marges pour éviter les rebouclages de tilemap. Les BG défilantes
+    /// et le Mode 7 sont étendus.
+    fn wide_bg_layer_enabled(&self, layer: usize) -> bool {
+        let mode = self.bgmode & 7;
+        if mode == 7 {
+            return true;
+        }
+        let double_width = self.bgsc[layer] & 1 != 0;
+        !(!double_width && self.bg_hofs[layer] == 0 && self.bg_vofs[layer] == 0)
+    }
+
+    fn tile_offsets_at(&self, column_index: u16) -> (u16, u16) {
+        let mode = self.bgmode & 7;
+        if !matches!(mode, 2 | 4) {
+            return (0, 0);
+        }
+        let tilemap_addr = ((self.bgsc[2] & 0x7C) as u16) << 8;
+        let double_width = self.bgsc[2] & 1 != 0;
+        let double_height = self.bgsc[2] & 2 != 0;
+        let column_offset = ((((column_index as u32) << 3) + (self.bg_hofs[2] as u32 & !7)) >> 3)
+            & if double_width { 0x3F } else { 0x1F };
+        let row_offset = (self.bg_vofs[2] as u32 >> 3) & if double_height { 0x3F } else { 0x1F };
+        let h_addr = tilemap_addr
+            .wrapping_add(column_offset as u16)
+            .wrapping_add(((row_offset << 5) as u16) & 0x7FFF);
+        let h_offset = self.vram[(h_addr & 0x7FFF) as usize];
+        let tile_offset = column_offset + (row_offset << 5);
+        let v_offset_addr = tilemap_addr.wrapping_add(
+            ((tile_offset as u16).wrapping_add(0x20)) & if double_height { 0x7FF } else { 0x3FF },
+        );
+        let v_offset = self.vram[(v_offset_addr & 0x7FFF) as usize];
+        (h_offset, v_offset)
+    }
+
+    /// Version pure de `get_tilemap_data` pour un pixel latéral (hors
+    /// pipeline de fetch), avec les mêmes formules de tuile/scroll.
+    fn tilemap_data_at(&self, layer: usize, column_index: u16, hi_res: bool) -> (u16, u16) {
+        let li = layer as usize;
+        let mode = self.bgmode & 7;
+        let tilemap_addr = ((self.bgsc[li] & 0x7C) as u16) << 8;
+        let double_width = self.bgsc[li] & 1 != 0;
+        let double_height = self.bgsc[li] & 2 != 0;
+        let large_tiles = self.bgmode & (0x10 << li) != 0;
+        let mut hscroll = self.bg_hofs[li];
+        let mut vscroll = self.bg_vofs[li];
+        if hi_res {
+            hscroll <<= 1;
+        }
+        let (h_offset, v_offset) = if hi_res {
+            (0, 0)
+        } else {
+            self.tile_offsets_at(column_index)
+        };
+        if h_offset != 0 || v_offset != 0 {
+            let enable_bit = if layer == 0 { 0x2000 } else { 0x4000 };
+            if mode == 4 {
+                if h_offset & 0x8000 == 0 && h_offset & enable_bit != 0 {
+                    hscroll = (hscroll & 0x07) | (h_offset & 0x3F8);
+                }
+                if h_offset & 0x8000 != 0 && h_offset & enable_bit != 0 {
+                    vscroll = h_offset & 0x3FF;
+                }
+            } else {
+                if h_offset & enable_bit != 0 {
+                    hscroll = (hscroll & 0x07) | (h_offset & 0x3F8);
+                }
+                if v_offset & enable_bit != 0 {
+                    vscroll = v_offset & 0x3FF;
+                }
+            }
+        }
+        if hi_res {
+            hscroll >>= 1;
+        }
+        let real_y = self.real_y_for_fetch(li, false);
+        let row = (real_y.wrapping_add(vscroll)) >> if large_tiles { 4 } else { 3 };
+        let addr_vertical = if double_height {
+            (row & 0x20) << if double_width { 6 } else { 5 }
+        } else {
+            0
+        };
+        let base_offset = tilemap_addr
+            .wrapping_add(addr_vertical)
+            .wrapping_add((row & 0x1F) << 5);
+        let mut column = column_index.wrapping_add(hscroll >> 3);
+        if !hi_res && large_tiles {
+            column >>= 1;
+        }
+        let addr = base_offset
+            .wrapping_add(column & 0x1F)
+            .wrapping_add(if double_width {
+                (column & 0x20) << 5
+            } else {
+                0
+            });
+        let tilemap_data = self.vram[(addr & 0x7FFF) as usize];
+        (tilemap_data, vscroll)
+    }
+
+    /// Version pure de `get_chr_data` (écrit `chr_data[off]` dans `td`).
+    #[allow(clippy::too_many_arguments)]
+    fn fill_chr_direct(
+        &self,
+        td: &mut TileData,
+        layer: usize,
+        column: u16,
+        plane: u8,
+        bpp: u8,
+        hi_res: bool,
+        second_tile: bool,
+    ) {
+        let li = layer as usize;
+        let tilemap_data = td.tilemap_data;
+        let vscroll = td.vscroll;
+        let large_tiles = self.bgmode & (0x10 << li) != 0;
+        let chr_addr = (self.bg_nba[li] as u16) << 12;
+        let large_tile_width = hi_res || large_tiles;
+        let v_mirror = tilemap_data & 0x8000 != 0;
+        let h_mirror = tilemap_data & 0x4000 != 0;
+        let real_y = self.real_y_for_fetch(li, true);
+        let mut use_second = second_tile;
+        if !hi_res && large_tiles {
+            use_second = (((column << 3) + self.bg_hofs[li]) & 0x08) == 0x08;
+        }
+        let mut tile_index = tilemap_data & 0x3FF;
+        if large_tiles {
+            let ybit = (real_y.wrapping_add(vscroll) & 0x08) != 0;
+            if ybit {
+                tile_index = tile_index.wrapping_add(if v_mirror { 0 } else { 16 });
+            } else {
+                tile_index = tile_index.wrapping_add(if v_mirror { 16 } else { 0 });
+            }
+        }
+        if large_tile_width {
+            tile_index = tile_index.wrapping_add(if use_second {
+                if h_mirror { 0 } else { 1 }
+            } else if h_mirror {
+                1
+            } else {
+                0
+            });
+        }
+        tile_index &= 0x3FF;
+        let tile_start = chr_addr.wrapping_add(tile_index.wrapping_mul(4 * bpp as u16));
+        let base_y_offset = (real_y.wrapping_add(vscroll) & 0x07) as u8;
+        let y_offset = if v_mirror {
+            7 - base_y_offset
+        } else {
+            base_y_offset
+        } as u16;
+        let pixel_start = tile_start
+            .wrapping_add(y_offset)
+            .wrapping_add((plane as u16) << 3);
+        let word = self.vram[(pixel_start & 0x7FFF) as usize];
+        let off = plane as usize + if second_tile { (bpp / 2) as usize } else { 0 };
+        if off < 4 {
+            td.chr_data[off] = word;
+        }
+    }
+
+    fn load_tile_direct(&self, layer: usize, column: u16, hi_res: bool) -> TileData {
+        let (tilemap_data, vscroll) = self.tilemap_data_at(layer, column, hi_res);
+        let mut td = TileData {
+            tilemap_data,
+            vscroll,
+            chr_data: [0; 4],
+        };
+        let mode = self.bgmode & 7;
+        match mode {
+            0 => self.fill_chr_direct(&mut td, layer, column, 0, 2, false, false),
+            1 => match layer {
+                0 | 1 => {
+                    self.fill_chr_direct(&mut td, layer, column, 0, 4, false, false);
+                    self.fill_chr_direct(&mut td, layer, column, 1, 4, false, false);
+                }
+                2 => self.fill_chr_direct(&mut td, layer, column, 0, 2, false, false),
+                _ => {}
+            },
+            2 => {
+                if layer < 2 {
+                    self.fill_chr_direct(&mut td, layer, column, 0, 4, false, false);
+                    self.fill_chr_direct(&mut td, layer, column, 1, 4, false, false);
+                }
+            }
+            3 => match layer {
+                0 => {
+                    for plane in 0..4 {
+                        self.fill_chr_direct(&mut td, layer, column, plane, 8, false, false);
+                    }
+                }
+                1 => {
+                    self.fill_chr_direct(&mut td, layer, column, 0, 4, false, false);
+                    self.fill_chr_direct(&mut td, layer, column, 1, 4, false, false);
+                }
+                _ => {}
+            },
+            4 => match layer {
+                0 => {
+                    for plane in 0..4 {
+                        self.fill_chr_direct(&mut td, layer, column, plane, 8, false, false);
+                    }
+                }
+                1 => self.fill_chr_direct(&mut td, layer, column, 0, 2, false, false),
+                _ => {}
+            },
+            5 => match layer {
+                0 => {
+                    self.fill_chr_direct(&mut td, layer, column, 0, 4, true, false);
+                    self.fill_chr_direct(&mut td, layer, column, 1, 4, true, false);
+                    self.fill_chr_direct(&mut td, layer, column, 0, 4, true, true);
+                    self.fill_chr_direct(&mut td, layer, column, 1, 4, true, true);
+                }
+                1 => {
+                    self.fill_chr_direct(&mut td, layer, column, 0, 2, true, false);
+                    self.fill_chr_direct(&mut td, layer, column, 0, 2, true, true);
+                }
+                _ => {}
+            },
+            6 => {
+                if layer == 0 {
+                    self.fill_chr_direct(&mut td, layer, column, 0, 4, true, false);
+                    self.fill_chr_direct(&mut td, layer, column, 1, 4, true, false);
+                    self.fill_chr_direct(&mut td, layer, column, 0, 4, true, true);
+                    self.fill_chr_direct(&mut td, layer, column, 1, 4, true, true);
+                }
+            }
+            _ => {}
+        }
+        td
+    }
+
+    /// Échantillonne une BG hors pipeline de fetch pour les colonnes latérales
+    /// (modes 0–4 et 7). Les sprites restent limités à la zone native 256 px.
+    fn sample_bg_wide(&self, layer: usize, x: i32, row: usize) -> Option<LayerPixel> {
+        let mode = self.bgmode & 7;
+        if mode == 7 {
+            return self.sample_mode7(layer, x, row);
+        }
+        if mode == 5 || mode == 6 {
+            return None;
+        }
+        if !self.wide_bg_layer_enabled(layer) {
+            return None;
+        }
+        let bpp = match (mode, layer) {
+            (0, 0..=3) => 2,
+            (1, 0 | 1) => 4,
+            (1, 2) => 2,
+            (2, 0 | 1) => 4,
+            (3, 0) => 8,
+            (3, 1) => 4,
+            (4, 0) => 8,
+            (4, 1) => 2,
+            _ => return None,
+        };
+        let mosaic_en = (self.mosaic & (1 << layer)) != 0;
+        let mosaic_size = self.mosaic_size() as i32;
+        let sx = if mosaic_en {
+            x.div_euclid(mosaic_size) * mosaic_size
+        } else {
+            x
+        };
+        let hscroll = self.bg_hofs[layer] as i32;
+        let lookup = (sx + (hscroll & 7)).div_euclid(8);
+        let td = self.load_tile_direct(layer, lookup as u16, false);
+        let tilemap_data = td.tilemap_data;
+        let hmirror = tilemap_data & 0x4000 != 0;
+        let xoffset = ((sx + hscroll) & 7) as u32;
+        let shift = if hmirror { xoffset } else { 7 - xoffset };
+        let color = tile_pixel_color(bpp, &td.chr_data, shift);
+        if color == 0 {
+            return None;
+        }
+        let palette = ((tilemap_data >> 10) & 7) as u8;
+        let prio = ((tilemap_data >> 13) & 1) as u8;
+        self.bg_pixel_to_layer(mode, layer, color, palette, prio)
+    }
+
+    fn sample_bg_halves_wide(
+        &mut self,
+        layer: usize,
+        x: i32,
+        row: usize,
+    ) -> (Option<LayerPixel>, Option<LayerPixel>) {
+        let mode = self.bgmode & 7;
+        if mode != 5 && mode != 6 {
+            let px = self.sample_bg_wide(layer, x, row);
+            return (px, px);
+        }
+        if !self.wide_bg_layer_enabled(layer) {
+            return (None, None);
+        }
+        let bpp = match (mode, layer) {
+            (5, 0) => 4,
+            (5, 1) => 2,
+            (6, 0) => 4,
+            _ => return (None, None),
+        };
+        let xd = x;
+        let hscroll_orig = self.bg_hofs[layer] as i32;
+        let lookup = (xd + (hscroll_orig & 0x07)) >> 2;
+        let chr_offset = ((lookup & 1) * (bpp as i32) / 2) as usize;
+        let lookup_idx = lookup >> 1;
+        let td = self.load_tile_direct(layer, lookup_idx as u16, true);
+        let tilemap_data = td.tilemap_data;
+        let hmirror = tilemap_data & 0x4000 != 0;
+        let hscroll = hscroll_orig << 1;
+        let main_shift = {
+            let xo = (((xd << 1) + 1 + hscroll) & 0x07) as u32;
+            if hmirror { xo } else { 7 - xo }
+        };
+        let sub_shift = {
+            let xo = (((xd << 1) + hscroll) & 0x07) as u32;
+            if hmirror { xo } else { 7 - xo }
+        };
+        let mut main_color = tile_pixel_color_off(bpp, &td.chr_data, chr_offset, main_shift);
+        let mut sub_color = tile_pixel_color_off(bpp, &td.chr_data, chr_offset, sub_shift);
+        let mut palette = ((tilemap_data >> 10) & 7) as u8;
+        let mut prio = ((tilemap_data >> 13) & 1) as u8;
+        let apply_mosaic = ((self.mosaic & (1 << layer)) != 0)
+            && (self.mosaic_size() > 1 || mode == 5 || mode == 6);
+        if apply_mosaic {
+            let size = self.mosaic_size() as i32;
+            let counter = xd.rem_euclid(size);
+            if counter == 0 {
+                main_color = sub_color;
+                self.hires_mosaic_color[layer] = ((palette as u16) << 8) | main_color as u16;
+                self.hires_mosaic_priority[layer] = prio;
+            } else {
+                let saved = self.hires_mosaic_color[layer];
+                main_color = (saved & 0xFF) as u8;
+                palette = (saved >> 8) as u8;
+                prio = self.hires_mosaic_priority[layer];
+                sub_color = main_color;
+            }
+        }
+        let main_px = if main_color == 0 {
+            None
+        } else {
+            self.bg_pixel_to_layer(mode, layer, main_color, palette, prio)
+        };
+        let sub_px = if sub_color == 0 {
+            None
+        } else {
+            self.bg_pixel_to_layer(mode, layer, sub_color, palette, prio)
+        };
+        (main_px, sub_px)
+    }
+
+    fn sample_screens_wide_halves(
+        &mut self,
+        x: i32,
+        row_active: usize,
+    ) -> (Option<LayerPixel>, Option<LayerPixel>) {
+        let mut main: Option<LayerPixel> = None;
+        let mut sub: Option<LayerPixel> = None;
+        let win_x = Self::wide_window_x(x);
+        for layer in 0..4 {
+            let bit = 1u8 << layer;
+            if (self.tm | self.ts) & bit == 0 {
+                continue;
+            }
+            let (m, s) = self.sample_bg_halves_wide(layer, x, row_active);
+            let win = self.layer_win_mask(layer, win_x);
+            if let Some(px) = m {
+                if self.tm & bit != 0
+                    && (self.tmw & bit == 0 || !win)
+                    && main.is_none_or(|c| px.rank > c.rank)
+                {
+                    main = Some(px);
+                }
+            }
+            if let Some(px) = s {
+                if self.ts & bit != 0
+                    && (self.tsw & bit == 0 || !win)
+                    && sub.is_none_or(|c| px.rank > c.rank)
+                {
+                    sub = Some(px);
+                }
+            }
+        }
+        (main, sub)
+    }
+
+    fn compute_wide_rgb(&self, x: i32, row_active: usize) -> (u8, u8, u8) {
+        let mut bg_samples: [Option<LayerPixel>; 4] = [None; 4];
+        for (layer, sample) in bg_samples.iter_mut().enumerate() {
+            if (self.tm | self.ts) & (1 << layer) == 0 {
+                continue;
+            }
+            *sample = self.sample_bg_wide(layer, x, row_active);
+        }
+        let win_x = Self::wide_window_x(x);
+        let mut main: Option<LayerPixel> = None;
+        let mut sub: Option<LayerPixel> = None;
+        for (layer, sample) in bg_samples.iter().enumerate() {
+            if let Some(px) = *sample {
+                let win = self.layer_win_mask(layer, win_x);
+                if self.tm & (1 << layer) != 0
+                    && (self.tmw & (1 << layer) == 0 || !win)
+                    && main.is_none_or(|m| px.rank > m.rank)
+                {
+                    main = Some(px);
+                }
+                if self.ts & (1 << layer) != 0
+                    && (self.tsw & (1 << layer) == 0 || !win)
+                    && sub.is_none_or(|m| px.rank > m.rank)
+                {
+                    sub = Some(px);
+                }
+            }
+        }
+        let backdrop = LayerPixel {
+            r: self.cgram[0] as u8 & 0x1F,
+            g: ((self.cgram[0] >> 5) & 0x1F) as u8,
+            b: ((self.cgram[0] >> 10) & 0x1F) as u8,
+            layer: 5,
+            rank: 0,
+            obj_palette: 0,
+        };
+        let sub_present = sub.is_some();
+        let main = main.unwrap_or(backdrop);
+        let sub = sub.unwrap_or(backdrop);
+        let color_group = self.wobjsel >> 4;
+        let color_logic = (self.wobjlog >> 2) & 3;
+        let inside_color = self.window_mask(win_x, color_group, color_logic);
+        let math_layer_enabled = match main.layer {
+            0..=3 => (self.cgadsub & (1 << main.layer)) != 0,
+            4 => (self.cgadsub & 0x10) != 0 && main.obj_palette >= 4,
+            5 => (self.cgadsub & 0x20) != 0,
+            _ => false,
+        };
+        let mut main_c = [main.r, main.g, main.b];
+        let sub_c = [sub.r, sub.g, sub.b];
+        self.apply_color_math_pixel(
+            &mut main_c,
+            sub_c,
+            math_layer_enabled,
+            inside_color,
+            sub_present,
+        );
+        let brightness = self.inidisp & 0x0F;
+        if self.inidisp & 0x80 != 0 || brightness == 0 {
+            (0, 0, 0)
+        } else {
+            (
+                Self::scale_channel(main_c[0], brightness),
+                Self::scale_channel(main_c[1], brightness),
+                Self::scale_channel(main_c[2], brightness),
+            )
+        }
+    }
+
+    fn render_wide_hires_dot(
+        &mut self,
+        virtual_x: i32,
+        row_active: usize,
+        out_dot: usize,
+        first: bool,
+    ) {
+        if self.inidisp & 0x80 != 0 {
+            self.hires_prev_main = [0; 3];
+            self.hires_prev_allow = false;
+            self.hires_prev_sub_present = false;
+            self.write_highres_pair(out_dot, row_active, (0, 0, 0), (0, 0, 0));
+            return;
+        }
+        let backdrop = LayerPixel {
+            r: self.cgram[0] as u8 & 0x1F,
+            g: ((self.cgram[0] >> 5) & 0x1F) as u8,
+            b: ((self.cgram[0] >> 10) & 0x1F) as u8,
+            layer: 5,
+            rank: 0,
+            obj_palette: 0,
+        };
+        let (main_opt, sub_opt) = self.sample_screens_wide_halves(virtual_x, row_active);
+        let main_allow = match main_opt {
+            Some(px) => match px.layer {
+                0..=3 => (self.cgadsub & (1 << px.layer)) != 0,
+                4 => (self.cgadsub & 0x10) != 0 && px.obj_palette >= 4,
+                _ => false,
+            },
+            None => (self.cgadsub & 0x20) != 0,
+        };
+        let sub_present = sub_opt.is_some();
+        let main_px = main_opt.unwrap_or(backdrop);
+        let sub_px = sub_opt.unwrap_or(backdrop);
+        let main_orig = [main_px.r, main_px.g, main_px.b];
+        let mut main_c = main_orig;
+        let sub_orig = [sub_px.r, sub_px.g, sub_px.b];
+        let mut sub_c = sub_orig;
+        let win_x = Self::wide_window_x(virtual_x);
+        let color_group = self.wobjsel >> 4;
+        let color_logic = (self.wobjlog >> 2) & 3;
+        let is_inside = self.window_mask(win_x, color_group, color_logic);
+        if first {
+            self.apply_color_math_pixel(&mut sub_c, [0; 3], main_allow, is_inside, sub_present);
+        } else {
+            let prev_main = self.hires_prev_main;
+            let prev_allow = self.hires_prev_allow;
+            let prev_sub = self.hires_prev_sub_present;
+            self.apply_color_math_pixel(&mut sub_c, prev_main, prev_allow, is_inside, prev_sub);
+        }
+        self.apply_color_math_pixel(&mut main_c, sub_orig, main_allow, is_inside, sub_present);
+        let brightness = self.inidisp & 0x0F;
+        let scale5 = |v: u8| -> u8 { ((v as u32 * brightness as u32) / 15).min(31) as u8 };
+        let main5 = [scale5(main_c[0]), scale5(main_c[1]), scale5(main_c[2])];
+        let sub5 = [scale5(sub_c[0]), scale5(sub_c[1]), scale5(sub_c[2])];
+        self.hires_prev_main = main_orig;
+        self.hires_prev_allow = main_allow;
+        self.hires_prev_sub_present = sub_present;
+        self.write_highres_pair(
+            out_dot,
+            row_active,
+            Self::rgb_from_5(sub5),
+            Self::rgb_from_5(main5),
+        );
+    }
+
     fn sample_screens_hires(
         &mut self,
         x: u16,
@@ -2178,11 +2823,12 @@ impl Ppu {
 
     fn render_hires_dot(&mut self, x: usize, row_active: usize) {
         let x16 = x as u16;
+        let out_x = x + self.frame_margin;
         if self.inidisp & 0x80 != 0 {
             self.hires_prev_main = [0; 3];
             self.hires_prev_allow = false;
             self.hires_prev_sub_present = false;
-            self.write_highres_pair(x, row_active, (0, 0, 0), (0, 0, 0));
+            self.write_highres_pair(out_x, row_active, (0, 0, 0), (0, 0, 0));
             return;
         }
         let backdrop = LayerPixel {
@@ -2214,7 +2860,7 @@ impl Ppu {
         let color_logic = (self.wobjlog >> 2) & 3;
         let is_inside = self.window_mask(x16, color_group, color_logic);
 
-        if x == 0 {
+        if x == 0 && self.frame_margin == 0 {
             self.apply_color_math_pixel(&mut sub_c, [0; 3], main_allow, is_inside, sub_present);
         } else {
             let prev_main = self.hires_prev_main;
@@ -2237,7 +2883,7 @@ impl Ppu {
             self.internal_cgram_address = 0;
         }
         self.write_highres_pair(
-            x,
+            out_x,
             row_active,
             Self::rgb_from_5(sub5),
             Self::rgb_from_5(main5),
@@ -2359,20 +3005,27 @@ impl Ppu {
         if self.live_screen_interlace() {
             self.interlaced_frame = true;
         }
+        let margin = self.frame_margin;
         if !self.high_res_output {
             let rgb = self.compute_standard_rgb(x, row_active);
             if self.ts == 0 && self.inidisp & 0x80 == 0 {
                 self.internal_cgram_address = 0;
             }
             let row = row_active + self.row_offset;
-            self.write_pixel(row, x, rgb);
-            self.line_drawn = self.line_drawn.max(x + 1);
+            self.write_pixel(row, x + margin, rgb);
+            self.line_drawn = self.line_drawn.max(x + margin + 1);
             return;
         }
         let double_width = self.live_double_width();
         let interlace = self.live_screen_interlace();
         if double_width {
             self.render_hires_dot(x, row_active);
+            if x == 255 && margin > 0 {
+                for i in 0..margin {
+                    let vx = 256 + i as i32;
+                    self.render_wide_hires_dot(vx, row_active, 256 + margin + i, false);
+                }
+            }
         } else {
             // Entrelacement ou pseudo hi-res sans double largeur : image
             // standard dupliquée horizontalement (et verticalement si non
@@ -2383,18 +3036,19 @@ impl Ppu {
             }
             let scanline = row_active + self.row_offset;
             let y0 = scanline * 2;
+            let out_dot = x + margin;
             if interlace {
                 let y = y0 + if self.field { 1 } else { 0 };
-                self.write_pixel(y, x * 2, rgb);
-                self.write_pixel(y, x * 2 + 1, rgb);
+                self.write_pixel(y, out_dot * 2, rgb);
+                self.write_pixel(y, out_dot * 2 + 1, rgb);
             } else {
                 for y in [y0, y0 + 1] {
-                    self.write_pixel(y, x * 2, rgb);
-                    self.write_pixel(y, x * 2 + 1, rgb);
+                    self.write_pixel(y, out_dot * 2, rgb);
+                    self.write_pixel(y, out_dot * 2 + 1, rgb);
                 }
             }
         }
-        self.line_drawn = self.line_drawn.max(x + 1);
+        self.line_drawn = self.line_drawn.max(x + margin + 1);
     }
 }
 
@@ -2574,6 +3228,135 @@ mod tests {
         }
         let off = (20 * 512 + 4) * 3;
         assert_eq!(&ppu.fb[off..off + 3], &[255, 0, 0]);
+    }
+
+    #[test]
+    fn widescreen_geometry_preserves_native_mode() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.begin_frame(224, false);
+        assert_eq!((ppu.width, ppu.height, ppu.row_offset), (256, 239, 7));
+        assert_eq!(ppu.frame_margin(), 0);
+        ppu.set_widescreen(true);
+        ppu.begin_frame(224, false);
+        assert_eq!((ppu.width, ppu.height, ppu.row_offset), (352, 224, 0));
+        assert_eq!(ppu.frame_margin(), WIDESCREEN_MARGIN);
+        assert_eq!(ppu.frame_rgb().len(), 352 * 224 * 3);
+        // Overscan actif : 239 lignes actives conservées.
+        ppu.begin_frame(239, true);
+        assert_eq!((ppu.width, ppu.height), (352, 239));
+        // Hi-res (mode 5) : 2 pixels par dot, lignes actives doublées.
+        ppu.setini = 0;
+        ppu.bgmode = 5;
+        ppu.begin_frame(224, false);
+        assert_eq!((ppu.width, ppu.height, ppu.row_offset), (704, 448, 0));
+        // Retour natif : dimensions Mesen inchangées.
+        ppu.set_widescreen(false);
+        ppu.begin_frame(224, false);
+        assert_eq!((ppu.width, ppu.height, ppu.row_offset), (512, 478, 7));
+    }
+
+    #[test]
+    fn wide_bg_sampler_matches_native_pipeline() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 1; // BG1/BG2 4bpp, BG3 2bpp
+        ppu.bgsc[0] = 0x10; // tilemap BG1 à 0x1000
+        ppu.bg_nba[0] = 0; // CHR à 0x0000
+        ppu.bg_hofs[0] = 0x0015;
+        ppu.bg_vofs[0] = 0x0007;
+        ppu.bg_hofs[1] = 0x00F3;
+        ppu.bg_vofs[1] = 0x0011;
+        ppu.bgsc[1] = 0x14; // tilemap BG2 à 0x1400
+        ppu.bg_nba[1] = 1; // CHR à 0x1000
+        ppu.tm = 0x03;
+        ppu.inidisp = 0x0F;
+        ppu.cur_scanline = 5;
+        for i in 0..2048usize {
+            ppu.vram[i] = (i as u16).wrapping_mul(0x9E37) ^ 0x5A5A;
+        }
+        // Remplit le pipeline de prélecture exactement comme pendant une ligne.
+        ppu.h_offset = 0;
+        ppu.v_offset = 0;
+        ppu.fetch_bg_start = 0;
+        ppu.fetch_bg_end = 0;
+        ppu.fetch_bg_to(263);
+        for layer in 0..2usize {
+            for x in 0..256usize {
+                let native = ppu.sample_bg(layer, x as u16, 0);
+                let wide = ppu.sample_bg_wide(layer, x as i32, 0);
+                match (native, wide) {
+                    (None, None) => {}
+                    (Some(a), Some(b)) => {
+                        assert_eq!(
+                            (a.r, a.g, a.b, a.layer, a.rank),
+                            (b.r, b.g, b.b, b.layer, b.rank),
+                            "layer {layer} x={x}"
+                        );
+                    }
+                    (a, b) => panic!("divergence layer {layer} x={x}: {a:?} vs {b:?}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn wide_hires_bg_sampler_matches_native_pipeline() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 5; // BG1 4bpp hi-res, BG2 2bpp
+        ppu.bgsc[0] = 0x10;
+        ppu.bg_nba[0] = 0;
+        ppu.bgsc[1] = 0x14;
+        ppu.bg_nba[1] = 1;
+        ppu.bg_hofs[0] = 0x0017;
+        ppu.bg_vofs[0] = 0x0005;
+        ppu.bg_hofs[1] = 0x00D5;
+        ppu.bg_vofs[1] = 0x0009;
+        ppu.tm = 0x03;
+        ppu.inidisp = 0x0F;
+        ppu.cur_scanline = 4;
+        for i in 0..8192usize {
+            ppu.vram[i] = (i as u16).wrapping_mul(0x9E37) ^ 0xA55A;
+        }
+        ppu.h_offset = 0;
+        ppu.v_offset = 0;
+        ppu.fetch_bg_start = 0;
+        ppu.fetch_bg_end = 0;
+        ppu.fetch_bg_to(263);
+        for layer in 0..2usize {
+            for x in 0..256usize {
+                let native = ppu.sample_bg_halves(layer, x as u16, 0);
+                let wide = ppu.sample_bg_halves_wide(layer, x as i32, 0);
+                let cmp = |a: Option<LayerPixel>, b: Option<LayerPixel>| match (a, b) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => {
+                        (a.r, a.g, a.b, a.layer, a.rank) == (b.r, b.g, b.b, b.layer, b.rank)
+                    }
+                    _ => false,
+                };
+                assert!(cmp(native.0, wide.0), "main layer {layer} x={x}");
+                assert!(cmp(native.1, wide.1), "sub layer {layer} x={x}");
+            }
+        }
+    }
+
+    #[test]
+    fn widescreen_renders_side_backdrop_without_clearing_wide_rows() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.cgram[0] = 0x001F; // backdrop rouge
+        ppu.inidisp = 0x0F;
+        ppu.tm = 0;
+        ppu.set_widescreen(true);
+        ppu.begin_frame(224, false);
+        ppu.prepare_line(1, 0);
+        let px = |col: usize| {
+            let off = col * 3;
+            (ppu.fb[off], ppu.fb[off + 1], ppu.fb[off + 2])
+        };
+        assert_eq!(px(0), (255, 0, 0));
+        assert_eq!(px(351), (255, 0, 0));
+        ppu.render_pixel(0, 0);
+        assert_eq!(px(WIDESCREEN_MARGIN), (255, 0, 0));
+        ppu.send_frame();
+        assert_eq!(px(0), (255, 0, 0));
     }
 
     #[test]

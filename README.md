@@ -109,7 +109,12 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
   - **résolution interne 16:9** : `720P` (1280×720), `1080P` (1920×1080),
     `1440P` (2560×1440) ou `4K UHD` (3840×2160) — **4K UHD par défaut** ;
   - **filtre** : `NEAREST`, `LINEAIRE`, `SCANLINES` ;
-  - **aspect** : `16:9` (plein cadre par défaut), `4:3` ou `NATIF` ;
+  - **aspect** : `16:9 ACTIF` (défaut), `4:3` ou `NATIF` ;
+    en `16:9 ACTIF`, le PPU étend le rendu à **352×224** (48 colonnes
+    supplémentaires de chaque côté, 704×448 en hi-res) : les BG défilantes
+    (modes 0–4, 5–6 et Mode 7) sont élargies sans distorsion ; les BG fixes
+    plein écran (HUD/menus à scroll 0) ne sont pas étendues et les sprites
+    restent limités à la zone native 256 px (pas de patch de gameplay) ;
   - **taille de fenêtre 16:9** : 1280×720, 1920×1080, 2560×1440 ou
     3840×2160 ;
   - **plein écran** et **affichage des IPS** ;
