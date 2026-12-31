@@ -1662,10 +1662,11 @@ impl Frontend {
     /// Boucle principale : exécute la SNES frame par frame et affiche. Si
     /// `max_frames` est `Some(n)`, s'arrête après n frames.
     pub fn run(&mut self, snes: &mut Snes, max_frames: Option<u64>) -> Result<(), String> {
-        snes.reset();
+        // Activer le widescreen avant le reset (la frame 1 est étendue).
         snes.bus
             .ppu
             .set_widescreen(self.settings.aspect == AspectMode::Widescreen16x9);
+        snes.reset();
         let start_frame = snes.frames();
         let mut done = 0u64;
         // Période moyenne d'une frame : NTSC 60,0988 Hz (357 366 clocks

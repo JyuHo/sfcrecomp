@@ -844,8 +844,10 @@ fn run_headless(
         sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
         println!("Backend : recompilé ({})", dir.display());
     }
-    snes.reset();
+    // Active le widescreen avant le reset : `reset_machine` appelle
+    // `begin_frame`, la frame 1 doit déjà avoir la géométrie étendue.
     snes.bus.ppu.set_widescreen(widescreen);
+    snes.reset();
     load_sram_file(&mut snes, rom);
     if hash_frames {
         snes.bus.record_hashes = true;

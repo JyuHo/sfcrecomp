@@ -308,7 +308,7 @@ documenté ; build Linux/GCC + Windows/MSVC validé en CI ; passe UBSan OK.
 | A5 | Fenêtres/color math : `ignore window` (`none`/`outside`/`outside&always`/`all`), x de repli `I` réglable, stretch windowing `S2` (`f(x)=2x−128`) | P1 | 2–3 j | tests fenêtres/HDMA/color math ; F-Zero/FF VI scenarios synthétiques |
 | A6 | Validation widescreen : captures/diffs par frame, comparaison locale bsnes-hd (pas MesenCE), tests synthétiques couche par couche, budget de performance | P1 | 2 j | suite unitaire + captures de référence ; 4:3 bit-identique ; pas de régression audio/IPS |
 
-**M5-A livré au 2026-12-31 (A1–A5, A6 partiel)** :
+**M5-A livré au 2026-12-31 (A1–A6)** :
 - **A1** `WidescreenConfig`, parseur/sérialiseur `.bso`, découverte `<rom>.bso`, CLI `--bso` ;
 - **A3** sprites dans les marges (`safe`/`unsafe`/`clip`), OAM X 9 bits, buffers
   512 dots (marge max 128), `safe` exclut x=256 (micro-divergence assumée) ;
@@ -326,12 +326,16 @@ documenté ; build Linux/GCC + Windows/MSVC validé en CI ; passe UBSan OK.
   `256+2m`/`512+4m`, marqueurs `m` (lignes pointillées / assombrissement dans
   les marges), clés `p`/`o` exposées et documentées ; marge 0 = géométrie native
   256×239/512×478 exacte ;
-- **A6 partiel** : tests synthétiques couche par couche (fenêtres, HDMA,
-  marqueurs, géométrie, CropAuto hi-res par demi-pixel), hashes 4:3 et wide par
-  défaut identiques avant/après A5/A2 (F-Zero/Zelda/Aladdin 120–900 frames) ;
-  restent la comparaison locale bsnes-hd et le branchement UI-2
-  ratio/PAR/overscan/marqueurs dans l'overlay F1 (le PPU expose déjà
-  `config.margin()`, `frame_dimensions()`).
+- **A6** (commit `66305b7`) : driver synthétique `render_frame_reference`
+  (11 hashes de référence : bg, obj safe/unsafe, win + color math + S2/Outside,
+  marker W=128, mode7), test 4:3 hostile bit-identique, budget perf synthétique
+  informatif (large 48 ~1,39×, large 128 ~1,91× vs natif), 4:3 bit-identique
+  et non-régression audio/IPS ; la comparaison pixel à pixel avec bsnes-hd
+  reste locale (binaire externe non embarqué). Frame 1 : corrigée depuis pour
+  être étendue dès le lancement (voir `run_headless`/frontend : `set_widescreen`
+  avant `reset`, test CI `widescreen_is_active_from_first_frame`). Reste le
+  branchement UI-2 ratio/PAR/overscan/marqueurs dans l'overlay F1 (le PPU
+  expose déjà `config.margin()`, `frame_dimensions()`).
 
 ### M5-B — Pipeline ROM BPS/IPS + base de hashs (P0–P1, ~5–7 j)
 
@@ -358,6 +362,14 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > déclaratives (`gates` dans les profils d'overrides : WRAM 8/16 bits + mode BG,
 > évaluées par frame côté runtime, fail-closed, compatibles kill-switches) —
 > voir `docs/OUTILS-AUTEUR.md` et `docs/OVERRIDES.md`.
+>
+> **M5-C3 livré (2026-12-31, commit `3d71f9c`)** : `docs/PATTERNS-WIDESCREEN.md`
+> (checklist P1–P16 adaptée sfcrecomp, tableau clés BSO ↔ patterns, workflow,
+> checklist par profil) et profil pilote Mode 7 F-Zero (recette `.bso`
+> `w2s0W48`, aucun override requis, validé localement : centre 256×224
+> identique sur 119/119 frames comparables, hashes 4:3/wide déterministes,
+> aucun hash/ROM/profil commercial dans le dépôt). C4 (profil 2D BG 64 tuiles)
+> et C5 (shadow tilemap) restent à faire.
 >
 > **M5-C2 livré (2026-12-31)** : framework d'overrides/hooks déclaratif
 > (`overrides.rs`, `docs/OVERRIDES.md`) — profil JSON par hash ROM/versions

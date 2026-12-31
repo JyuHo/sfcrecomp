@@ -172,6 +172,55 @@ fn trace_ppu_and_dump_frames_synthetic() {
 }
 
 #[test]
+fn widescreen_is_active_from_first_frame() {
+    let dir = setup_dir("wide_first");
+    let rom_path = dir.join("synthetic.sfc");
+    fs::write(&rom_path, make_rom()).unwrap();
+    let native_rgb = dir.join("native.rgb");
+    let wide_rgb = dir.join("wide.rgb");
+    let native = run_cli(&[
+        "run",
+        "--headless",
+        "--frames",
+        "1",
+        "--dump-frame",
+        native_rgb.to_str().unwrap(),
+        rom_path.to_str().unwrap(),
+    ]);
+    assert!(
+        native.status.success(),
+        "{}",
+        String::from_utf8_lossy(&native.stderr)
+    );
+    let wide = run_cli(&[
+        "run",
+        "--headless",
+        "--frames",
+        "1",
+        "--widescreen",
+        "--dump-frame",
+        wide_rgb.to_str().unwrap(),
+        rom_path.to_str().unwrap(),
+    ]);
+    assert!(
+        wide.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wide.stderr)
+    );
+    assert_eq!(
+        fs::read(&native_rgb).unwrap().len(),
+        256 * 239 * 3,
+        "frame 1 native"
+    );
+    assert_eq!(
+        fs::read(&wide_rgb).unwrap().len(),
+        352 * 224 * 3,
+        "frame 1 déjà en géométrie widescreen"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn recompile_with_wla_sym_maps_blocks() {
     let dir = setup_dir("sym");
     let rom_path = dir.join("synthetic.sfc");

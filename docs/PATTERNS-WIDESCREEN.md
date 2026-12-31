@@ -127,7 +127,12 @@ Pour chaque pattern : **invariant** / **levier sfcrecomp** / **contrôle 4:3**.
   native seule), `beforeLine`/`afterLine` (`<N`/`>N`, ex. HUD en haut ou bas
   d'écran), `crop`/`cropAuto` ; pour les HUD dessinés en sprites, `s=2` (clip)
   ou `s=0` (safe). Côté overrides : fonctionnalités dédiées avec kill-switch
-  (`features`), jamais un test sur un octet ambigu.
+  (`features`), jamais un test sur un octet ambigu. Utiliser
+  `scan-camera` ([OUTILS-AUTEUR.md](OUTILS-AUTEUR.md)) pour identifier les
+  variables d'état fiables, puis les `gates` (`wram8`/`wram16`/`bgmode`,
+  fail-closed, évaluées par frame côté runtime Rust — voir
+  [OVERRIDES.md](OVERRIDES.md)) pour conditionner une fonctionnalité ; ne
+  jamais lire la WRAM dans un hook via `rt->read8` (cycle bus).
 - **Contrôle 4:3** : tests de seuils/lignes/disable/crop et
   `wide_policy_not_applied_in_native_4_3` ; vérifier au `--trace-ppu` que le
   mode/état choisi ne bascule pas pendant les effets.
@@ -136,9 +141,12 @@ Pour chaque pattern : **invariant** / **levier sfcrecomp** / **contrôle 4:3**.
 - **Invariant** : un mode « en jeu » peut rester actif pendant une cinématique
   ou un fondu ; n'activer les hooks que sur un état réellement vivant.
 - **Levier** : `w=2` (Mode 7) vs `w=1` (toutes scènes) pour la portée des
-  scènes étendues ; les gates de scène/overrides (conditions sur variables de
-  jeu, voir [OVERRIDES.md](OVERRIDES.md) pour l'état du framework) se testent
-  sur tous les modes (menus, pause, boss, transition).
+  scènes étendues ; les gates de scène/overrides (`gates` : conditions
+  `wram8`/`wram16`/`bgmode`, opérateurs `eq/ne/lt/le/gt/ge`, évaluation par
+  frame, fail-closed, priorité des kill-switches env — voir
+  [OVERRIDES.md](OVERRIDES.md)) se testent sur tous les modes (menus, pause,
+  boss, transition). Un script d'entrées `scan-camera --input` permet de
+  parcourir ces modes et d'observer les variables candidates.
 - **Contrôle 4:3** : hashes 4:3 par mode ; vérifier que les hooks coupés
   (`SFCRECOMP_WS=0`) redonnent exactement la référence.
 
@@ -183,7 +191,10 @@ Pour chaque pattern : **invariant** / **levier sfcrecomp** / **contrôle 4:3**.
   élargie, reste à l'ancre native).
 - **Levier** : deux fonctionnalités d'override distinctes (ex. `spawn` vs
   `spawn-native`) et helpers C séparés ; ne jamais mélanger les deux dans une
-  même règle. BSO `w`/`bg` sans effet sur la logique.
+  même règle. BSO `w`/`bg` sans effet sur la logique. Si une passe ne doit
+  s'activer que dans un état de jeu précis, la conditionner par une `gate`
+  fail-closed (`wram8`/`wram16`/`bgmode`, voir [OVERRIDES.md](OVERRIDES.md))
+  plutôt que par un test dans le code C.
 - **Contrôle 4:3** : `SFCRECOMP_WS_SPAWN=0` et marge 0 → bit-identique ;
   comparer WRAM/hashes de frames.
 
@@ -298,9 +309,11 @@ de ROM local obligatoire, ex. `features: ["cull","spawn","oam"]`, helpers
 ### Résultats locaux (aucun hash brut publié)
 
 - **Géométrie** : 4:3 = 256×239 (224 lignes actives centrées, lignes 7..230),
-  wide = 352×224 (marge 48). Frame 1 en géométrie native dans les deux modes
-  (la bascule de trame intervient à la frame 2 : ordre CLI/PPU connu) ;
-  frames 2..120 en 352×224.
+  wide = 352×224 (marge 48). La frame 1 est désormais étendue elle aussi
+  depuis la correction d'ordre CLI/frontend (`set_widescreen` avant `reset`,
+  test CI `widescreen_is_active_from_first_frame`) ; les mesures de centre
+  ci-dessous portent sur les frames 2..120 capturées avant cette correction
+  (frames 2..120 inchangées).
 - **Centre identique** : sur 120 frames capturées (`--dump-frames`) en 4:3 et
   en wide pilote, les 119 frames comparables (2..120) ont un centre 256×224
   **identique pixel à pixel** (colonnes 48..303 du wide vs lignes 7..230 du
@@ -308,8 +321,9 @@ de ROM local obligatoire, ex. `features: ["cull","spawn","oam"]`, helpers
 - **Hashes 600 frames** : 4:3 déterministe ; 4:3 avec `.bso` pilote = 4:3
   sans `.bso` (configuration inerte à marge 0) ; wide pilote déterministe
   (deux exécutions identiques) et identique au wide par défaut ; 4:3 vs wide :
-  1 frame identique sur 600 (frame 1 en géométrie native), 599 différentes
-  (marges rendues).
+  600/600 frames différentes après correction d'ordre (la frame 1 était
+  native avant la correction : 599/600 différentes à l'époque ; contrôle
+  2 frames après correction : 352×224 et hash distinct dès la frame 1).
 - **Variantes de sprites** (`w2` 300 frames) : `s=0`, `s=1` et `s=2` donnent
   des hashes identiques sur la fenêtre testée (aucun sprite entièrement en
   marge visible pendant ces 300 frames) ; `s=0` reste retenu par défaut
@@ -326,9 +340,10 @@ de ROM local obligatoire, ex. `features: ["cull","spawn","oam"]`, helpers
   externe non embarqué, pas de ROM dans le dépôt/CI) ; elle n'est pas
   automatisée ici.
 - UI-2 (overlay F1 : ratio/PAR/overscan/marqueurs et sélection de profil) et
-  les gates de scène/édition graphique de profils ne sont pas encore
-  branchés ; le PPU expose déjà `WidescreenConfig::margin()`,
-  `frame_dimensions()` et la configuration courante.
+  l'édition graphique de profils ne sont pas encore branchés ; le PPU expose
+  déjà `WidescreenConfig::margin()`, `frame_dimensions()` et la configuration
+  courante. Les gates de scène sont disponibles côté profils JSON
+  (`gates`, voir [OVERRIDES.md](OVERRIDES.md)).
 - Aucun override F-Zero n'est fourni : le jeu n'en a pas besoin en Mode 7 ;
   un éventuel profil 2D (BG 64 tuiles) fera l'objet de C4.
 

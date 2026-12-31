@@ -337,6 +337,12 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   actives, sprites unsafe en marge), *Zelda ALTTP*, *Aladdin*, smoke
   géométrie `.bso` W=96/128/1609/1609p1o1 (448/512/384/352 px), smoke GUI SDL
   `dummy` OK.
+- **Widescreen frame 1** : test CLI `widescreen_is_active_from_first_frame`
+  (ROM synthétique, `--frames 1 --widescreen --dump-frame` → 352×224×3 dès la
+  frame 1 ; natif 256×239×3) après correction de l'ordre
+  `set_widescreen`/`reset` en CLI et frontend ; contrôle local F-Zero : hashes
+  4:3 vs wide 600/600 différents (2 frames : 352×224, hash distinct dès la
+  frame 1).
 - **Widescreen A6 — validation de référence synthétique** : driver
   `render_frame_reference` (calqué sur `Bus::process_dot`, sans CPU) et 11
   hashes `Ppu::frame_hash()` figés dans `ppu.rs` (protocole `SFCF` +
