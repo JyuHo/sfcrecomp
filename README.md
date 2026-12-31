@@ -278,6 +278,7 @@ existant — détails dans [docs/TESTING.md](docs/TESTING.md).
 - [Roadmap](docs/ROADMAP.md)
 - [Tests et validation](docs/TESTING.md)
 - [Recherche 16:9 / patchs ASM](docs/RECHERCHE-WIDESCREEN-16-9.md)
+- [Patterns widescreen P1–P16 et profil pilote F-Zero](docs/PATTERNS-WIDESCREEN.md)
 - ADR : [frontière Rust/C](docs/adr/0001-frontiere-rust-c-et-abi.md),
   [temps et synchro](docs/adr/0002-modele-temporel-et-synchronisation.md),
   [état et save states](docs/adr/0003-etat-et-save-states.md),
