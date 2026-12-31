@@ -2174,7 +2174,7 @@ impl Ppu {
     /// Version pure de `get_tilemap_data` pour un pixel latéral (hors
     /// pipeline de fetch), avec les mêmes formules de tuile/scroll.
     fn tilemap_data_at(&self, layer: usize, column_index: u16, hi_res: bool) -> (u16, u16) {
-        let li = layer as usize;
+        let li = layer;
         let mode = self.bgmode & 7;
         let tilemap_addr = ((self.bgsc[li] & 0x7C) as u16) << 8;
         let double_width = self.bgsc[li] & 1 != 0;
@@ -2248,7 +2248,7 @@ impl Ppu {
         hi_res: bool,
         second_tile: bool,
     ) {
-        let li = layer as usize;
+        let li = layer;
         let tilemap_data = td.tilemap_data;
         let vscroll = td.vscroll;
         let large_tiles = self.bgmode & (0x10 << li) != 0;
@@ -2355,13 +2355,11 @@ impl Ppu {
                 }
                 _ => {}
             },
-            6 => {
-                if layer == 0 {
-                    self.fill_chr_direct(&mut td, layer, column, 0, 4, true, false);
-                    self.fill_chr_direct(&mut td, layer, column, 1, 4, true, false);
-                    self.fill_chr_direct(&mut td, layer, column, 0, 4, true, true);
-                    self.fill_chr_direct(&mut td, layer, column, 1, 4, true, true);
-                }
+            6 if layer == 0 => {
+                self.fill_chr_direct(&mut td, layer, column, 0, 4, true, false);
+                self.fill_chr_direct(&mut td, layer, column, 1, 4, true, false);
+                self.fill_chr_direct(&mut td, layer, column, 0, 4, true, true);
+                self.fill_chr_direct(&mut td, layer, column, 1, 4, true, true);
             }
             _ => {}
         }
