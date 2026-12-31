@@ -122,30 +122,30 @@ Hashes de frames comparés à MesenCE 2.2.1 avec les réglages ci-dessus :
 
 - **F-Zero (Europe)** : 160/160 frames identiques au pixel près (PAL, Mode 7,
   HDMA/IRQ raster, transfert APU IPL, fonte INIDISP).
-- **Jeux locaux** (120 frames, ROMs non commitées) : *The Legend of Zelda: A
-  Link to the Past (France)*, *Ys III*, *Final Fantasy VI FR v3.1*, *Secret of
-  Mana FR*, *Breath of Fire FR*, *Breath of Fire II FR* et *Aladdin FR* :
-  120/120 frames identiques ; *Final Fantasy IV FR* : 119/120 (frame 1
-  transitoire lors de l'init PPU).
-- **snes-test-roms (120 frames)** : 7/30 ROMs identiques sur toute la plage
-  (`hdma-2100-glitch*`, `hdma-21ff-glitch*`, `inidisp_hammer_8f0f`). Les tests
-  `inidisp_hammer_*`, `inidisp_d7_glitch_test` et `hdma-2100-glitch*`
-  montrent déjà 119/120 frames identiques (uniquement une bascule raster
-  intermédiaire). Restent différents les tests de courses fines mid-scanline
-  (`hdmaen_latch_test*`, `inidisp_brightness_delay`,
+- **Jeux locaux** (ROMs non commitées) : *The Legend of Zelda: A Link to the
+  Past (France)*, *Ys III*, *Final Fantasy VI FR v3.1*, *Secret of Mana FR*,
+  *Breath of Fire FR*, *Breath of Fire II FR* et *Aladdin FR* : 120/120 frames
+  identiques ; *Final Fantasy IV FR* : 119/120 (frame 1 transitoire lors de
+  l'init PPU). *Chrono Trigger FR*, *Final Fantasy VI FR* et *Aladdin FR* :
+  300/300 frames identiques.
+- **snes-test-roms (120 frames)** : 29/29 ROMs identiques sur toute la plage
+  (`hdma-*`, `hdmaen_latch_test*`, `inidisp_brightness_delay`,
   `inidisp_enable_display_mid_frame`, `inidisp_forgot_to_force_blank`,
-  `scpu-a-dma-bug-*`) : ils exigent une synchronisation sub-dot exacte des
-  écritures HDMAEN/INIDISP et des compteurs IRQ H/V de Mesen.
+  `inidisp_d7_glitch_test`, `inidisp_hammer_*`, `scpu-a-dma-bug-*`).
 - **SingleStepTests 65816** : toujours 512 fichiers / 5 080 400 cas, 0 échec
-  après l'ajout du hook matériel `cpu_cycle` (validation en release).
+  (état, mémoire, cycles et signaux de bus ; validation en release).
+- **SingleStepTests SPC700** : 256 fichiers / 256 000 cas, 0 échec (état,
+  mémoire et cycles exacts ; validation en release).
+- **APU/IPL** : moniteur IPL logiciel cadencé au cycle SPC près (sans ROM IPL
+  embarquée), horloge SPC 1 025 280 Hz alignée sur MesenCE, timers à deux
+  étages, visibilité des ports CPU et écritures de ports SPC au cycle d'accès
+  réel ; handshakes de boot identiques à MesenCE sur F-Zero et Chrono Trigger.
 
 Limites M2 connues : pas de sortie hi-res/pseudo-hi-res 512 px, entrelacement
-partiel, modes 5/6 et offset-per-tile approximatifs, timing fin HDMAEN/IRQ
-H/V non identique à Mesen sur les tests matériels ci-dessus. Côté M3, le
-S-DSP et l'interpréteur SPC700 sont en place (validation SingleStepTests
-SPC700 256 000/256 000 ; audio non silencieux vérifié sur F-Zero, Zelda ALttP
-et Aladdin) ; la comparaison hash audio avec Mesen2 et la persistance SRAM
-restent à ajouter.
+partiel, échantillonnage des modes 5/6 encore routé par le rendu historique et
+offset-per-tile à valider. Côté M3, le S-DSP et l'interpréteur SPC700 sont en
+place (audio non silencieux vérifié sur F-Zero, Zelda ALttP et Aladdin) ; la
+comparaison hash audio avec Mesen2 et la persistance SRAM restent à ajouter.
 
 ## ROMs locales et No-Intro
 
@@ -241,8 +241,8 @@ natif) ; le harnais compare pour l'instant les frames vidéo.
   bus/WRAM/SRAM/mul-div/WMDATA, stub VBlank/NMI, CLI `run --headless`.
 - **M2** ✅ (sortie atteinte le 2026-12-31) : PPU dot-level, DMA/HDMA,
   timers/IRQ, SPC700+IPL, frontend SDL3 ; framebuffer identique à Mesen2 sur
-  F-Zero et 8 jeux locaux ; finitions hi-res/interlace et timing fin
-  HDMAEN/IRQ listées ci-dessus.
+  F-Zero, 8 jeux locaux et 29/29 ROMs snes-test-roms ; finitions
+  hi-res/interlace/modes 5-6/offset-per-tile listées ci-dessus.
 - **M3** : hashes audio + vidéo identiques sur le corpus local ; checklist
   boot/titre/en jeu/son/sauvegarde.
 - **M4** : pour chaque ROM testée, chemin interpréteur = chemin recompilé

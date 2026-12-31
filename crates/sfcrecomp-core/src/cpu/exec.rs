@@ -1909,52 +1909,43 @@ impl<B: CpuBus> Exec<'_, B> {
     }
 
     fn exec_block_move(&mut self, op: Op) {
+        // MVN/MVP sont interruptibles : une itération transfère un octet puis
+        // remet PC sur l'opcode tant que A != $FFFF (modèle Mesen, qui
+        // vérifie NMI/IRQ entre chaque octet).
         let dest_bank = self.fetch8();
         let src_bank = self.fetch8();
         let start_pc = self.pc.wrapping_sub(3);
         let increment = op == Mvn;
         let width = self.width_x();
 
-        let mut first = true;
-        loop {
-            if !first {
-                // Chaque itération rejoue l'instruction depuis son début.
-                self.pc = start_pc;
-                let _ = self.fetch_opcode();
-                let _ = self.fetch8();
-                let _ = self.fetch8();
-            }
-            first = false;
-            let src_addr = ((src_bank as u32) << 16) | (self.index_x() as u32);
-            let dst_addr = ((dest_bank as u32) << 16) | (self.index_y() as u32);
-            let val = self.data_read(src_addr);
-            self.data_write(dst_addr, val);
-            self.internal(dst_addr);
-            self.internal(dst_addr);
+        let src_addr = ((src_bank as u32) << 16) | (self.index_x() as u32);
+        let dst_addr = ((dest_bank as u32) << 16) | (self.index_y() as u32);
+        let val = self.data_read(src_addr);
+        self.data_write(dst_addr, val);
+        self.internal(dst_addr);
+        self.internal(dst_addr);
 
-            if increment {
-                if width == 2 {
-                    self.x = self.x.wrapping_add(1);
-                    self.y = self.y.wrapping_add(1);
-                } else {
-                    self.x = (self.x & 0xFF00) | (self.x.wrapping_add(1) & 0x00FF);
-                    self.y = (self.y & 0xFF00) | (self.y.wrapping_add(1) & 0x00FF);
-                }
-            } else if width == 2 {
-                self.x = self.x.wrapping_sub(1);
-                self.y = self.y.wrapping_sub(1);
+        if increment {
+            if width == 2 {
+                self.x = self.x.wrapping_add(1);
+                self.y = self.y.wrapping_add(1);
             } else {
-                self.x = (self.x & 0xFF00) | (self.x.wrapping_sub(1) & 0x00FF);
-                self.y = (self.y & 0xFF00) | (self.y.wrapping_sub(1) & 0x00FF);
+                self.x = self.x.wrapping_add(1) & 0x00FF;
+                self.y = self.y.wrapping_add(1) & 0x00FF;
             }
-
-            self.a = self.a.wrapping_sub(1);
-            if self.a == 0xFFFF {
-                break;
-            }
+        } else if width == 2 {
+            self.x = self.x.wrapping_sub(1);
+            self.y = self.y.wrapping_sub(1);
+        } else {
+            self.x = self.x.wrapping_sub(1) & 0x00FF;
+            self.y = self.y.wrapping_sub(1) & 0x00FF;
         }
-        self.pc = start_pc.wrapping_add(3);
+
+        self.a = self.a.wrapping_sub(1);
         self.dbr = dest_bank;
+        if self.a != 0xFFFF {
+            self.pc = start_pc;
+        }
     }
 }
 

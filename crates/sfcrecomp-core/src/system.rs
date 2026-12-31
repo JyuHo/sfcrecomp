@@ -101,7 +101,6 @@ impl Snes {
         self.bus.cpu_pbr = self.cpu.state.pbr;
         self.bus.cpu_i_flag = self.cpu.state.p & FLAG_I != 0;
         let mut total = self.cpu.step(&mut self.bus);
-        self.bus.apu.service_ipl();
         if self.cpu.halt == HaltState::WaitingInterrupt {
             self.bus.wai_over = false;
         }

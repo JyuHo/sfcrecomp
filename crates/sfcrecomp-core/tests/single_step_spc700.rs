@@ -31,6 +31,7 @@ struct TestCase {
     initial: Snapshot,
     #[serde(rename = "final")]
     final_state: Snapshot,
+    cycles: Vec<serde_json::Value>,
 }
 
 fn run_file(path: &Path) -> Result<(usize, usize), String> {
@@ -48,9 +49,18 @@ fn run_file(path: &Path) -> Result<(usize, usize), String> {
             apu.aram[*addr as usize & 0xFFFF] = *val;
         }
         apu.force_state_for_test(init.pc, init.a, init.x, init.y, init.sp, init.psw);
+        let c0 = apu.cycles;
         apu.step_for_test();
         let exp = &tc.final_state;
         let mut diffs = Vec::new();
+        let got_cycles = apu.cycles - c0;
+        if got_cycles != tc.cycles.len() as u64 {
+            diffs.push(format!(
+                "cycles: attendu {}, obtenu {}",
+                tc.cycles.len(),
+                got_cycles
+            ));
+        }
         for (name, e, a) in [
             ("pc", exp.pc as u32, apu.pc as u32),
             ("a", exp.a as u32, apu.a as u32),

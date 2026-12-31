@@ -101,17 +101,17 @@ de test s'exécute jusqu'à son point d'arrêt attendu en headless.
 compteur vertical, brightness, overscan) ; synchro master clock, DRAM refresh,
 ligne 240 raccourcie, alignement power-on CPU/PPU ; DMA/HDMA 8 canaux avec
 coûts/alignements Mesen ; NMI/VBlank/RDNMI et timers IRQ H/V ; SPC700 + ARAM +
-handshake IPL sans ROM propriétaire (latence calibrée sur Mesen) ; frontend
-SDL3 dynamique (clavier, frame pacing NTSC/PAL, vsync). Validation : F-Zero
-160/160 frames identiques à Mesen2, 8 jeux locaux 120/120, 7/30 ROMs
-snes-test-roms à 120 frames ; SingleStepTests 65816 toujours 0 échec sur
-5 080 400 cas.
+moniteur IPL sans ROM propriétaire cadencé au cycle SPC, ports/latences et
+timers alignés sur MesenCE ; frontend SDL3 dynamique (clavier, frame pacing
+NTSC/PAL, vsync). Validation : F-Zero 160/160 frames identiques à Mesen2,
+8 jeux locaux 120/120 (dont Chrono Trigger, FF6 et Aladdin 300/300), 29/29 ROMs
+snes-test-roms à 120 frames ; SingleStepTests 65816 (5 080 400 cas) et SPC700
+(256 000 cas) 0 échec.
 
 **Limites restantes (finitions M2, non bloquantes pour M3) :** hi-res/pseudo-
-hi-res 512 px, entrelacement, précision des modes 5/6 et offset-per-tile,
-timing sub-dot exact des courses HDMAEN/INIDISP et compteurs IRQ H/V de Mesen
-(tests `hdmaen_latch_test*`, `inidisp_brightness_delay`, `scpu-a-dma-bug-*`),
-plusieurs jeux du corpus encore bloqués au boot faute de S-DSP/APU complet.
+hi-res 512 px, entrelacement, échantillonnage des modes 5/6 via le cache de
+prélecture et validation d'offset-per-tile ; la comparaison hash audio et les
+sauvegardes SRAM restent en M3.
 
 **Objectif :** image exacte, premier jeu jouable.
 
@@ -260,7 +260,7 @@ et sa validation contre la référence.
 
 - [x] PPU Rust dot-level : BG 0–7, Mode 7 et EXTBG, sprites (limites 32/34 slivers, priorité OAM, rotation), CGRAM/VRAM/OAM, fenêtres, color math, mosaic, brightness, overscan, latchs et buffer de lecture.
 - [x] Synchro CPU/PPU master clock, DRAM refresh, ligne 240 raccourcie, alignement power-on ; DMA/HDMA 8 canaux avec coûts/alignements Mesen ; NMI/VBlank/RDNMI et timers IRQ H/V ; WAI.
-- [x] APU S-SMP/SPC700 (ARAM 64 Ko, table 256 opcodes, timers, ports) + protocole IPL natif sans ROM propriétaire, latence calibrée sur Mesen ; DSP encore en stub (M3).
+- [x] APU S-SMP/SPC700 (ARAM 64 Ko, table 256 opcodes validée cycles compris, timers à deux étages, ports) + moniteur IPL natif sans ROM propriétaire cadencé au cycle SPC ; S-DSP de base en place (M3 en cours).
 - [x] Frontend SDL3 chargé dynamiquement (`libSDL3.so.0`/`SDL3.dll`) : fenêtre 256×239×3, vsync, clavier, frame pacing NTSC/PAL ; mode headless partageant le même cœur.
-- [x] Harnais Mesen2 fiabilisé (`--snes.DisableFrameSkipping=true`, `RamPowerOnState=AllZeros`) et validé : F-Zero 160/160, 8 jeux locaux 120/120, snes-test-roms 7/30 identiques sur 120 frames ; 65816 toujours 512 fichiers / 5 080 400 cas OK.
-- [ ] Finitions M2 : hi-res/pseudo-hi-res 512 px, interlace, précision modes 5/6 et offset-per-tile, timing sub-dot HDMAEN/INIDISP/IRQ H-V des tests matériels.
+- [x] Harnais Mesen2 fiabilisé (`--snes.DisableFrameSkipping=true`, `RamPowerOnState=AllZeros`) et validé : F-Zero 160/160, 8 jeux locaux 120/120 (Chrono Trigger, FF6 et Aladdin 300/300), snes-test-roms 29/29 identiques sur 120 frames ; SingleStepTests 65816 (5 080 400 cas) et SPC700 (256 000 cas) OK.
+- [ ] Finitions M2 : hi-res/pseudo-hi-res 512 px, interlace, échantillonnage des modes 5/6 via le cache de prélecture et validation d'offset-per-tile.

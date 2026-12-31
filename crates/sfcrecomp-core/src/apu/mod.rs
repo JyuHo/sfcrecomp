@@ -171,12 +171,130 @@ pub enum Mode {
 // dans la table générée (voir table.rs) ; on garde XAbsCmp etc. pour éviter
 // toute collision conceptuelle avec les modes MOV.
 
+/// Compteur de timer SPC700 calqué sur SpcTimer de Mesen (deux étages :
+/// stage1 bascule tous les `rate/2` cycles à vitesse interne 0, stage2
+/// compte les fronts descendants de stage1 et incrémente la sortie quand il
+/// atteint `target`, 0 valant 256).
+#[derive(Debug, Clone, Copy)]
+struct SpcTimer {
+    rate: u8,
+    enabled: bool,
+    timers_enabled: bool,
+    output: u8,
+    stage0: u8,
+    stage1: bool,
+    prev_stage1: bool,
+    stage2: u8,
+    target: u8,
+}
+
+impl SpcTimer {
+    fn new(rate: u8) -> Self {
+        Self {
+            rate,
+            enabled: false,
+            timers_enabled: true,
+            output: 0,
+            stage0: 0,
+            stage1: false,
+            prev_stage1: false,
+            stage2: 0,
+            target: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        // Spc::Reset de Mesen ne réinitialise que la sortie du timer.
+        self.output = 0;
+    }
+
+    fn clock_timer(&mut self) {
+        let current = if self.timers_enabled {
+            self.stage1
+        } else {
+            false
+        };
+        let prev = self.prev_stage1;
+        self.prev_stage1 = current;
+        if !self.enabled || !prev || current {
+            return;
+        }
+        let next = self.stage2.wrapping_add(1);
+        self.stage2 = next;
+        if next == self.target {
+            self.stage2 = 0;
+            self.output = self.output.wrapping_add(1);
+        }
+    }
+
+    fn run(&mut self, step: u8) {
+        let mut s0 = self.stage0 as u16 + step as u16;
+        if s0 >= self.rate as u16 {
+            s0 -= self.rate as u16;
+            self.stage1 = !self.stage1;
+            self.clock_timer();
+        }
+        self.stage0 = s0 as u8;
+    }
+
+    fn set_enabled(&mut self, enabled: bool) {
+        if !self.enabled && enabled {
+            self.stage2 = 0;
+            self.output = 0;
+        }
+        self.enabled = enabled;
+    }
+
+    fn set_global_enabled(&mut self, enabled: bool) {
+        self.timers_enabled = enabled;
+        self.clock_timer();
+    }
+
+    fn get_output(&mut self) -> u8 {
+        let v = self.output & 0x0F;
+        self.output = 0;
+        v
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IplState {
-    WaitCommand,
-    WaitFirstCounter,
-    TransferWaitCounter,
+    Monitor,
     Running,
+}
+
+/// États du moniteur IPL logiciel (comportement du moniteur matériel,
+/// sans embarquer les octets du ROM IPL). Chaque état correspond à une
+/// instruction du protocole avec son coût en cycles SPC ; les écritures de
+/// ports se produisent au cycle d'accès réel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IplMonState {
+    BootAA,
+    BootBB,
+    WaitCmdCmp,
+    WaitCmdBne,
+    CmdBra,
+    CmdReadAddr,
+    CmdStoreAddr,
+    CmdReadRegs,
+    CmdEchoCmd,
+    CmdMovAY,
+    CmdMovXA,
+    CmdBneX,
+    CmdJmp,
+    TrWaitZero,
+    TrWaitZeroBne,
+    TrCmpY,
+    TrBneY,
+    TrEchoY,
+    TrReadData,
+    TrStore,
+    TrIncY,
+    TrBneWrap,
+    TrIncHigh,
+    TrBplAfterCmp,
+    TrCmpY2,
+    TrBplAfterCmp2,
 }
 
 pub struct Apu {
@@ -194,9 +312,12 @@ pub struct Apu {
     dsp_accum: u32,
     flat_memory_for_test: bool,
     pub aux: [u8; 2],
-    pub timer_target: [u8; 3],
-    pub timer_out: [u8; 3],
-    timer_accum: [u32; 3],
+    timers: [SpcTimer; 3],
+    internal_speed: u8,
+    external_speed: u8,
+    write_enabled: bool,
+    timers_globally_enabled: bool,
+    timers_disabled: bool,
 
     // Registres SPC700.
     pub pc: u16,
@@ -208,14 +329,18 @@ pub struct Apu {
     halted: bool,
     pub cycles: u64,
 
-    // Chargement IPL.
+    // Moniteur IPL (sans ROM IPL embarqué : machine à états temporelle).
     ipl_state: IplState,
-    ipl_addr: u16,
-    ipl_counter: u8,
-    ipl_dirty: bool,
-    ipl_ready_cycle: u64,
-    ipl_booted: bool,
-    ipl_delay_accum: u32,
+    mon_state: IplMonState,
+    mon_a: u8,
+    mon_yreg: u8,
+    mon_y: u8,
+    mon_data: u8,
+    mon_z: bool,
+    mon_n: bool,
+    cpu_port_writes_pending: Vec<(u64, usize, u8)>,
+    // Écritures de ports $F4-$F7 accumulées pendant l'instruction SPC.
+    out_writes_this_instr: Vec<(usize, u8)>,
 }
 
 impl Default for Apu {
@@ -238,9 +363,12 @@ impl Apu {
             dsp_accum: 0,
             flat_memory_for_test: false,
             aux: [0; 2],
-            timer_target: [0; 3],
-            timer_out: [0; 3],
-            timer_accum: [0; 3],
+            timers: [SpcTimer::new(128), SpcTimer::new(128), SpcTimer::new(16)],
+            internal_speed: 0,
+            external_speed: 0,
+            write_enabled: true,
+            timers_globally_enabled: true,
+            timers_disabled: false,
             pc: 0,
             a: 0,
             x: 0,
@@ -249,13 +377,16 @@ impl Apu {
             psw: 0,
             halted: false,
             cycles: 0,
-            ipl_state: IplState::WaitCommand,
-            ipl_addr: 0,
-            ipl_counter: 0,
-            ipl_dirty: false,
-            ipl_ready_cycle: 0,
-            ipl_booted: false,
-            ipl_delay_accum: 0,
+            ipl_state: IplState::Monitor,
+            mon_state: IplMonState::BootAA,
+            mon_a: 0,
+            mon_yreg: 0,
+            mon_y: 0,
+            mon_data: 0,
+            mon_z: false,
+            mon_n: false,
+            cpu_port_writes_pending: Vec::new(),
+            out_writes_this_instr: Vec::new(),
         };
         apu.reset();
         apu
@@ -273,9 +404,15 @@ impl Apu {
         self.dsp_accum = 0;
         self.flat_memory_for_test = false;
         self.aux = [0; 2];
-        self.timer_target = [0; 3];
-        self.timer_out = [0; 3];
-        self.timer_accum = [0; 3];
+        self.timers = [SpcTimer::new(128), SpcTimer::new(128), SpcTimer::new(16)];
+        for t in &mut self.timers {
+            t.reset();
+        }
+        self.internal_speed = 0;
+        self.external_speed = 0;
+        self.write_enabled = true;
+        self.timers_globally_enabled = true;
+        self.timers_disabled = false;
         self.pc = 0;
         self.a = 0;
         self.x = 0;
@@ -284,13 +421,16 @@ impl Apu {
         self.psw = 0;
         self.halted = false;
         self.cycles = 0;
-        self.ipl_state = IplState::WaitCommand;
-        self.ipl_addr = 0;
-        self.ipl_counter = 0;
-        self.ipl_dirty = false;
-        self.ipl_ready_cycle = 0;
-        self.ipl_booted = false;
-        self.ipl_delay_accum = 0;
+        self.ipl_state = IplState::Monitor;
+        self.cpu_port_writes_pending.clear();
+        self.out_writes_this_instr.clear();
+        self.mon_state = IplMonState::BootAA;
+        self.mon_a = 0;
+        self.mon_yreg = 0;
+        self.mon_y = 0;
+        self.mon_data = 0;
+        self.mon_z = false;
+        self.mon_n = false;
     }
 
     pub fn is_running(&self) -> bool {
@@ -305,89 +445,28 @@ impl Apu {
 
     pub fn cpu_write_port(&mut self, idx: usize, val: u8) {
         self.in_port[idx & 3] = val;
-        self.ipl_dirty = true;
     }
 
-    /// À appeler à la fin de chaque instruction CPU : traite le protocole IPL
-    /// une fois que tous les octets d'un éventuel accès 16 bits sont écrits.
-    pub fn service_ipl(&mut self) {
-        // Démarrage du moniteur IPL côté SPC700 : les ports $AA/$BB ne sont
-        // publiés qu'après ~2427 cycles APU (≈ 50 900 clocks master, temps
-        // mesuré sur Mesen pour l'exécution du boot IPL).
-        if !self.ipl_booted && self.cycles >= 2427 {
-            self.ipl_booted = true;
-            self.out_port[0] = 0xAA;
-            self.out_port[1] = 0xBB;
-        }
-        if self.ipl_booted
-            && self.ipl_dirty
-            && self.ipl_state != IplState::Running
-            && self.cycles >= self.ipl_ready_cycle
-        {
-            self.ipl_dirty = false;
-            let before = self.out_port;
-            let before_state = self.ipl_state;
-            self.poll_ipl();
-            if self.out_port != before || self.ipl_state != before_state {
-                // Latence de transfert IPL : ~24,79 cycles APU par octet
-                // (calibrée sur Mesen : durée d'upload de F-Zero et boucle de
-                // polling CPU).
-                self.ipl_delay_accum += 754;
-                let extra = self.ipl_delay_accum / 1000;
-                self.ipl_delay_accum %= 1000;
-                self.ipl_ready_cycle = self.cycles.wrapping_add(24 + extra as u64);
-            }
-        }
+    /// Écriture CPU d'un port SPC avec la latence de visibilité de Mesen :
+    /// `visible_from_cycle` est le premier cycle SPC (fin d'instruction) dont
+    /// les lectures voient la nouvelle valeur.
+    pub fn cpu_write_port_timed(&mut self, idx: usize, val: u8, visible_from_cycle: u64) {
+        self.cpu_port_writes_pending
+            .push((visible_from_cycle, idx & 3, val));
     }
 
-    fn poll_ipl(&mut self) {
-        match self.ipl_state {
-            IplState::WaitCommand => {
-                if self.in_port[0] == 0xCC {
-                    let addr = self.in_port[2] as u16 | ((self.in_port[3] as u16) << 8);
-                    self.out_port[0] = 0xCC;
-                    if self.in_port[1] == 0 {
-                        self.start_running(addr);
-                    } else {
-                        self.ipl_addr = addr;
-                        self.ipl_state = IplState::WaitFirstCounter;
-                    }
-                }
+    fn apply_cpu_port_writes(&mut self, up_to_cycle: u64) {
+        let mut i = 0;
+        while i < self.cpu_port_writes_pending.len() {
+            let (at, idx, val) = self.cpu_port_writes_pending[i];
+            if at > up_to_cycle {
+                break;
             }
-            IplState::WaitFirstCounter => {
-                if self.in_port[0] == 0x00 {
-                    self.ipl_counter = 0;
-                    let addr = self.ipl_addr;
-                    self.aram[addr as usize] = self.in_port[1];
-                    self.ipl_addr = addr.wrapping_add(1);
-                    self.out_port[0] = 0x00;
-                    self.ipl_counter = self.ipl_counter.wrapping_add(1);
-                    self.ipl_state = IplState::TransferWaitCounter;
-                }
-            }
-            IplState::TransferWaitCounter => {
-                let expected = self.ipl_counter;
-                let got = self.in_port[0];
-                if got == expected {
-                    let addr = self.ipl_addr;
-                    self.aram[addr as usize] = self.in_port[1];
-                    self.ipl_addr = addr.wrapping_add(1);
-                    self.out_port[0] = got;
-                    self.ipl_counter = self.ipl_counter.wrapping_add(1);
-                } else if got != self.out_port[0] {
-                    // Fin de transfert : le CPU a sauté des valeurs de
-                    // compteur pour signaler la fin (ou un nouveau bloc).
-                    self.out_port[0] = got;
-                    let addr = self.in_port[2] as u16 | ((self.in_port[3] as u16) << 8);
-                    if self.in_port[1] == 0 {
-                        self.start_running(addr);
-                    } else {
-                        self.ipl_addr = addr;
-                        self.ipl_state = IplState::WaitFirstCounter;
-                    }
-                }
-            }
-            IplState::Running => {}
+            self.in_port[idx] = val;
+            i += 1;
+        }
+        if i > 0 {
+            self.cpu_port_writes_pending.drain(0..i);
         }
     }
 
@@ -398,32 +477,261 @@ impl Apu {
         self.x = 0;
         self.y = 0;
         self.sp = 0xEF;
-        self.psw = 0;
+        self.psw = 0x02;
         self.halted = false;
     }
 
     // ---------------------------------------------------- exécution SPC
 
-    /// Exécute le SPC700 jusqu'à ce que `cycles` (horloge 1.024 MHz) atteigne
-    /// `target`. En mode IPL (pas encore de programme), avance simplement
-    /// l'horloge.
+    /// Exécute le SPC700 ou le moniteur IPL jusqu'à ce que `cycles` (horloge
+    /// SPC 1 025 280 Hz, alignée sur MesenCE) atteigne `target`.
     pub fn run_until(&mut self, target: u64) {
         if self.ipl_state != IplState::Running {
-            let delta = target.saturating_sub(self.cycles);
-            self.cycles = self.cycles.max(target);
-            self.advance_dsp(delta as u32);
-            return;
+            self.run_monitor_until(target);
+            if self.ipl_state != IplState::Running {
+                return;
+            }
         }
         let mut guard = 0u32;
-        while self.cycles < target && !self.halted && guard < 100_000 {
-            self.step_instruction();
+        while !self.halted && guard < 100_000 {
+            let opcode = self.read_opcode_peek();
+            let instr = TABLE[opcode as usize];
+            let base = instr.cycles as u64;
+            if self.cycles + base > target {
+                break;
+            }
+            self.step_instruction_prefetched(opcode, instr, base);
             guard += 1;
         }
-        if self.cycles < target {
+        if self.halted && self.cycles < target {
             let delta = target - self.cycles;
             self.cycles = target;
+            self.tick_timers(delta as u32);
             self.advance_dsp(delta as u32);
         }
+    }
+
+    fn run_monitor_until(&mut self, target: u64) {
+        let mut guard = 0u32;
+        while self.ipl_state != IplState::Running && guard < 100_000 {
+            let base: u64 = self.mon_base_cycles();
+            if self.cycles + base > target {
+                break;
+            }
+            let start = self.cycles;
+            let at = start + base;
+            self.apply_cpu_port_writes(at);
+            self.tick_timers(base as u32);
+            self.advance_dsp(base as u32);
+            let extra = self.monitor_step();
+            if extra > 0 {
+                self.tick_timers(extra as u32);
+                self.advance_dsp(extra as u32);
+            }
+            self.cycles = start + base + extra as u64;
+            guard += 1;
+        }
+    }
+
+    fn mon_base_cycles(&self) -> u64 {
+        match self.mon_state {
+            IplMonState::BootAA => 2399,
+            IplMonState::BootBB => 5,
+            IplMonState::WaitCmdCmp => 5,
+            IplMonState::WaitCmdBne => 2,
+            IplMonState::CmdBra => 4,
+            IplMonState::CmdReadAddr => 5,
+            IplMonState::CmdStoreAddr => 5,
+            IplMonState::CmdReadRegs => 5,
+            IplMonState::CmdEchoCmd => 4,
+            IplMonState::CmdMovAY => 2,
+            IplMonState::CmdMovXA => 2,
+            IplMonState::CmdBneX => 2,
+            IplMonState::CmdJmp => 6,
+            IplMonState::TrWaitZero => 3,
+            IplMonState::TrWaitZeroBne => 2,
+            IplMonState::TrCmpY => 3,
+            IplMonState::TrBneY => 2,
+            IplMonState::TrEchoY => 4,
+            IplMonState::TrReadData => 3,
+            IplMonState::TrStore => 7,
+            IplMonState::TrIncY => 2,
+            IplMonState::TrBneWrap => 2,
+            IplMonState::TrIncHigh => 4,
+            IplMonState::TrBplAfterCmp => 2,
+            IplMonState::TrCmpY2 => 3,
+            IplMonState::TrBplAfterCmp2 => 2,
+        }
+    }
+
+    fn monitor_step(&mut self) -> u8 {
+        let mut extra = 0u8;
+        match self.mon_state {
+            IplMonState::BootAA => {
+                self.out_port[0] = 0xAA;
+                self.mon_state = IplMonState::BootBB;
+            }
+            IplMonState::BootBB => {
+                self.out_port[1] = 0xBB;
+                self.mon_state = IplMonState::WaitCmdCmp;
+            }
+            IplMonState::WaitCmdCmp => {
+                let v = self.in_port[0];
+                self.mon_z = v == 0xCC;
+                self.mon_n = ((0xCC_u8.wrapping_sub(v)) & 0x80) != 0;
+                self.mon_state = IplMonState::WaitCmdBne;
+            }
+            IplMonState::WaitCmdBne => {
+                if !self.mon_z {
+                    extra = 2;
+                    self.mon_state = IplMonState::WaitCmdCmp;
+                } else {
+                    self.mon_state = IplMonState::CmdBra;
+                }
+            }
+            IplMonState::CmdBra => {
+                self.mon_state = IplMonState::CmdReadAddr;
+            }
+            IplMonState::CmdReadAddr => {
+                let lo = self.in_port[2];
+                let hi = self.in_port[3];
+                self.aram[0] = lo;
+                self.aram[1] = hi;
+                self.mon_state = IplMonState::CmdStoreAddr;
+            }
+            IplMonState::CmdStoreAddr => {
+                self.mon_state = IplMonState::CmdReadRegs;
+            }
+            IplMonState::CmdReadRegs => {
+                self.mon_a = self.in_port[0];
+                self.mon_yreg = self.in_port[1];
+                self.mon_state = IplMonState::CmdEchoCmd;
+            }
+            IplMonState::CmdEchoCmd => {
+                self.out_port[0] = self.mon_a;
+                self.mon_state = IplMonState::CmdMovAY;
+            }
+            IplMonState::CmdMovAY => {
+                self.mon_a = self.mon_yreg;
+                self.mon_z = self.mon_a == 0;
+                self.mon_n = (self.mon_a & 0x80) != 0;
+                self.mon_state = IplMonState::CmdMovXA;
+            }
+            IplMonState::CmdMovXA => {
+                self.mon_z = self.mon_a == 0;
+                self.mon_n = (self.mon_a & 0x80) != 0;
+                self.mon_state = IplMonState::CmdBneX;
+            }
+            IplMonState::CmdBneX => {
+                if !self.mon_z {
+                    extra = 2;
+                    self.mon_state = IplMonState::TrWaitZero;
+                } else {
+                    self.mon_state = IplMonState::CmdJmp;
+                }
+            }
+            IplMonState::CmdJmp => {
+                let addr = u16::from_le_bytes([self.aram[0], self.aram[1]]);
+                self.start_running(addr);
+            }
+            IplMonState::TrWaitZero => {
+                let v = self.in_port[0];
+                self.mon_y = v;
+                self.mon_z = v == 0;
+                self.mon_n = (v & 0x80) != 0;
+                self.mon_state = IplMonState::TrWaitZeroBne;
+            }
+            IplMonState::TrWaitZeroBne => {
+                if !self.mon_z {
+                    extra = 2;
+                    self.mon_state = IplMonState::TrWaitZero;
+                } else {
+                    self.mon_state = IplMonState::TrCmpY;
+                }
+            }
+            IplMonState::TrCmpY => {
+                let v = self.in_port[0];
+                let d = self.mon_y.wrapping_sub(v);
+                self.mon_z = d == 0;
+                self.mon_n = (d & 0x80) != 0;
+                self.mon_state = IplMonState::TrBneY;
+            }
+            IplMonState::TrBneY => {
+                if !self.mon_z {
+                    extra = 2;
+                    self.mon_state = IplMonState::TrBplAfterCmp;
+                } else {
+                    self.mon_state = IplMonState::TrReadData;
+                }
+            }
+            IplMonState::TrReadData => {
+                self.mon_data = self.in_port[1];
+                self.mon_z = self.mon_data == 0;
+                self.mon_n = (self.mon_data & 0x80) != 0;
+                self.mon_state = IplMonState::TrEchoY;
+            }
+            IplMonState::TrEchoY => {
+                self.out_port[0] = self.mon_y;
+                self.mon_state = IplMonState::TrStore;
+            }
+            IplMonState::TrStore => {
+                let ptr = u16::from_le_bytes([self.aram[0], self.aram[1]])
+                    .wrapping_add(self.mon_y as u16);
+                let data = self.mon_data;
+                self.write(ptr, data);
+                self.mon_state = IplMonState::TrIncY;
+            }
+            IplMonState::TrIncY => {
+                self.mon_y = self.mon_y.wrapping_add(1);
+                self.mon_z = self.mon_y == 0;
+                self.mon_n = (self.mon_y & 0x80) != 0;
+                self.mon_state = IplMonState::TrBneWrap;
+            }
+            IplMonState::TrBneWrap => {
+                if !self.mon_z {
+                    extra = 2;
+                    self.mon_state = IplMonState::TrCmpY;
+                } else {
+                    self.mon_state = IplMonState::TrIncHigh;
+                }
+            }
+            IplMonState::TrIncHigh => {
+                let hi = self.aram[1].wrapping_add(1);
+                self.aram[1] = hi;
+                self.mon_z = hi == 0;
+                self.mon_n = (hi & 0x80) != 0;
+                self.mon_state = IplMonState::TrBplAfterCmp;
+            }
+            IplMonState::TrBplAfterCmp => {
+                if !self.mon_n {
+                    extra = 2;
+                    self.mon_state = IplMonState::TrCmpY;
+                } else {
+                    self.mon_state = IplMonState::TrCmpY2;
+                }
+            }
+            IplMonState::TrCmpY2 => {
+                let v = self.in_port[0];
+                let d = self.mon_y.wrapping_sub(v);
+                self.mon_z = d == 0;
+                self.mon_n = (d & 0x80) != 0;
+                self.mon_state = IplMonState::TrBplAfterCmp2;
+            }
+            IplMonState::TrBplAfterCmp2 => {
+                if !self.mon_n {
+                    extra = 2;
+                    self.mon_state = IplMonState::TrCmpY;
+                } else {
+                    self.mon_state = IplMonState::CmdReadAddr;
+                }
+            }
+        }
+        extra
+    }
+
+    fn read_opcode_peek(&self) -> u8 {
+        // Le code du programme SPC réside en ARAM.
+        self.aram[self.pc as usize]
     }
 
     /// Avance le S-DSP d'un échantillon tous les 32 cycles SPC700 (32 kHz).
@@ -469,25 +777,56 @@ impl Apu {
         let opcode = self.read(self.pc);
         self.pc = self.pc.wrapping_add(1);
         let instr = TABLE[opcode as usize];
+        let base = instr.cycles as u64;
+        // Une instruction est exécutée à son cycle de fin (dernier accès) :
+        // les lectures de ports voient l'état à ce cycle et les écritures de
+        // ports $F4-$F7 sont publiées au même instant.
+        let start = self.cycles;
         let mut extra = 0u8;
+        self.apply_cpu_port_writes(start + base);
+        self.tick_timers(base as u32);
+        self.advance_dsp(base as u32);
+        self.out_writes_this_instr.clear();
         self.execute(opcode, instr, &mut extra);
-        let total = instr.cycles.saturating_add(extra) as u64;
-        self.cycles = self.cycles.wrapping_add(total);
-        self.tick_timers(total as u32);
-        self.advance_dsp(total as u32);
+        let total = base + extra as u64;
+        self.cycles = start.wrapping_add(total);
+        if extra != 0 {
+            self.tick_timers(extra as u32);
+            self.advance_dsp(extra as u32);
+        }
+        let writes = core::mem::take(&mut self.out_writes_this_instr);
+        for (port, val) in writes {
+            self.out_port[port] = val;
+        }
+    }
+
+    fn step_instruction_prefetched(&mut self, opcode: u8, instr: Instr, base: u64) {
+        let start = self.cycles;
+        self.pc = self.pc.wrapping_add(1);
+        let mut extra = 0u8;
+        self.apply_cpu_port_writes(start + base);
+        self.tick_timers(base as u32);
+        self.advance_dsp(base as u32);
+        self.out_writes_this_instr.clear();
+        self.execute(opcode, instr, &mut extra);
+        let total = base + extra as u64;
+        let writes = core::mem::take(&mut self.out_writes_this_instr);
+        for (port, val) in writes {
+            self.out_port[port] = val;
+        }
+        if extra != 0 {
+            self.tick_timers(extra as u32);
+            self.advance_dsp(extra as u32);
+        }
+        self.cycles = start + total;
     }
 
     fn tick_timers(&mut self, cycles: u32) {
-        for t in 0..3 {
-            if self.control & (1 << t) == 0 {
-                continue;
-            }
-            let rate = if t == 2 { 16u32 } else { 128u32 };
-            let interval = (self.timer_target[t] as u32 + 1) * rate;
-            self.timer_accum[t] += cycles;
-            while self.timer_accum[t] >= interval {
-                self.timer_accum[t] -= interval;
-                self.timer_out[t] = (self.timer_out[t] + 1) & 0x0F;
+        // Chaque cycle SPC700 appelle SpcTimer::Run(2) à vitesse interne 0,
+        // y compris quand le timer est désactivé (les étages continuent).
+        for _ in 0..cycles {
+            for t in &mut self.timers {
+                t.run(2);
             }
         }
     }
@@ -523,9 +862,7 @@ impl Apu {
             0xF8 | 0xF9 => self.aux[(reg - 0xF8) as usize],
             0xFD..=0xFF => {
                 let i = (reg - 0xFD) as usize;
-                let v = self.timer_out[i];
-                self.timer_out[i] = 0;
-                v
+                self.timers[i].get_output()
             }
             _ => 0,
         }
@@ -533,23 +870,33 @@ impl Apu {
 
     fn write_io(&mut self, reg: u8, val: u8) {
         match reg {
-            0xF0 => self.test = val,
+            0xF0 => {
+                self.test = val;
+                if self.psw & PSW_P == 0 {
+                    self.internal_speed = (val >> 6) & 0x03;
+                    self.external_speed = (val >> 4) & 0x03;
+                    self.timers_globally_enabled = val & 0x08 != 0;
+                    self.timers_disabled = val & 0x01 != 0;
+                    self.write_enabled = val & 0x02 != 0;
+                    let active = self.timers_globally_enabled && !self.timers_disabled;
+                    for t in &mut self.timers {
+                        t.set_global_enabled(active);
+                    }
+                }
+            }
             0xF1 => {
-                let old = self.control;
                 if val & 0x10 != 0 {
                     self.in_port[0] = 0;
                     self.in_port[1] = 0;
+                    self.cpu_port_writes_pending.retain(|&(_, idx, _)| idx >= 2);
                 }
                 if val & 0x20 != 0 {
                     self.in_port[2] = 0;
                     self.in_port[3] = 0;
+                    self.cpu_port_writes_pending.retain(|&(_, idx, _)| idx < 2);
                 }
-                for t in 0..3 {
-                    let bit = 1 << t;
-                    if val & bit != 0 && old & bit == 0 {
-                        self.timer_accum[t] = 0;
-                        self.timer_out[t] = 0;
-                    }
+                for (i, t) in self.timers.iter_mut().enumerate() {
+                    t.set_enabled(val & (1 << i) != 0);
                 }
                 self.control = val;
             }
@@ -563,9 +910,12 @@ impl Apu {
                     self.dsp.write(self.dsp_addr, val, aram);
                 }
             }
-            0xF4..=0xF7 => self.out_port[(reg - 0xF4) as usize] = val,
+            0xF4..=0xF7 => {
+                self.out_writes_this_instr
+                    .push(((reg - 0xF4) as usize, val));
+            }
             0xF8 | 0xF9 => self.aux[(reg - 0xF8) as usize] = val,
-            0xFA..=0xFC => self.timer_target[(reg - 0xFA) as usize] = val,
+            0xFA..=0xFC => self.timers[(reg - 0xFA) as usize].target = val,
             _ => {}
         }
     }
@@ -1552,52 +1902,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ipl_upload_and_start() {
+    fn ipl_monitor_boot_upload_and_start() {
         let mut apu = Apu::new();
-        // Les ports $AA/$BB ne sont publiés qu'après le boot IPL (~2427 cycles APU).
         assert_eq!(apu.out_port[0], 0x00);
         assert_eq!(apu.out_port[1], 0x00);
-        apu.run_until(2426);
-        apu.service_ipl();
+        apu.run_until(2398);
         assert_eq!(apu.out_port[0], 0x00);
-        apu.run_until(2427);
-        apu.service_ipl();
+        apu.run_until(2399);
         assert_eq!(apu.out_port[0], 0xAA);
+        apu.run_until(2404);
         assert_eq!(apu.out_port[1], 0xBB);
 
-        // Le CPU écrit l'adresse $0200, port1 non nul, puis $CC.
-        apu.cpu_write_port(2, 0x00);
-        apu.cpu_write_port(3, 0x02);
-        apu.cpu_write_port(1, 0x01);
-        apu.cpu_write_port(0, 0xCC);
-        apu.service_ipl();
-        apu.run_until(100);
-        apu.service_ipl();
-        assert_eq!(apu.out_port[0], 0xCC);
-
-        // Transfert de 2 octets : NOP (00), NOP (00).
-        for (i, byte) in [0x00u8, 0x00u8].iter().enumerate() {
-            apu.run_until(apu.cycles + 30);
-            apu.cpu_write_port(1, *byte);
-            apu.cpu_write_port(0, i as u8);
-            apu.service_ipl();
-            assert_eq!(apu.out_port[0], i as u8);
+        // Commande de transfert : adresse $0200, port1 = 1, port0 = $CC.
+        for (idx, val) in [(2usize, 0x00u8), (3, 0x02), (1, 0x01), (0, 0xCC)] {
+            apu.cpu_write_port_timed(idx, val, 2500);
         }
-        // Fin : adresse $0210, port1 = 0, compteur +2 (2+1 = 3).
-        apu.cpu_write_port(2, 0x10);
-        apu.cpu_write_port(3, 0x02);
-        apu.run_until(apu.cycles + 30);
-        apu.cpu_write_port(1, 0x00);
-        apu.cpu_write_port(0, 3);
-        apu.service_ipl();
-        apu.run_until(apu.cycles + 30);
-        apu.service_ipl();
-        assert_eq!(apu.out_port[0], 3);
+        apu.run_until(2533);
+        assert_eq!(apu.out_port[0], 0xCC);
+        assert!(!apu.is_running());
+
+        // Premier octet (compteur 0) : écho 0 et stockage à $0200.
+        apu.cpu_write_port_timed(1, 0x42, 2600);
+        apu.cpu_write_port_timed(0, 0x00, 2600);
+        apu.run_until(2700);
+        assert_eq!(apu.out_port[0], 0x00);
+        assert_eq!(apu.aram[0x200], 0x42);
+
+        // Second octet (compteur 1) : écho 1 et stockage à $0201.
+        apu.cpu_write_port_timed(1, 0x99, 2800);
+        apu.cpu_write_port_timed(0, 0x01, 2800);
+        apu.run_until(2900);
+        assert_eq!(apu.out_port[0], 0x01);
+        assert_eq!(apu.aram[0x201], 0x99);
+
+        // Fin de transfert : port0 $82 (> Y, N=1) déclenche le retour au
+        // moniteur de commande, puis port1 = 0 fait sauter à $0210.
+        for (idx, val) in [(2usize, 0x10u8), (3, 0x02), (1, 0x00), (0, 0x82)] {
+            apu.cpu_write_port_timed(idx, val, 3000);
+        }
+        apu.run_until(3055);
+        assert_eq!(apu.out_port[0], 0x82);
         assert!(apu.is_running());
-        // Le SPC a déjà exécuté quelques NOP depuis $0210 (NOP = 2 cycles).
         assert!(apu.pc >= 0x0210 && apu.pc <= 0x0220, "pc = {:04x}", apu.pc);
-        assert_eq!(apu.aram[0x200], 0x00);
-        assert_eq!(apu.aram[0x201], 0x00);
+        assert_eq!(apu.aram[0x200], 0x42);
+        assert_eq!(apu.aram[0x201], 0x99);
     }
 
     #[test]

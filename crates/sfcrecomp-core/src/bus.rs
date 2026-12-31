@@ -537,7 +537,9 @@ impl Bus {
             Region::Ntsc => 21_477_272u64,
             Region::Pal => 21_281_370u64,
         };
-        let target = (self.master_cycles as u128 * 1_024_000u128 / master_hz as u128) as u64;
+        // MesenCE (SpcClockSpeedAdjustment par défaut) : 32040 Hz * 32 =
+        // 1 025 280 cycles SPC/s, soit un ratio de 0,0954758 unités/clock.
+        let target = (self.master_cycles as u128 * 1_025_280u128 / master_hz as u128) as u64;
         self.apu.run_until(target);
     }
 
@@ -1109,7 +1111,17 @@ impl Bus {
                 self.ppu.write_reg(addr - 0x2100, val);
             }
             0x2140..=0x217F => {
-                self.apu.cpu_write_port(((addr - 0x2140) & 3) as usize, val);
+                let idx = ((addr - 0x2140) & 3) as usize;
+                let master_hz = match self.region {
+                    Region::Ntsc => 21_477_272u128,
+                    Region::Pal => 21_281_370u128,
+                };
+                let scaled = self.master_cycles as u128 * 1_025_280u128;
+                let k = (scaled / master_hz) as u64;
+                let rem = scaled % master_hz;
+                let pending = rem * 2 > master_hz;
+                let visible_from = k + if pending { 2 } else { 1 };
+                self.apu.cpu_write_port_timed(idx, val, visible_from);
             }
             0x2180 => {
                 self.wram[(self.wmadd & 0x1FFFF) as usize] = val;

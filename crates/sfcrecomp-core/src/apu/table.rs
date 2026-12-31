@@ -1323,7 +1323,7 @@ pub const TABLE: [Instr; 256] = [
     Instr {
         op: Op::Movw,
         mode: Mode::DpYa,
-        cycles: 4,
+        cycles: 5,
         taken_extra: 0,
     }, // DA
     Instr {
@@ -1449,7 +1449,7 @@ pub const TABLE: [Instr; 256] = [
     Instr {
         op: Op::Sleep,
         mode: Mode::None,
-        cycles: 3,
+        cycles: 7,
         taken_extra: 0,
     }, // EF
     Instr {
@@ -1545,7 +1545,7 @@ pub const TABLE: [Instr; 256] = [
     Instr {
         op: Op::Stop,
         mode: Mode::None,
-        cycles: 2,
+        cycles: 7,
         taken_extra: 0,
     }, // FF
 ];
