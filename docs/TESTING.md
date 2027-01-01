@@ -613,7 +613,9 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   bibliothèque 11 337 ROMs, ROM synthétique recompilée depuis l'UI
   (badges C11/Statut AOT mis à jour), overlay F1 onglets Vidéo/Entrées/
   Raccourcis ; test unitaire aller-retour `ws_sprites`/`audio_enabled` ;
-  aucune image tierce embarquée. Détails dans `docs/UI.md`.
+  inspecteur à 9 lignes (CRC32, `DAT` local via `SFCRECOMP_DAT`, test
+  unitaire `dat_label_matches_local_database`, capture locale avec un TSV
+  synthétique) ; aucune image tierce embarquée. Détails dans `docs/UI.md`.
 - **Affichage `.bso` `o`/`p` (UI-2, 2027-01-01)** : le frontend applique
   `o` (recadrage 4+4 lignes → 216 lignes visibles, ou 231 si `SETINI.2` ;
   `o1` conserve 224/239 lignes) et `p` (PAR 8:7 ou pixels carrés) au ratio

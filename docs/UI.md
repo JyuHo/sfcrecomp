@@ -33,8 +33,12 @@ du nom de fichier, aucune image copyrightée).
 - **Tri** : pilule cliquable `Tri : A-Z (T)` / `Tri : Taille (T)`.
 - **Inspecteur C11 (panneau droit)** : aperçu cartouche, titre, nom de fichier,
   puis `Mapping` (pill), `Checksum` (badge vert `Valide` / orange `Invalide`),
-  `Taille`, `Région`, `BSO Widescreen` (résumé du `.bso` : mode + géométrie,
-  ex. `Mode 7 (16:9)`, cliquable pour ouvrir l'éditeur BSO), `Patch` (nom +
+  `Taille`, `Région`, `CRC32` de la ROM (patchée si `.ips`/`.bps` découvert),
+  `DAT` (jeu correspondant en badge vert si `SFCRECOMP_DAT` pointe vers un
+  DAT local No-Intro/Redump/TSV, sinon `Non configuré`/`Aucune
+  correspondance`/`DAT illisible`), `BSO Widescreen` (résumé du `.bso` : mode
+  + géométrie, ex. `Mode 7 (16:9)`, ratios décimaux `W1609`→`16:9`,
+  `W2109`→`21:9`, cliquable pour ouvrir l'éditeur BSO), `Patch` (nom +
   format IPS/BPS), `Statut AOT` (`Compilé (ABI v3)` si un projet C11 existe
   dans le dossier de config). Boutons `Jouer (Entrée)` (dégradé bleu-violet)
   et `Recompiler (C11)`.
@@ -229,6 +233,9 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
     OpenGL 3.3 core) ;
   - `SFCRECOMP_SHADER=/chemin.glslp` : preset de shader chargé au démarrage
     (comme `--shader`) ;
+  - `SFCRECOMP_DAT=/chemin/base.dat` : DAT local No-Intro/Redump XML ou TSV
+    pour la ligne `DAT` de l'inspecteur (jamais embarqué dans le dépôt ;
+    chargé une fois au démarrage de la bibliothèque, ROM lue à la sélection) ;
   - `SFCRECOMP_UI_MENU_TAB=0`, `SFCRECOMP_UI_MENU_ROW=5` : capture de
     l'overlay Vidéo avec la ligne `Shader GLSL` sélectionnée ;
   - `SFCRECOMP_UI_FRAMES=N` : arrêt après N rafraîchissements (smoke SDL
