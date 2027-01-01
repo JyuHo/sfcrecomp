@@ -48,8 +48,11 @@ du nom de fichier, aucune image copyrightée).
 - **Réglages globaux** (touche `S` ou icône engrenage) : page dédiée reprenant
   les réglages vidéo existants (résolution interne, filtre, aspect, taille de
   fenêtre, plein écran, IPS) avec navigation clavier/souris.
-- **Page Réglages bibliothèque** : mêmes réglages globaux que l'overlay F1
-  (`ws_sprites` et `audio_enabled` en plus dans `settings.conf`).
+- **Page Réglages bibliothèque** : réglages globaux (résolution interne,
+  filtre, aspect, taille de fenêtre, plein écran, affichage IPS et
+  `Shader GLSL` avec les mêmes presets `.glslp` que l'overlay F1),
+  persistés dans `settings.conf` (`ws_sprites`/`audio_enabled` restent
+  réglables dans l'overlay en jeu).
 
 ## Fenêtre 2 — Overlay Réglages en jeu (F1)
 

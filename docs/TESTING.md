@@ -570,8 +570,9 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   GLSL` dans l'overlay F1 (onglet Vidéo, découverte récursive triée des
   `.glslp` sous `<config>/shaders/`, plafond 64, chargement à chaud,
   désactivation, persistance `shader=`, toast d'erreur sans perdre le shader
-  précédent) ; test unitaire de découverte et capture de contrôle overlay
-  `SFCRECOMP_UI_MENU_TAB=0 SFCRECOMP_UI_MENU_ROW=5` ; `Jouer` dans la
+  précédent) ; test unitaire de découverte et captures de contrôle overlay
+  `SFCRECOMP_UI_MENU_TAB=0 SFCRECOMP_UI_MENU_ROW=5` et page Réglages
+  bibliothèque (`SFCRECOMP_UI_START=settings`) ; `Jouer` dans la
   bibliothèque attache le backend C11 compilé existant (repli interpréteur
   sinon) ; F9/rewind réappliquent la config widescreen/sprites de la session.
 - **UI — refonte maquettes (2026-12-31)** : bibliothèque + inspecteur C11

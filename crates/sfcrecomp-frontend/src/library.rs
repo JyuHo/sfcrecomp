@@ -3363,7 +3363,16 @@ impl Frontend {
             super::FilterMode::Linear => "Linéaire",
             super::FilterMode::Scanlines => "Scanlines",
         };
-        let items: [(&str, String); 6] = [
+        let shader_choices = self.overlay_shader_choices();
+        let shader_idx = shader_choices
+            .iter()
+            .position(|(_, p)| p.as_ref().map(|(path, _)| path) == self.shader_preset.as_ref())
+            .unwrap_or(0);
+        let shader_label = shader_choices
+            .get(shader_idx)
+            .map(|(label, _)| label.clone())
+            .unwrap_or_else(|| "Aucun".to_string());
+        let items: [(&str, String); 7] = [
             ("Résolution interne", format!("{int_label}  {iw}x{ih}")),
             ("Filtre d'image", filter.to_string()),
             ("Aspect", aspect.to_string()),
@@ -3384,11 +3393,12 @@ impl Frontend {
                     "Non".to_string()
                 },
             ),
+            ("Shader GLSL", shader_label),
         ];
         let rows_x = x + 24.0;
         let rows_w = w - 48.0;
-        let row_h = 58.0;
-        let gap = 12.0;
+        let row_h = 54.0;
+        let gap = 10.0;
         let mut row_y = y + 88.0;
         state.hit_settings_rows.clear();
         for (i, (label, value)) in items.iter().enumerate() {
@@ -3746,15 +3756,22 @@ impl Frontend {
         }
 
         if state.view == LibView::Settings {
+            const SETTINGS_ROWS: usize = 7;
             if down {
-                state.settings_selected = (state.settings_selected + 1) % 6;
+                state.settings_selected = (state.settings_selected + 1) % SETTINGS_ROWS;
             }
             if up {
-                state.settings_selected = (state.settings_selected + 5) % 6;
+                state.settings_selected =
+                    (state.settings_selected + SETTINGS_ROWS - 1) % SETTINGS_ROWS;
             }
             if left || right {
-                self.menu_selected = state.settings_selected;
-                self.adjust_setting(if right { 1 } else { -1 });
+                let dir = if right { 1 } else { -1 };
+                if state.settings_selected == 6 {
+                    self.overlay_adjust_shader(dir);
+                } else {
+                    self.menu_selected = state.settings_selected;
+                    self.adjust_setting(dir);
+                }
             }
             if back || edges & B_S != 0 || edges & B_ESCAPE != 0 {
                 state.view = LibView::Library;
@@ -3783,8 +3800,12 @@ impl Frontend {
                 for hit in &rows {
                     if hit.contains(vx, vy) {
                         if state.settings_selected == hit.idx {
-                            self.menu_selected = hit.idx;
-                            self.adjust_setting(1);
+                            if hit.idx == 6 {
+                                self.overlay_adjust_shader(1);
+                            } else {
+                                self.menu_selected = hit.idx;
+                                self.adjust_setting(1);
+                            }
                         } else {
                             state.settings_selected = hit.idx;
                         }
