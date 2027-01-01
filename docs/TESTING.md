@@ -608,6 +608,24 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **Outil de campagne `tools/campagne.py` (2027-01-02)** : un rapport par jeu,
+  sur des copies des ROMs, en parallèle (`--jobs`) :
+
+  ```sh
+  cargo build --release --locked
+  tools/campagne.py recomp ~/ROMs/snes      # interpréteur = recompilé, avec entrées
+  tools/campagne.py mesen ~/ROMs/snes       # interpréteur = MesenCE, sans entrées
+  tools/campagne.py boot DOSSIER --one-per-title --report /tmp/boot.tsv
+  ```
+
+  `recomp` compare vidéo, audio et état final sur 700 frames ; les projets C
+  sont mis en cache (`~/.cache/sfcrecomp/campagne`) et régénérés quand la ROM ou
+  le générateur change. `boot` signale `FIGÉ` au plus deux images distinctes :
+  c'est un indice à vérifier, pas un verdict. Les rapports restent hors dépôt.
+- **Retour au moniteur IPL (2027-01-02)** : un programme SPC700 peut revenir à
+  `$FFC0` ou `$FFC9`, ou lire le vecteur `$FFFE`, pour recharger du code. Sans
+  cela, *Suzuka 8 Hours* et *Super Bases Loaded 2* restaient sur un écran noir.
+  Test `program_can_return_to_ipl_monitor`.
 - **Parité recompilé avec entrées manette (2027-01-01)** : un bloc recompilé
   rend la main en fin de frame comme l'interpréteur. Test CI
   `recompiled_inputs_match_interpreter_at_frame_boundaries` (ROM synthétique

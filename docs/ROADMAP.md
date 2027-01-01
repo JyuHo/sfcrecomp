@@ -39,7 +39,7 @@ Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèl
 support au cas par cas.
 
 **Statut (2027-01-01) :** M0–M4 livrés ; **M5 livré** (widescreen/BSO,
-pipeline patches/DAT, overrides, profils 2D/C5, save states v3, UI-2/UI-3,
+pipeline patches/DAT, overrides, profils 2D/C5, save states v4, UI-2/UI-3,
 replays, cheats, viewers debug, désassembleur/breakpoints, packaging
 Linux/Windows, quirks de précision) — restent la performance et les
 finitions UI-4/macOS ; **M6 ouvert** avec **M6-A1 DSP-1 HLE livré**
@@ -54,7 +54,27 @@ recompilation hybride 65816 → C11 (ABI v3, dispatch par table de hachage,
 repli interpréteur), validée sur **16/16 ROMs locales** et par test CI
 synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
 
+### Plan directeur (2027-01-02)
+
+| Étape | Contenu | Terminé quand | État |
+|---|---|---|---|
+| 1. Filet de sécurité | Campagnes de parité et matrice de compatibilité (`tools/campagne.py`) | une commande donne un rapport par jeu | livré |
+| 2. Famille DSP | µPD77C25 avec firmware utilisateur, puis HLE DSP-1 complet sans firmware | *Super Mario Kart* et *Pilotwings* jouables | firmware livré, HLE à faire |
+| 3. Performance | LTO, profilage par composant, chemins rapides PPU/APU, accès ROM/WRAM directs depuis le C | recompilé au moins 25 % plus rapide (objectif à confirmer par le profilage) | à faire |
+| 4. Version 0.2 | finitions UI-4, SDL3 embarqué, migration des save states | installation et jeu sans terminal, Linux et Windows | à faire |
+| 5. SA-1 | second 65816, interprété puis recompilé | *Super Mario RPG*, *Kirby Super Star* jouables | à faire |
+| 6. SuperFX | GSU interprété puis recompilé | *Star Fox*, *Yoshi's Island* jouables | à faire |
+| 7. Petites puces | CX4, S-DD1, OBC-1, ST010, SPC7110 | un jeu validé par puce | à faire |
+| 8. Plus tard | macOS, Vulkan/`.slangp`, profils 16:9, Satellaview | selon la demande | à faire |
+
+Ce plan fixe les priorités ; les jalons M0 à M6 ci-dessous gardent le détail.
+
 ### Points d'arrêt récents (à relire rapidement)
+
+- **2027-01-02 — DSP-1/2/3/4 avec firmware utilisateur** : interpréteur
+  µPD77C25, 11 jeux sur 11 identiques à MesenCE (600 frames), save states v4,
+  retour au moniteur IPL corrigé, `tools/campagne.py` — voir
+  `docs/DSP-FIRMWARE.md`.
 
 - **2027-01-01 — M5 fonctionnellement complet** :
   - affichage `.bso` `o`/`p`/ratio (`c87118f`), éditeur BSO + seuils par ligne
@@ -93,8 +113,7 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
   divergentes sur 700 avec entrées). ABI v3 et C généré inchangés ; 16/16 ROMs
   locales identiques **avec entrées manette**.
 - **En cours / prochain** : finitions UI-4 (HiDPI/icônes/dialogues natifs/macOS) et optimisations
-  avancées côté session principale ; prochains coprocesseurs M6 (DSP-2/3/4,
-  CX4/ST010, S-DD1/SPC7110, SuperFX, SA-1).
+  avancées ; prochains coprocesseurs selon le plan directeur (CX4/ST010, S-DD1/SPC7110, SuperFX, SA-1).
 - **Reste M5** : performance, finitions UI-4 et paquet macOS/SDL3 embarqué.
 
 ---
@@ -572,7 +591,7 @@ outil utilisable au quotidien.
 
 - Mappings exotiques : ExHiROM, cartouches à tailles/miroirs particuliers.
 - Coprocesseurs, par ordre effort/valeur :
-  1. DSP-1/2/3/4 (HLE math, firmware non embarqué de préférence),
+  1. DSP-1/2/3/4 (livrés avec firmware utilisateur ; HLE DSP-1 à compléter),
   2. CX4, ST010/ST011, OBC-1, MSX,
   3. S-DD1, SPC7110 (décompression),
   4. SuperFX (GSU : véritable second CPU à interpréter puis recompiler),
