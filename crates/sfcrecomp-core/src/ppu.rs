@@ -8,7 +8,10 @@
 
 use crate::Region;
 use crate::state::{StateReader, StateWriter, region_from_u8, region_to_u8};
-use crate::widescreen::{BgWs, WidescreenConfig, WsIgnoreWindow, WsMarkerKind, WsMode, WsObj};
+use crate::widescreen::{
+    BgWs, WidescreenConfig, WorldTileProvider, WsIgnoreWindow, WsMarkerKind, WsMode, WsObj,
+};
+use std::sync::Arc;
 
 /// Marge horizontale (en dots basse résolution) du profil par défaut (`W` =
 /// 48) : 256 + 2×48 = 352 dots, soit 16:9 étiré avec le PAR SNES (référence
@@ -218,6 +221,11 @@ pub struct Ppu {
     /// Indique qu'une ligne Mode 7 a été vue dans la trame en cours (sert à
     /// amorcer `frame_mode7` de la trame suivante).
     frame_saw_mode7: bool,
+    /// Fournisseur optionnel de tuiles monde pour les marges wide (C5,
+    /// option B). Transitoire : non sérialisé dans les save states ; le
+    /// runtime recompilé le réinstalle si nécessaire. `None` = comportement
+    /// historique (anneau VRAM/backdrop).
+    world_tile_provider: Option<Arc<dyn WorldTileProvider>>,
 }
 
 impl Ppu {
@@ -663,7 +671,20 @@ impl Ppu {
             frame_margin: 0,
             frame_mode7: false,
             frame_saw_mode7: false,
+            world_tile_provider: None,
         }
+    }
+
+    /// Installe (ou retire avec `None`) le fournisseur optionnel de tuiles
+    /// monde utilisé dans les marges widescreen (C5 option B). Sans effet en
+    /// 4:3 (`frame_margin == 0` : aucun appel au fournisseur).
+    pub fn set_world_tile_provider(&mut self, provider: Option<Arc<dyn WorldTileProvider>>) {
+        self.world_tile_provider = provider;
+    }
+
+    /// Vrai si un fournisseur de tuiles monde est actuellement installé.
+    pub fn has_world_tile_provider(&self) -> bool {
+        self.world_tile_provider.is_some()
     }
 
     /// Active ou désactive l'extension horizontale 16:9 (BG élargis sur les
@@ -796,6 +817,10 @@ impl Ppu {
         self.frame_saw_mode7 = false;
         self.line_prepared = false;
         self.line_drawn = 0;
+        // Fournisseur transitoire : après un reset matériel, le runtime
+        // recompilé le réinstalle (et réinitialise son état monde) au pas
+        // suivant, comme après un chargement d'état.
+        self.world_tile_provider = None;
     }
 
     // ------------------------------------------------------- framebuffer
@@ -3050,6 +3075,20 @@ impl Ppu {
 
     fn load_tile_direct(&self, layer: usize, column: u16, hi_res: bool) -> TileData {
         let (tilemap_data, vscroll) = self.tilemap_data_at(layer, column, hi_res);
+        self.load_tile_with_word(layer, tilemap_data, vscroll, column, hi_res)
+    }
+
+    /// Construit les données de tuile (mot tilemap + plans CHR) à partir d'un
+    /// mot de tilemap déjà connu, avec la même logique de plans que
+    /// [`Self::load_tile_direct`] (utilisé par le fournisseur monde C5).
+    fn load_tile_with_word(
+        &self,
+        layer: usize,
+        tilemap_data: u16,
+        vscroll: u16,
+        column: u16,
+        _hi_res: bool,
+    ) -> TileData {
         let mut td = TileData {
             tilemap_data,
             vscroll,
@@ -3117,6 +3156,31 @@ impl Ppu {
         td
     }
 
+    /// Interroge le fournisseur de tuiles monde pour un pixel de marge wide,
+    /// si les conditions fail-closed sont réunies : marge > 0, fournisseur
+    /// installé, mode BG à tuiles 8×8 géré (0, 1, 3) et grandes tuiles 16×16
+    /// désactivées pour cette couche. Les coordonnées monde sont calculées
+    /// depuis le scroll de la ligne (`bg_hofs`/`bg_vofs`, HDMA comprise) :
+    /// `tx = floor((sx + hscroll) / 8)`, `ty = floor((real_y + vscroll) / 8)`.
+    fn world_tile_provider_word(&self, layer: usize, sx: i32) -> Option<u16> {
+        let provider = self.world_tile_provider.as_ref()?;
+        if self.frame_margin == 0 {
+            return None;
+        }
+        if !matches!(self.bgmode & 7, 0 | 1 | 3) {
+            return None;
+        }
+        if (self.bgmode & (0x10u8 << layer)) != 0 {
+            return None; // grandes tuiles 16×16 : hors périmètre du fournisseur
+        }
+        let hscroll = self.bg_hofs[layer] as i32;
+        let vscroll = self.bg_vofs[layer] as i32;
+        let real_y = self.real_y_for_fetch(layer, false) as i32;
+        let tile_x = (sx + hscroll).div_euclid(8);
+        let tile_y = (real_y + vscroll).div_euclid(8);
+        provider.tile_word(layer, tile_x, tile_y)
+    }
+
     /// Échantillonne une BG hors pipeline de fetch pour les colonnes latérales
     /// (modes 0–4 et 7). Les sprites restent limités à la zone native 256 px.
     fn sample_bg_wide(&self, layer: usize, x: i32, row: usize) -> Option<LayerPixel> {
@@ -3147,10 +3211,17 @@ impl Ppu {
         };
         let hscroll = self.bg_hofs[layer] as i32;
         let lookup = (sx + (hscroll & 7)).div_euclid(8);
-        if !self.wide_column_in_map(layer, lookup) {
-            return None;
-        }
-        let td = self.load_tile_direct(layer, lookup as u16, false);
+        // C5 option B : le fournisseur monde est prioritaire dans les marges
+        // s'il renvoie une tuile valide ; sinon repli fail-closed sur l'anneau
+        // VRAM existant (dans la carte) ou le backdrop (hors carte).
+        let td = if let Some(word) = self.world_tile_provider_word(layer, sx) {
+            self.load_tile_with_word(layer, word, self.bg_vofs[layer], lookup as u16, false)
+        } else {
+            if !self.wide_column_in_map(layer, lookup) {
+                return None;
+            }
+            self.load_tile_direct(layer, lookup as u16, false)
+        };
         let tilemap_data = td.tilemap_data;
         let hmirror = tilemap_data & 0x4000 != 0;
         let xoffset = ((sx + hscroll) & 7) as u32;
@@ -3883,8 +3954,98 @@ mod tests {
     use super::*;
     use crate::Region;
     use crate::widescreen::{
-        BgWs, WidescreenConfig, WsIgnoreWindow, WsMarker, WsMarkerKind, WsMode, WsObj,
+        BgWs, WidescreenConfig, WorldTileProvider, WsIgnoreWindow, WsMarker, WsMarkerKind, WsMode,
+        WsObj,
     };
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    /// Fournisseur de test C5 : table monde explicite + compteurs d'appels
+    /// et journal des coordonnées demandées.
+    #[derive(Debug)]
+    struct TestWorldProvider {
+        tiles: Mutex<HashMap<(usize, i32, i32), u16>>,
+        calls: AtomicUsize,
+        log: Mutex<Vec<(usize, i32, i32)>>,
+    }
+
+    impl TestWorldProvider {
+        fn new() -> Self {
+            Self {
+                tiles: Mutex::new(HashMap::new()),
+                calls: AtomicUsize::new(0),
+                log: Mutex::new(Vec::new()),
+            }
+        }
+        fn insert(&self, layer: usize, tx: i32, ty: i32, word: u16) {
+            self.tiles.lock().unwrap().insert((layer, tx, ty), word);
+        }
+        fn remove(&self, layer: usize, tx: i32, ty: i32) {
+            self.tiles.lock().unwrap().remove(&(layer, tx, ty));
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+        fn take_log(&self) -> Vec<(usize, i32, i32)> {
+            std::mem::take(&mut *self.log.lock().unwrap())
+        }
+    }
+
+    impl WorldTileProvider for TestWorldProvider {
+        fn tile_word(&self, layer: usize, tile_x: i32, tile_y: i32) -> Option<u16> {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            self.log.lock().unwrap().push((layer, tile_x, tile_y));
+            self.tiles
+                .lock()
+                .unwrap()
+                .get(&(layer, tile_x, tile_y))
+                .copied()
+        }
+    }
+
+    fn install_test_provider(ppu: &mut Ppu) -> Arc<TestWorldProvider> {
+        let prov = Arc::new(TestWorldProvider::new());
+        ppu.set_world_tile_provider(Some(prov.clone()));
+        prov
+    }
+
+    /// Scène synthétique mode 1, BG1 4bpp 64 tuiles, tilemap VRAM vide
+    /// (transparente) et CHR connues :
+    /// tuile 0 = couleur 1, tuile 1 = couleur 2, tuile 2 = transparente,
+    /// tuile 3 = moitié gauche seulement (pour tester HFLIP).
+    /// Palette 0/1 color 1 : rouge/vert ; palette 2 color 1 : cyan.
+    fn provider_bg_scene(width: u16) -> Ppu {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.bgmode = 1;
+        ppu.bgsc[0] = 0x11; // tilemap 0x1000, 64 tuiles
+        ppu.bg_nba[0] = 0;
+        ppu.tm = 0x01;
+        ppu.inidisp = 0x0F;
+        ppu.cur_scanline = 0;
+        ppu.cgram[0] = 0x7C00; // backdrop bleu
+        ppu.cgram[1] = 0x001F; // palette 0, couleur 1 : rouge
+        ppu.cgram[2] = 0x03E0; // palette 0, couleur 2 : vert
+        ppu.cgram[17] = 0x03E0; // palette 1, couleur 1 : vert
+        ppu.cgram[33] = 0x7FE0; // palette 2, couleur 1 : cyan
+        ppu.vram[0] = 0x00FF; // tuile 0, plan 0 plein -> couleur 1
+        ppu.vram[16 + 8] = 0x00FF; // tuile 1, plan 1 plein -> couleur 2
+        ppu.vram[3 * 16] = 0x000F; // tuile 3, moitié gauche -> couleur 1
+        ppu.vram[4 * 16] = 0x00FF; // tuile 4, ligne 0 toute couleur 1
+        ppu.vram[4 * 16 + 7] = 0xFF00; // tuile 4, ligne 7 toute couleur 2
+        for w in &mut ppu.vram[0x1000..0x1800] {
+            *w = 2; // tilemap native : tuile 2 transparente
+        }
+        ppu.set_widescreen_config(WidescreenConfig {
+            mode: WsMode::All,
+            width,
+            bg: [BgWs::On, BgWs::Off, BgWs::Off, BgWs::Off],
+            ..WidescreenConfig::default()
+        });
+        ppu.set_widescreen(true);
+        ppu.begin_frame(224, false);
+        ppu
+    }
 
     /// Scène synthétique sprite : backdrop bleu, tuile 0 pleine couleur 1
     /// (rouge en palette 0, vert en palette 1), OBJ seuls, luminosité max.
@@ -5907,5 +6068,263 @@ mod tests {
             let off = (row * 512 + col) * 3;
             assert_eq!(&ppu.fb[off..off + 3], &[10, 20, 30]);
         }
+    }
+
+    #[test]
+    fn world_tile_provider_not_called_and_bit_identical_at_margin_zero() {
+        let mut base = provider_bg_scene(48);
+        base.set_widescreen(false);
+        base.begin_frame(224, false);
+        assert_eq!(base.frame_margin(), 0);
+        prefetch_bg_line(&mut base);
+        for x in 0..256 {
+            base.render_pixel(x, 0);
+        }
+        let base_hash = base.frame_hash();
+
+        let mut with_provider = provider_bg_scene(48);
+        let prov = install_test_provider(&mut with_provider);
+        prov.insert(0, 32, 0, 1); // mot valide qui ne doit jamais être lu en 4:3
+        with_provider.set_widescreen(false);
+        with_provider.begin_frame(224, false);
+        assert_eq!(with_provider.frame_margin(), 0);
+        prefetch_bg_line(&mut with_provider);
+        for x in 0..256 {
+            with_provider.render_pixel(x, 0);
+        }
+        // Même les appels latéraux directs (hors trame wide) n'appellent pas
+        // le fournisseur quand frame_margin == 0.
+        assert!(with_provider.sample_bg_wide(0, 260, 0).is_none());
+        assert_eq!(with_provider.compute_wide_rgb(260, 0), BLUE);
+        assert_eq!(prov.calls(), 0, "aucun appel fournisseur en 4:3");
+        assert_eq!(with_provider.frame_hash(), base_hash);
+    }
+
+    #[test]
+    fn world_tile_provider_uses_snes_word_palette_priority_and_flip() {
+        let mut ppu = provider_bg_scene(48);
+        let prov = install_test_provider(&mut ppu);
+        // x=260, hscroll=0 -> tuile monde 32, phase 4 dans la tuile.
+        let word = (1u16 << 10) | (1u16 << 13); // tuile 0, palette 1, priorité 1
+        prov.insert(0, 32, 0, word);
+        let px = ppu.sample_bg_wide(0, 260, 0).expect("tuile fournisseur");
+        assert_eq!((px.r, px.g, px.b), (0, 31, 0), "palette 1 -> vert");
+        assert_eq!(px.layer, 0);
+        assert_eq!(px.rank, ppu.mode_rank(0, 1));
+        assert_ne!(px.rank, ppu.mode_rank(0, 0));
+        assert_eq!(prov.take_log(), vec![(0, 32, 0)]);
+
+        // x=264, phase 0 : tuile 3 (moitié gauche bits 0..3). Sans miroir,
+        // shift=7 -> transparent (backdrop) ; avec HFLIP, shift=0 -> rouge.
+        prov.insert(0, 33, 0, 3);
+        assert_eq!(ppu.compute_wide_rgb(264, 0), BLUE);
+        prov.insert(0, 33, 0, 3 | 0x4000);
+        assert_eq!(ppu.compute_wide_rgb(264, 0), RED);
+        // VFLIP bit 15 : sur la ligne 0, lit la dernière ligne de la tuile
+        // 4 (couleur 2 -> vert) au lieu de la première (couleur 1 -> rouge).
+        prov.insert(0, 33, 0, 4);
+        assert_eq!(ppu.compute_wide_rgb(264, 0), RED);
+        prov.insert(0, 33, 0, 4 | 0x8000);
+        assert_eq!(ppu.compute_wide_rgb(264, 0), GREEN);
+        // HFLIP + VFLIP combinés restent sans effet sur une tuile pleine.
+        prov.insert(0, 33, 0, 4 | 0xC000);
+        assert_eq!(ppu.compute_wide_rgb(264, 0), GREEN);
+        // Priorité 0 : rang natif distinct de la priorité 1 testée plus haut.
+        prov.insert(0, 32, 0, 0);
+        let px0 = ppu
+            .sample_bg_wide(0, 260, 0)
+            .expect("tuile fournisseur priorité 0");
+        assert_eq!((px0.r, px0.g, px0.b), (31, 0, 0));
+        assert_eq!(px0.rank, ppu.mode_rank(0, 0));
+    }
+
+    #[test]
+    fn world_tile_provider_ignored_for_unsupported_modes_and_large_tiles() {
+        let mut ppu = provider_bg_scene(48);
+        let prov = install_test_provider(&mut ppu);
+        prov.insert(0, 32, 0, 0);
+        // Grandes tuiles 16×16 (bit BG mode) : repli sur le chemin existant,
+        // le fournisseur n'est pas consulté pour cette couche.
+        ppu.bgmode = 1 | 0x10;
+        let _ = ppu.sample_bg_wide(0, 260, 0);
+        assert!(prov.take_log().is_empty(), "grandes tuiles ignorées");
+        // Modes hors périmètre : 2/4 (offset par tuile), 5/6 (hi-res), 7.
+        for mode in [2u8, 4, 5, 6, 7] {
+            ppu.bgmode = mode;
+            let _ = ppu.sample_bg_wide(0, 260, 0);
+            assert!(
+                prov.take_log().is_empty(),
+                "mode {mode} ne doit pas interroger le fournisseur"
+            );
+        }
+        // Retour mode 1 : le fournisseur est bien consulté.
+        ppu.bgmode = 1;
+        let _ = ppu.sample_bg_wide(0, 260, 0);
+        assert!(!prov.take_log().is_empty());
+    }
+
+    #[test]
+    fn world_tile_provider_is_transient_across_ppu_reset() {
+        let mut ppu = provider_bg_scene(48);
+        let prov = install_test_provider(&mut ppu);
+        prov.insert(0, 32, 0, 0);
+        assert!(ppu.has_world_tile_provider());
+        ppu.reset();
+        assert!(!ppu.has_world_tile_provider());
+        // Sans fournisseur après reset, le comportement historique revient.
+        ppu.bgmode = 1;
+        ppu.bgsc[0] = 0x11;
+        ppu.tm = 0x01;
+        ppu.inidisp = 0x0F;
+        ppu.cgram[0] = 0x7C00;
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_bg1(BgWs::On));
+        ppu.begin_frame(224, false);
+        ppu.bg_hofs[0] = 0;
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE); // hors carte 64 tuiles
+        assert_eq!(prov.calls(), 0);
+    }
+
+    #[test]
+    fn world_tile_provider_falls_back_or_fills_across_64_tile_seam() {
+        let mut ppu = provider_bg_scene(48);
+        let prov = install_test_provider(&mut ppu);
+        // hscroll=210 : x=301 -> pixel monde 511 (tuile 63, dans la carte),
+        // x=302 -> pixel monde 512 (tuile 64, hors carte 64 tuiles).
+        ppu.bg_hofs[0] = 210;
+        prov.insert(0, 63, 0, 0); // tuile 0 palette 0 -> rouge
+        prov.insert(0, 64, 0, 1u16 << 10); // tuile 0 palette 1 -> vert
+        assert_eq!(ppu.compute_wide_rgb(301, 0), RED);
+        assert_eq!(ppu.compute_wide_rgb(302, 0), GREEN);
+        let log = prov.take_log();
+        assert!(log.contains(&(0, 63, 0)), "tuile 63 demandée: {log:?}");
+        assert!(log.contains(&(0, 64, 0)), "tuile 64 demandée: {log:?}");
+
+        // Tuile 64 absente/fournisseur invalide -> backdrop, jamais l'anneau
+        // rebouclé (wide_column_in_map refuse la colonne 64).
+        prov.remove(0, 64, 0);
+        assert!(ppu.sample_bg_wide(0, 302, 0).is_none());
+        assert_eq!(ppu.compute_wide_rgb(302, 0), BLUE);
+        assert_eq!(ppu.compute_wide_rgb(303, 0), BLUE);
+        // La tuile 63 valide reste servie par le fournisseur (pas de repli
+        // global intempestif).
+        assert_eq!(ppu.compute_wide_rgb(301, 0), RED);
+
+        // Fournisseur retiré : retour exact au comportement anneau/backdrop.
+        ppu.set_world_tile_provider(None);
+        assert!(!ppu.has_world_tile_provider());
+        assert_eq!(ppu.compute_wide_rgb(301, 0), BLUE); // anneau transparent
+        assert_eq!(ppu.compute_wide_rgb(302, 0), BLUE);
+    }
+
+    #[test]
+    fn world_tile_provider_none_matches_existing_fail_closed_backdrop() {
+        // Carte 64 tuiles entièrement rouge en VRAM ; hors fenêtre le PPU
+        // retombe sur le backdrop. Un fournisseur qui renvoie None doit
+        // reproduire exactement ce repli (anneau dans la carte, backdrop hors
+        // carte), sans rebouclage.
+        let mut ppu = bg_scene(0x11, 0, 0);
+        ppu.set_widescreen(true);
+        ppu.set_widescreen_config(all_bg1(BgWs::On));
+        let prov = install_test_provider(&mut ppu); // aucune tuile : toujours None
+        for &(hs, left, right) in &[
+            (0u16, BLUE, RED),
+            (48, RED, RED),
+            (207, RED, RED),
+            (215, RED, BLUE),
+            (511, RED, BLUE),
+        ] {
+            ppu.bg_hofs[0] = hs;
+            ppu.begin_frame(224, false);
+            assert_eq!(ppu.compute_wide_rgb(-48, 0), left, "gauche hs={hs}");
+            assert_eq!(ppu.compute_wide_rgb(303, 0), right, "droite hs={hs}");
+        }
+        assert!(prov.calls() > 0, "le fournisseur a bien été consulté");
+    }
+
+    #[test]
+    fn world_tile_provider_tracks_line_scroll_and_hdma_latches() {
+        let mut ppu = provider_bg_scene(48);
+        let prov = install_test_provider(&mut ppu);
+        // Ligne 0 : hscroll=0, vscroll=0, scanline 0 -> (32, 0).
+        prov.insert(0, 32, 0, 0); // rouge
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+        assert_eq!(prov.take_log(), vec![(0, 32, 0)]);
+
+        // HDMA change BG1HOFS de +8 px sur la ligne suivante -> tuile 33.
+        ppu.bg_hofs[0] = 8;
+        prov.insert(0, 33, 0, 1u16 << 10); // vert
+        assert_eq!(ppu.compute_wide_rgb(260, 0), GREEN);
+        assert_eq!(prov.take_log(), vec![(0, 33, 0)]);
+
+        // HDMA change BG1VOFS de +8 px et la ligne courante avance à
+        // cur_scanline=16 -> tuile y = (16+8)>>3 = 3.
+        ppu.bg_vofs[0] = 8;
+        ppu.cur_scanline = 16;
+        prov.insert(0, 33, 3, 2u16 << 10); // cyan
+        assert_eq!(ppu.compute_wide_rgb(260, 0), (0, 255, 255));
+        assert_eq!(prov.take_log(), vec![(0, 33, 3)]);
+
+        // Autre ligne, autre scroll vertical (latch HDMA) : y=(24+8)>>3=4.
+        ppu.cur_scanline = 24;
+        prov.insert(0, 33, 4, 0); // rouge
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+        assert_eq!(prov.take_log(), vec![(0, 33, 4)]);
+    }
+
+    #[test]
+    fn world_tile_provider_per_line_cost_bounded_and_deterministic() {
+        fn run_frame() -> (Vec<u8>, Vec<(usize, i32, i32)>, usize) {
+            let mut ppu = provider_bg_scene(48);
+            let prov = install_test_provider(&mut ppu);
+            for tx in -10..60 {
+                for ty in -2..8 {
+                    let word = if (tx + ty) & 1 == 0 { 1u16 << 10 } else { 0 };
+                    prov.insert(0, tx, ty, word);
+                }
+            }
+            ppu.prepare_line(1, 0);
+            let row = &ppu.fb[0..ppu.width * 3];
+            let log = prov.take_log();
+            let calls = prov.calls();
+            (row.to_vec(), log, calls)
+        }
+        let (row_a, log_a, calls_a) = run_frame();
+        let (row_b, log_b, calls_b) = run_frame();
+        assert_eq!(row_a, row_b, "rendu de marge déterministe");
+        assert_eq!(log_a, log_b, "séquence d'appels déterministe");
+        assert_eq!(calls_a, calls_b);
+        // Une ligne wide, 1 couche étendue, marge 48 : 96 pixels de marge
+        // (gauche + droite), donc au plus 2*marge appels par ligne.
+        assert_eq!(calls_a, 2 * WIDESCREEN_MARGIN);
+        assert!(calls_a <= 2 * WIDESCREEN_MARGIN);
+
+        // Sans fournisseur (désactivé), aucun appel et comportement inchangé.
+        let mut disabled = provider_bg_scene(48);
+        disabled.prepare_line(1, 0);
+        let baseline_row = disabled.fb[0..disabled.width * 3].to_vec();
+        // Les marges sans fournisseur sur cette scène transparente = backdrop.
+        assert_eq!(&baseline_row[0..3], &[0, 0, 255]);
+    }
+
+    #[test]
+    fn world_tile_provider_called_only_in_wide_margins_not_center() {
+        let mut ppu = provider_bg_scene(48);
+        let prov = install_test_provider(&mut ppu);
+        prov.insert(0, 32, 0, 0); // valide mais ne doit pas servir au centre
+        // Centre 256 px : pipeline natif (prélecture), aucun appel fournisseur.
+        prefetch_bg_line(&mut ppu);
+        for x in 0..256 {
+            ppu.render_pixel(x, 0);
+        }
+        assert_eq!(prov.calls(), 0, "centre natif sans appel fournisseur");
+        // Marges wide : seuls les 96 dots latéraux consultent le fournisseur.
+        ppu.prepare_line(1, 0);
+        assert_eq!(prov.calls(), 2 * WIDESCREEN_MARGIN);
+        // Couche masquée (TM bit 0 à 0) : plus aucun appel même en marge.
+        ppu.tm = 0;
+        let before = prov.calls();
+        ppu.prepare_line(1, 0);
+        assert_eq!(prov.calls(), before);
     }
 }

@@ -27,6 +27,7 @@
 //! Les lettres inconnues sont ignorées silencieusement (parité bsnes-hd) mais
 //! collectées par [`parse_bso`] à des fins de diagnostic.
 
+use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::state::{StateReader, StateWriter};
@@ -211,6 +212,25 @@ impl Default for WsMarker {
             alpha: 1,
         }
     }
+}
+
+/// Fournisseur optionnel de tuiles monde pour les marges widescreen (C5,
+/// option B).
+///
+/// Le PPU l'interroge **uniquement** dans les marges latérales d'une trame
+/// élargie (`frame_margin > 0`) et pour les modes BG à tuiles 8×8 gérés par
+/// le pipeline large (`0`, `1`, `3`). Le mot retourné est un mot de tilemap
+/// SNES standard : bits 0–9 index de tuile, 10–12 palette, 13 priorité,
+/// 14–15 miroirs H/V. `None` (ou fournisseur absent/désactivé) fait retomber
+/// le PPU sur son comportement existant : anneau VRAM si la colonne est dans
+/// la carte, sinon backdrop (fail-closed, jamais de rebouclage hors carte).
+///
+/// Les coordonnées sont des coordonnées de tuile monde (entières, non
+/// rebouclées) calculées depuis le scroll de la ligne courante (`bg_hofs`/
+/// `bg_vofs`, HDMA comprise) et la position virtuelle du pixel. Le trait est
+/// `Send + Sync` pour que `Ppu` (et donc `Snes`) conserve ses auto-traits.
+pub trait WorldTileProvider: fmt::Debug + Send + Sync {
+    fn tile_word(&self, layer: usize, tile_x: i32, tile_y: i32) -> Option<u16>;
 }
 
 /// Configuration widescreen d'une ROM (chargée depuis un fichier `.bso`).

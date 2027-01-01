@@ -238,11 +238,13 @@ sont précisés par la variante `s1` ci-dessus.
 1. **Tilemap streamée en anneau (C5)** : *Aladdin* remplit ses cartes 64×32
    par colonnes/lignes selon la caméra (`scroll_layer.c`). Dans la fenêtre
    `[48,207]` la carte locale est complète et les deux marges sont dans la
-   carte. Hors de cette fenêtre, le PPU refuse les colonnes hors `0..63`
-   (pas de rebouclage, marges backdrop) : la scène prouvée est donc bornée.
-   L'extension continue sur tout le niveau demande le **shadow tilemap
-   monde (C5)** ou un hook de streaming + une politique PPU dédiée ; non
-   fait ici.
+   carte. Hors de cette fenêtre, sans fournisseur le PPU refuse les colonnes
+   hors `0..63` (pas de rebouclage, marges backdrop). **C5 étapes 1 et 2
+   réalisées** : l'API PPU optionnelle `WorldTileProvider` et le pont
+   runtime local alimentent les marges depuis la shadow monde ; validé
+   localement (scène `[48,207]` 100/100 frames identiques, frame 2740
+   colonnes valides sans rebouclage, trous backdrop, 4:3 identique). Détails,
+   contrat du pont et limites dans [C5-SHADOW-TILEMAP.md](C5-SHADOW-TILEMAP.md).
 2. **Repli 4:3 automatique hors scène non disponible côté PPU/BSO** : les
    portes JSON ne pilotent que les hooks C. Le `.bso` `w1` reste chargé et
    `AutoHor`/`c0` + les bornes de carte assurent le fail-closed (pas de
@@ -316,8 +318,8 @@ Toutes les routines ci-dessous sont des leaders de blocs du projet final
 | `ScrollUpdate` | 81:C5A4 | `bank_81_3.c` (`81_c5a4_0`) | compilée ; caméra/scroll laissés natifs par choix P10 |
 | `CameraStopAcross` / `CameraStopUpDown` | 81:CA84 / 81:CADA | `bank_81_3.c` (`81_ca84_6`, `81_cada_6`) | compilées ; non hookées |
 | `ParallaxUpdate` | 81:C772 | `bank_81_3.c` (`81_c772_6`) | compilée ; non hookée |
-| `LayersFill`/`Setup`/`Scroll` (`Layers*`) | 81:C060/C0B6/C1FA | `bank_81_3.c` (`81_c060_0`, `81_c0b6_0`, `81_c1fa_0`) | compilées ; support potentiel C5, non hookées |
-| `LayerQueueColumn` / `LayerDrawColumn` / `LayerStepAcross` / `LayerStepUpDown` | 81:C276 / C2E0 / C41F / C45C | `bank_81_3.c` | compilées ; ancres disponibles pour un streaming élargi (C5), non hookées en W48 |
+| `LayersFill`/`Setup`/`Scroll` (`Layers*`) | 81:C060/C0B6/C1FA | `bank_81_3.c` (`81_c060_0`, `81_c0b6_0`, `81_c1fa_0`) | compilées ; hookées seulement par le profil local C5 hors dépôt (reset/seed/frame), pas dans le profil du dépôt |
+| `LayerQueueColumn` / `LayerDrawColumn` / `LayerStepAcross` / `LayerStepUpDown` | 81:C276 / C2E0 / C41F / C45C | `bank_81_3.c` | compilées ; ancres utilisées par la capture C5 locale (`LayerDrawColumn/Row`), non hookées en W48 dans le dépôt |
 
 Limites restantes précises :
 
@@ -340,23 +342,28 @@ Limites restantes précises :
   W48 ; `s1` (unsafe) est la variante pour rendre les sprites entièrement en
   marge déjà émis par le jeu, `s0` reste le défaut ; aucun hook de spawn ou
   de budget OAM n'est retenu pour W48.
-- **Hors fenêtre `[48,207]`** : le PPU reste fail-closed (backdrop, pas de
-  rebouclage) ; l'extension continue demande le shadow tilemap monde C5.
-  **Étape 1 C5 réalisée** (capture seule, hors dépôt) : profil local
-  `~/Projets/sfcrecomp-local/c5/c5_capture.overrides.json` (hooks sur
+- **Hors fenêtre `[48,207]`** : sans fournisseur, le PPU reste fail-closed
+  (backdrop, pas de rebouclage). **C5 étapes 1 et 2 réalisées** (hors
+  dépôt) : profil local
+  `~/Projets/sfcrecomp-local/c5/c5_capture.overrides.json` (capture sur
   `LayersFill`/`LayersScroll`/`LayerDrawColumn`/`LayerDrawRow` et
-  `TileChangesApply`) ; parité 0 écart sur 2048 cellules/layer dans la
-  fenêtre et hors fenêtre (frame 2740, scroll 352, sans alias), 32 mots/frame
-  max en scène, 0 régression hashes/pixels ; résultats, limites et
-  recommandation A/B dans [C5-SHADOW-TILEMAP.md](C5-SHADOW-TILEMAP.md).
+  `TileChangesApply`, API C5), fournisseur `WorldTileProvider` dans le PPU
+  (marges seules, modes 0/1/3 8×8, repli anneau/backdrop) et pont runtime
+  recomp (`SFCRECOMP_WS_C5_SHADOW=0`, reset état/PPU, `LayersFill`). Scène
+  `[48,207]` : 100/100 frames identiques ; frame 2740 (scroll 352) :
+  colonnes valides sans alias, trous backdrop, 0 diff centre/4:3 ;
+  ~43 008 requêtes/frame bornées, 0 surcoût mesurable ; boot complet 4:3
+  identique. Résultats, contrat et limites dans
+  [C5-SHADOW-TILEMAP.md](C5-SHADOW-TILEMAP.md).
 
 ## 6. Revue rapide P1–P16 pour ce profil
 
 - **P1/P4** : le PPU lit les scrolls rendus (`bg_hofs`/`vofs`, HDMA BG2
   par ligne) ; aucun hook n'écrit de registre PPU.
 - **P2/P3** : fenêtre de scroll `[48,207]` où les deux marges sont dans la
-  carte 64 tuiles ; hors carte `wide_column_in_map` → backdrop sans wrap.
-  Le stream anneau hors fenêtre reste la limite C5.
+  carte 64 tuiles ; hors carte, le fournisseur C5 optionnel peut servir une
+  tuile monde valide (sans rebouclage), sinon `wide_column_in_map` →
+  backdrop sans wrap. Les trous de streaming restent fail-closed.
 - **P5/P6** : HUD BG3 32×32 laissé natif (`c0`) ; porte `bg_mode=1` +
   `$19E5∈[48,207]`, fail-closed au titre/caméra 0/hors fenêtre.
 - **P7/P8/P9** : `range_wide` élargit les boîtes X de `ActorInRange` et

@@ -3,6 +3,8 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use libloading::Library;
 use sfcrecomp_core::bus::Bus;
@@ -11,6 +13,7 @@ use sfcrecomp_core::cpu::{
     Cpu, CpuBus, CpuState, FLAG_I, FLAG_M, FLAG_X, VECTOR_IRQ_EMULATION, VECTOR_IRQ_NATIVE,
     VECTOR_NMI_EMULATION, VECTOR_NMI_NATIVE,
 };
+use sfcrecomp_core::widescreen::WorldTileProvider;
 use sfcrecomp_core::{RecompiledBackend, Snes};
 
 use crate::codegen::{ABI_VERSION, CODEGEN_VERSION, FORMAT_VERSION, Manifest, fnv1a64};
@@ -100,6 +103,60 @@ type TryRunFn =
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
 type SetFlagsFn = unsafe extern "C" fn(u32);
 type SetMarginFn = unsafe extern "C" fn(u32);
+type C5TileFn = unsafe extern "C" fn(u32, i32, i32, *mut u32) -> u32;
+type C5ResetFn = unsafe extern "C" fn();
+
+/// Nom de fonctionnalité du profil local qui porte la shadow C5 et sert de
+/// kill-switch (`SFCRECOMP_WS_C5_SHADOW=0`) ainsi que de porte de scène.
+const C5_SHADOW_FEATURE: &str = "c5_shadow";
+
+/// Pont optionnel vers la shadow tilemap monde capturée par la bibliothèque
+/// générée (C5, option B). Les symboles `sfc_c5_world_tile` et
+/// `sfc_c5_reset_state` sont facultatifs : sans eux le comportement PPU
+/// existant (anneau/backdrop) reste strictement inchangé.
+struct RuntimeWorldTileProvider {
+    /// Garde la bibliothèque chargée tant que le fournisseur vit (le PPU peut
+    /// survivre au programme recompilé dans un test ou un changement de backend).
+    _lib: Option<Arc<Library>>,
+    query: C5TileFn,
+    enabled: AtomicBool,
+}
+
+impl std::fmt::Debug for RuntimeWorldTileProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeWorldTileProvider")
+            .field("enabled", &self.enabled.load(Ordering::Relaxed))
+            .finish()
+    }
+}
+
+impl WorldTileProvider for RuntimeWorldTileProvider {
+    fn tile_word(&self, layer: usize, tile_x: i32, tile_y: i32) -> Option<u16> {
+        if !self.enabled.load(Ordering::Relaxed) || layer > 3 {
+            return None;
+        }
+        let mut word: u32 = 0;
+        // Sûreté : `query` provient de la bibliothèque gardée vivante par
+        // `_lib` ; le pointeur de sortie est valide pour la durée de l'appel.
+        let ok = unsafe { (self.query)(layer as u32, tile_x, tile_y, &mut word as *mut u32) };
+        if ok != 0 {
+            Some((word & 0xFFFF) as u16)
+        } else {
+            None
+        }
+    }
+}
+
+impl RuntimeWorldTileProvider {
+    #[cfg(test)]
+    fn for_test(query: C5TileFn) -> Self {
+        Self {
+            _lib: None,
+            query,
+            enabled: AtomicBool::new(false),
+        }
+    }
+}
 
 fn env_is_off(name: &str) -> bool {
     std::env::var(name)
@@ -253,7 +310,7 @@ fn eval_cond(cond: &RuntimeCond, wram: &[u8], bgmode: u8) -> bool {
 }
 
 pub struct RecompiledProgram {
-    _lib: Library,
+    _lib: Arc<Library>,
     try_run: TryRunFn,
     manifest: Manifest,
     compiled_blocks: u64,
@@ -272,6 +329,9 @@ pub struct RecompiledProgram {
     current_flags: u32,
     gates: Vec<RuntimeGate>,
     last_gate_frame: Option<u64>,
+    world_tile_provider: Option<Arc<RuntimeWorldTileProvider>>,
+    world_tile_feature: Option<u32>,
+    world_tile_reset: Option<C5ResetFn>,
 }
 
 impl RecompiledProgram {
@@ -304,8 +364,10 @@ impl RecompiledProgram {
             ));
         }
         let lib_path = dir.join(&manifest.library);
-        let lib = unsafe { Library::new(&lib_path) }
-            .map_err(|e| format!("chargement {}: {e}", lib_path.display()))?;
+        let lib = Arc::new(
+            unsafe { Library::new(&lib_path) }
+                .map_err(|e| format!("chargement {}: {e}", lib_path.display()))?,
+        );
         let abi: AbiVersionFn = unsafe {
             *lib.get(b"sfc_abi_version\0")
                 .map_err(|e| format!("symbole sfc_abi_version: {e}"))?
@@ -342,6 +404,28 @@ impl RecompiledProgram {
             .as_ref()
             .map(|o| o.features.as_slice())
             .unwrap_or(&[]);
+        let world_tile_feature = features
+            .iter()
+            .position(|f| f == C5_SHADOW_FEATURE)
+            .map(|i| i as u32);
+        let mut world_tile_provider = None;
+        let mut world_tile_reset = None;
+        if world_tile_feature.is_some() {
+            let query = unsafe { lib.get::<C5TileFn>(b"sfc_c5_world_tile\0").ok().map(|s| *s) };
+            let reset = unsafe {
+                lib.get::<C5ResetFn>(b"sfc_c5_reset_state\0")
+                    .ok()
+                    .map(|s| *s)
+            };
+            if let (Some(query), Some(reset)) = (query, reset) {
+                world_tile_provider = Some(Arc::new(RuntimeWorldTileProvider {
+                    _lib: Some(Arc::clone(&lib)),
+                    query,
+                    enabled: AtomicBool::new(false),
+                }));
+                world_tile_reset = Some(reset);
+            }
+        }
         let gates = compile_gates(&manifest)?;
         let base_flags = override_flags_from_env(features);
         let mut flags = base_flags;
@@ -400,6 +484,9 @@ impl RecompiledProgram {
             current_flags: flags,
             gates,
             last_gate_frame: None,
+            world_tile_provider,
+            world_tile_feature,
+            world_tile_reset,
         })
     }
 
@@ -427,6 +514,23 @@ impl RecompiledBackend for RecompiledProgram {
                     unsafe { set_flags(mask) };
                     self.current_flags = mask;
                 }
+            }
+        }
+        // Pont C5 optionnel : le fournisseur monde n'est actif que si sa
+        // fonctionnalité (porte + kill-switch) est ouverte ; un PPU neuf
+        // (chargement d'état) est réamorcé de façon déterministe via le reset
+        // C avant réinstallation du fournisseur.
+        if let Some(provider) = &self.world_tile_provider {
+            let bit = self.world_tile_feature.unwrap_or(u32::MAX);
+            let active = bit < 32 && (self.current_flags & (1u32 << bit)) != 0;
+            provider.enabled.store(active, Ordering::Relaxed);
+            if !bus.ppu.has_world_tile_provider() {
+                if let Some(reset) = self.world_tile_reset {
+                    unsafe { reset() };
+                }
+                bus.ppu.set_world_tile_provider(Some(
+                    Arc::clone(provider) as Arc<dyn WorldTileProvider>
+                ));
             }
         }
         // Marge réelle de la trame PPU courante (0 en 4:3 strict) transmise
@@ -537,6 +641,7 @@ pub fn attach_recompiled(snes: &mut Snes, dir: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
     #[test]
     fn eval_cond_ops_and_endianness() {
@@ -588,5 +693,45 @@ mod tests {
         assert_eq!(parse_wram_addr("0010").unwrap(), 0x10);
         assert!(parse_wram_addr("7D0000").is_err());
         assert!(parse_wram_addr("7E10000").is_err());
+    }
+
+    static C5_QUERY_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+    unsafe extern "C" fn fake_c5_query(layer: u32, tx: i32, ty: i32, out_word: *mut u32) -> u32 {
+        C5_QUERY_CALLS.fetch_add(1, Ordering::Relaxed);
+        if layer == 0 && tx == 63 && ty == 31 {
+            unsafe { *out_word = 0x4321 };
+            1
+        } else {
+            0
+        }
+    }
+
+    #[test]
+    fn c5_runtime_provider_respects_enable_layer_and_coords() {
+        let provider = RuntimeWorldTileProvider::for_test(fake_c5_query);
+        assert_eq!(provider.tile_word(0, 63, 31), None);
+        assert_eq!(
+            C5_QUERY_CALLS.load(Ordering::Relaxed),
+            0,
+            "désactivé = 0 appel C"
+        );
+        provider.enabled.store(true, Ordering::Relaxed);
+        assert_eq!(provider.tile_word(0, 63, 31), Some(0x4321));
+        assert_eq!(C5_QUERY_CALLS.load(Ordering::Relaxed), 1);
+        assert_eq!(provider.tile_word(0, 64, 31), None);
+        assert_eq!(provider.tile_word(4, 63, 31), None);
+        assert_eq!(
+            C5_QUERY_CALLS.load(Ordering::Relaxed),
+            2,
+            "couche > 3 filtrée"
+        );
+        provider.enabled.store(false, Ordering::Relaxed);
+        assert_eq!(provider.tile_word(0, 63, 31), None);
+        assert_eq!(
+            C5_QUERY_CALLS.load(Ordering::Relaxed),
+            2,
+            "extinction immédiate"
+        );
     }
 }

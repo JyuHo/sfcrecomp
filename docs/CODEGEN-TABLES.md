@@ -103,11 +103,16 @@ mesures 4:3/wide et les limites restantes sont dans
 [PROFIL-2D-PILOTE.md](PROFIL-2D-PILOTE.md) §5.1. Aucun changement de
 codegen n'a été nécessaire dans cette tranche ; le plan de suite pour le
 streaming hors fenêtre est dans [C5-SHADOW-TILEMAP.md](C5-SHADOW-TILEMAP.md).
-L'étape 1 C5 (capture seule, hors dépôt) réutilise ces mêmes ancres
+Les étapes 1 et 2 C5 (hors dépôt) réutilisent ces mêmes ancres
 (`LayersFill` 81:C060, `LayersScroll` 81:C1FA/C274, `LayerDrawColumn`
 81:C2E7…C380, `LayerDrawRow` 81:C38A…C41B, `TileChangesApply` 81:99E7…9A71)
-sans nouvelle modification de codegen ; parité 0 écart dans la fenêtre
-`[48,207]` et hors fenêtre, coût borné (~32 mots/frame en scène).
+sans nouvelle modification de codegen : capture shadow (21 règles locales,
+3 fonctionnalités), API `WorldTileProvider` dans le PPU (marges wide
+seulement) et pont runtime recomp optionnel (`c5_shadow` + symboles C5,
+kill-switch `SFCRECOMP_WS_C5_SHADOW=0`). Validation locale : parité 0 écart
+fenêtre `[48,207]` et frame 2740 (colonnes valides sans rebouclage, trous
+backdrop), 4:3 identique, coût borné ; détails et limites dans
+[C5-SHADOW-TILEMAP.md](C5-SHADOW-TILEMAP.md).
 
 Limites de découverte restantes observées sur ce profil :
 
