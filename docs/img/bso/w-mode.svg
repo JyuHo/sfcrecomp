@@ -1,0 +1,189 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="380" viewBox="0 0 1000 380"><rect width="1000" height="380" fill="#0d131f"/><rect x="20.0" y="20.0" width="310.7" height="340.0" rx="12" fill="#151d2c" stroke="#2a3852" stroke-width="1.3"/>
+<text x="36.0" y="50.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" fill="#eef3ff" text-anchor="start" font-weight="bold">w0</text>
+<text x="36.0" y="71.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">désactivé : tout en 4:3</text>
+<rect x="243.2" y="34.0" width="75.5" height="24.0" rx="12" fill="#9eb0ca" opacity="0.18"/>
+<text x="280.9" y="51.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#dce8ff" text-anchor="middle" font-weight="bold">inactif</text>
+<text x="36.0" y="96.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">Scène Mode 7</text>
+<rect x="36.0" y="106.0" width="278.7" height="104.0" rx="8" fill="#070a10" stroke="#2a3852" stroke-width="1.3"/>
+<rect x="114.0" y="112.0" width="122.7" height="57.0" rx="0" fill="#2f4f82"/>
+<rect x="114.0" y="132.2" width="122.7" height="20.2" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="114.0" y="174.6" width="122.7" height="29.4" rx="0" fill="#3f6f53"/>
+<rect x="114.0" y="174.6" width="122.7" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="209.7" cy="132.2" r="6.746666666666666" fill="#f3cf6b"/>
+<rect x="126.3" y="153.4" width="19.6" height="23.9" rx="0" fill="#9a6a55"/>
+<rect x="129.9" y="159.8" width="7.4" height="17.5" rx="0" fill="#24314a"/>
+<rect x="163.1" y="165.4" width="31.9" height="9.2" rx="0" fill="#c08a52"/>
+<rect x="168.0" y="158.0" width="8.6" height="7.4" rx="0" fill="#d8b064"/>
+<circle cx="155.7" cy="165.4" r="3.6799999999999997" fill="#f0d0a8"/>
+<rect x="152.6" y="167.2" width="6.1" height="8.6" rx="2" fill="#b24b5b"/>
+<rect x="114.0" y="112.0" width="122.7" height="92.0" rx="0" fill="none" stroke="#6f8dff" stroke-width="1.2" opacity="0.9"/>
+<text x="75.0" y="162.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#9eb0ca" text-anchor="middle" font-weight="normal">4:3</text>
+<text x="36.0" y="228.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">Scène 2D (mode 1)</text>
+<rect x="36.0" y="238.0" width="278.7" height="104.0" rx="8" fill="#070a10" stroke="#2a3852" stroke-width="1.3"/>
+<rect x="114.0" y="244.0" width="122.7" height="57.0" rx="0" fill="#2f4f82"/>
+<rect x="114.0" y="264.2" width="122.7" height="20.2" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="114.0" y="306.6" width="122.7" height="29.4" rx="0" fill="#3f6f53"/>
+<rect x="114.0" y="306.6" width="122.7" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="209.7" cy="264.2" r="6.746666666666666" fill="#f3cf6b"/>
+<rect x="126.3" y="285.4" width="19.6" height="23.9" rx="0" fill="#9a6a55"/>
+<rect x="129.9" y="291.8" width="7.4" height="17.5" rx="0" fill="#24314a"/>
+<rect x="163.1" y="297.4" width="31.9" height="9.2" rx="0" fill="#c08a52"/>
+<rect x="168.0" y="290.0" width="8.6" height="7.4" rx="0" fill="#d8b064"/>
+<circle cx="155.7" cy="297.4" r="3.6799999999999997" fill="#f0d0a8"/>
+<rect x="152.6" y="299.2" width="6.1" height="8.6" rx="2" fill="#b24b5b"/>
+<rect x="114.0" y="244.0" width="122.7" height="92.0" rx="0" fill="none" stroke="#6f8dff" stroke-width="1.2" opacity="0.9"/>
+<text x="75.0" y="294.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#9eb0ca" text-anchor="middle" font-weight="normal">4:3</text>
+<rect x="344.7" y="20.0" width="310.7" height="340.0" rx="12" fill="#151d2c" stroke="#2a3852" stroke-width="1.3"/>
+<text x="360.7" y="50.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" fill="#eef3ff" text-anchor="start" font-weight="bold">w2</text>
+<text x="360.7" y="71.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">défaut : Mode 7 seulement</text>
+<rect x="584.8" y="34.0" width="58.5" height="24.0" rx="12" fill="#59d29a" opacity="0.18"/>
+<text x="614.1" y="51.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#dce8ff" text-anchor="middle" font-weight="bold">actif</text>
+<text x="360.7" y="96.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">Scène Mode 7</text>
+<rect x="360.7" y="106.0" width="278.7" height="104.0" rx="8" fill="#070a10" stroke="#2a3852" stroke-width="1.3"/>
+<rect x="360.7" y="106.0" width="38.0" height="64.5" rx="0" fill="#2f4f82"/>
+<rect x="360.7" y="128.9" width="38.0" height="22.9" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="360.7" y="176.7" width="38.0" height="33.3" rx="0" fill="#3f6f53"/>
+<rect x="360.7" y="176.7" width="38.0" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="390.3" cy="128.9" r="7.626666666666667" fill="#f3cf6b"/>
+<rect x="364.5" y="152.8" width="6.1" height="27.0" rx="0" fill="#9a6a55"/>
+<rect x="365.6" y="160.1" width="2.3" height="19.8" rx="0" fill="#24314a"/>
+<rect x="375.9" y="166.3" width="9.9" height="10.4" rx="0" fill="#c08a52"/>
+<rect x="377.4" y="158.0" width="2.7" height="8.3" rx="0" fill="#d8b064"/>
+<circle cx="373.6" cy="166.3" r="4.16" fill="#f0d0a8"/>
+<rect x="370.1" y="168.4" width="6.9" height="9.7" rx="2" fill="#b24b5b"/>
+<rect x="360.7" y="106.0" width="38.0" height="104.0" rx="0" fill="#000000" opacity="0.1"/>
+<rect x="601.3" y="106.0" width="38.0" height="64.5" rx="0" fill="#2f4f82"/>
+<rect x="601.3" y="128.9" width="38.0" height="22.9" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="601.3" y="176.7" width="38.0" height="33.3" rx="0" fill="#3f6f53"/>
+<rect x="601.3" y="176.7" width="38.0" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="631.0" cy="128.9" r="7.626666666666667" fill="#f3cf6b"/>
+<rect x="605.1" y="152.8" width="6.1" height="27.0" rx="0" fill="#9a6a55"/>
+<rect x="606.3" y="160.1" width="2.3" height="19.8" rx="0" fill="#24314a"/>
+<rect x="616.5" y="166.3" width="9.9" height="10.4" rx="0" fill="#c08a52"/>
+<rect x="618.1" y="158.0" width="2.7" height="8.3" rx="0" fill="#d8b064"/>
+<circle cx="614.3" cy="166.3" r="4.16" fill="#f0d0a8"/>
+<rect x="610.8" y="168.4" width="6.9" height="9.7" rx="2" fill="#b24b5b"/>
+<rect x="601.3" y="106.0" width="38.0" height="104.0" rx="0" fill="#000000" opacity="0.1"/>
+<rect x="398.7" y="106.0" width="202.7" height="64.5" rx="0" fill="#2f4f82"/>
+<rect x="398.7" y="128.9" width="202.7" height="22.9" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="398.7" y="176.7" width="202.7" height="33.3" rx="0" fill="#3f6f53"/>
+<rect x="398.7" y="176.7" width="202.7" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="556.7" cy="128.9" r="7.626666666666667" fill="#f3cf6b"/>
+<rect x="418.9" y="152.8" width="32.4" height="27.0" rx="0" fill="#9a6a55"/>
+<rect x="425.0" y="160.1" width="12.2" height="19.8" rx="0" fill="#24314a"/>
+<rect x="479.7" y="166.3" width="52.7" height="10.4" rx="0" fill="#c08a52"/>
+<rect x="487.8" y="158.0" width="14.2" height="8.3" rx="0" fill="#d8b064"/>
+<circle cx="467.6" cy="166.3" r="4.16" fill="#f0d0a8"/>
+<rect x="464.1" y="168.4" width="6.9" height="9.7" rx="2" fill="#b24b5b"/>
+<rect x="398.7" y="106.0" width="202.7" height="104.0" rx="0" fill="none" stroke="#6f8dff" stroke-width="1.3" opacity="0.95"/>
+<line x1="398.7" y1="106.0" x2="398.7" y2="210.0" stroke="#d7e3ff" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.85"/>
+<line x1="601.3" y1="106.0" x2="601.3" y2="210.0" stroke="#d7e3ff" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.85"/>
+<text x="379.7" y="200.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#eaf1ff" text-anchor="middle" font-weight="normal">marge</text>
+<text x="620.3" y="200.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#eaf1ff" text-anchor="middle" font-weight="normal">marge</text>
+<text x="500.0" y="126.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#f4f8ff" text-anchor="middle" font-weight="bold">centre 256 px</text>
+<text x="360.7" y="228.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">Scène 2D (mode 1)</text>
+<rect x="360.7" y="238.0" width="278.7" height="104.0" rx="8" fill="#070a10" stroke="#2a3852" stroke-width="1.3"/>
+<rect x="438.7" y="244.0" width="122.7" height="57.0" rx="0" fill="#2f4f82"/>
+<rect x="438.7" y="264.2" width="122.7" height="20.2" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="438.7" y="306.6" width="122.7" height="29.4" rx="0" fill="#3f6f53"/>
+<rect x="438.7" y="306.6" width="122.7" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="534.3" cy="264.2" r="6.746666666666666" fill="#f3cf6b"/>
+<rect x="450.9" y="285.4" width="19.6" height="23.9" rx="0" fill="#9a6a55"/>
+<rect x="454.6" y="291.8" width="7.4" height="17.5" rx="0" fill="#24314a"/>
+<rect x="487.7" y="297.4" width="31.9" height="9.2" rx="0" fill="#c08a52"/>
+<rect x="492.6" y="290.0" width="8.6" height="7.4" rx="0" fill="#d8b064"/>
+<circle cx="480.4" cy="297.4" r="3.6799999999999997" fill="#f0d0a8"/>
+<rect x="477.3" y="299.2" width="6.1" height="8.6" rx="2" fill="#b24b5b"/>
+<rect x="438.7" y="244.0" width="122.7" height="92.0" rx="0" fill="none" stroke="#6f8dff" stroke-width="1.2" opacity="0.9"/>
+<text x="399.7" y="294.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#9eb0ca" text-anchor="middle" font-weight="normal">4:3</text>
+<rect x="669.3" y="20.0" width="310.7" height="340.0" rx="12" fill="#151d2c" stroke="#2a3852" stroke-width="1.3"/>
+<text x="685.3" y="50.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" fill="#eef3ff" text-anchor="start" font-weight="bold">w1</text>
+<text x="685.3" y="71.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">toutes scènes</text>
+<rect x="909.5" y="34.0" width="58.5" height="24.0" rx="12" fill="#59d29a" opacity="0.18"/>
+<text x="938.8" y="51.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#dce8ff" text-anchor="middle" font-weight="bold">actif</text>
+<text x="685.3" y="96.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">Scène Mode 7</text>
+<rect x="685.3" y="106.0" width="278.7" height="104.0" rx="8" fill="#070a10" stroke="#2a3852" stroke-width="1.3"/>
+<rect x="685.3" y="106.0" width="38.0" height="64.5" rx="0" fill="#2f4f82"/>
+<rect x="685.3" y="128.9" width="38.0" height="22.9" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="685.3" y="176.7" width="38.0" height="33.3" rx="0" fill="#3f6f53"/>
+<rect x="685.3" y="176.7" width="38.0" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="715.0" cy="128.9" r="7.626666666666667" fill="#f3cf6b"/>
+<rect x="689.1" y="152.8" width="6.1" height="27.0" rx="0" fill="#9a6a55"/>
+<rect x="690.3" y="160.1" width="2.3" height="19.8" rx="0" fill="#24314a"/>
+<rect x="700.5" y="166.3" width="9.9" height="10.4" rx="0" fill="#c08a52"/>
+<rect x="702.1" y="158.0" width="2.7" height="8.3" rx="0" fill="#d8b064"/>
+<circle cx="698.3" cy="166.3" r="4.16" fill="#f0d0a8"/>
+<rect x="694.8" y="168.4" width="6.9" height="9.7" rx="2" fill="#b24b5b"/>
+<rect x="685.3" y="106.0" width="38.0" height="104.0" rx="0" fill="#000000" opacity="0.1"/>
+<rect x="926.0" y="106.0" width="38.0" height="64.5" rx="0" fill="#2f4f82"/>
+<rect x="926.0" y="128.9" width="38.0" height="22.9" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="926.0" y="176.7" width="38.0" height="33.3" rx="0" fill="#3f6f53"/>
+<rect x="926.0" y="176.7" width="38.0" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="955.6" cy="128.9" r="7.626666666666667" fill="#f3cf6b"/>
+<rect x="929.8" y="152.8" width="6.1" height="27.0" rx="0" fill="#9a6a55"/>
+<rect x="930.9" y="160.1" width="2.3" height="19.8" rx="0" fill="#24314a"/>
+<rect x="941.2" y="166.3" width="9.9" height="10.4" rx="0" fill="#c08a52"/>
+<rect x="942.7" y="158.0" width="2.7" height="8.3" rx="0" fill="#d8b064"/>
+<circle cx="938.9" cy="166.3" r="4.16" fill="#f0d0a8"/>
+<rect x="935.5" y="168.4" width="6.9" height="9.7" rx="2" fill="#b24b5b"/>
+<rect x="926.0" y="106.0" width="38.0" height="104.0" rx="0" fill="#000000" opacity="0.1"/>
+<rect x="723.3" y="106.0" width="202.7" height="64.5" rx="0" fill="#2f4f82"/>
+<rect x="723.3" y="128.9" width="202.7" height="22.9" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="723.3" y="176.7" width="202.7" height="33.3" rx="0" fill="#3f6f53"/>
+<rect x="723.3" y="176.7" width="202.7" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="881.4" cy="128.9" r="7.626666666666667" fill="#f3cf6b"/>
+<rect x="743.6" y="152.8" width="32.4" height="27.0" rx="0" fill="#9a6a55"/>
+<rect x="749.7" y="160.1" width="12.2" height="19.8" rx="0" fill="#24314a"/>
+<rect x="804.4" y="166.3" width="52.7" height="10.4" rx="0" fill="#c08a52"/>
+<rect x="812.5" y="158.0" width="14.2" height="8.3" rx="0" fill="#d8b064"/>
+<circle cx="792.2" cy="166.3" r="4.16" fill="#f0d0a8"/>
+<rect x="788.8" y="168.4" width="6.9" height="9.7" rx="2" fill="#b24b5b"/>
+<rect x="723.3" y="106.0" width="202.7" height="104.0" rx="0" fill="none" stroke="#6f8dff" stroke-width="1.3" opacity="0.95"/>
+<line x1="723.3" y1="106.0" x2="723.3" y2="210.0" stroke="#d7e3ff" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.85"/>
+<line x1="926.0" y1="106.0" x2="926.0" y2="210.0" stroke="#d7e3ff" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.85"/>
+<text x="704.3" y="200.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#eaf1ff" text-anchor="middle" font-weight="normal">marge</text>
+<text x="945.0" y="200.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#eaf1ff" text-anchor="middle" font-weight="normal">marge</text>
+<text x="824.7" y="126.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#f4f8ff" text-anchor="middle" font-weight="bold">centre 256 px</text>
+<text x="685.3" y="228.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">Scène 2D (mode 1)</text>
+<rect x="685.3" y="238.0" width="278.7" height="104.0" rx="8" fill="#070a10" stroke="#2a3852" stroke-width="1.3"/>
+<rect x="685.3" y="238.0" width="38.0" height="64.5" rx="0" fill="#2f4f82"/>
+<rect x="685.3" y="260.9" width="38.0" height="22.9" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="685.3" y="308.7" width="38.0" height="33.3" rx="0" fill="#3f6f53"/>
+<rect x="685.3" y="308.7" width="38.0" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="715.0" cy="260.9" r="7.626666666666667" fill="#f3cf6b"/>
+<rect x="689.1" y="284.8" width="6.1" height="27.0" rx="0" fill="#9a6a55"/>
+<rect x="690.3" y="292.1" width="2.3" height="19.8" rx="0" fill="#24314a"/>
+<rect x="700.5" y="298.3" width="9.9" height="10.4" rx="0" fill="#c08a52"/>
+<rect x="702.1" y="290.0" width="2.7" height="8.3" rx="0" fill="#d8b064"/>
+<circle cx="698.3" cy="298.3" r="4.16" fill="#f0d0a8"/>
+<rect x="694.8" y="300.4" width="6.9" height="9.7" rx="2" fill="#b24b5b"/>
+<rect x="685.3" y="238.0" width="38.0" height="104.0" rx="0" fill="#000000" opacity="0.1"/>
+<rect x="926.0" y="238.0" width="38.0" height="64.5" rx="0" fill="#2f4f82"/>
+<rect x="926.0" y="260.9" width="38.0" height="22.9" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="926.0" y="308.7" width="38.0" height="33.3" rx="0" fill="#3f6f53"/>
+<rect x="926.0" y="308.7" width="38.0" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="955.6" cy="260.9" r="7.626666666666667" fill="#f3cf6b"/>
+<rect x="929.8" y="284.8" width="6.1" height="27.0" rx="0" fill="#9a6a55"/>
+<rect x="930.9" y="292.1" width="2.3" height="19.8" rx="0" fill="#24314a"/>
+<rect x="941.2" y="298.3" width="9.9" height="10.4" rx="0" fill="#c08a52"/>
+<rect x="942.7" y="290.0" width="2.7" height="8.3" rx="0" fill="#d8b064"/>
+<circle cx="938.9" cy="298.3" r="4.16" fill="#f0d0a8"/>
+<rect x="935.5" y="300.4" width="6.9" height="9.7" rx="2" fill="#b24b5b"/>
+<rect x="926.0" y="238.0" width="38.0" height="104.0" rx="0" fill="#000000" opacity="0.1"/>
+<rect x="723.3" y="238.0" width="202.7" height="64.5" rx="0" fill="#2f4f82"/>
+<rect x="723.3" y="260.9" width="202.7" height="22.9" rx="0" fill="#3f659f" opacity="0.55"/>
+<rect x="723.3" y="308.7" width="202.7" height="33.3" rx="0" fill="#3f6f53"/>
+<rect x="723.3" y="308.7" width="202.7" height="3.0" rx="0" fill="#4c8261" opacity="0.8"/>
+<circle cx="881.4" cy="260.9" r="7.626666666666667" fill="#f3cf6b"/>
+<rect x="743.6" y="284.8" width="32.4" height="27.0" rx="0" fill="#9a6a55"/>
+<rect x="749.7" y="292.1" width="12.2" height="19.8" rx="0" fill="#24314a"/>
+<rect x="804.4" y="298.3" width="52.7" height="10.4" rx="0" fill="#c08a52"/>
+<rect x="812.5" y="290.0" width="14.2" height="8.3" rx="0" fill="#d8b064"/>
+<circle cx="792.2" cy="298.3" r="4.16" fill="#f0d0a8"/>
+<rect x="788.8" y="300.4" width="6.9" height="9.7" rx="2" fill="#b24b5b"/>
+<rect x="723.3" y="238.0" width="202.7" height="104.0" rx="0" fill="none" stroke="#6f8dff" stroke-width="1.3" opacity="0.95"/>
+<line x1="723.3" y1="238.0" x2="723.3" y2="342.0" stroke="#d7e3ff" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.85"/>
+<line x1="926.0" y1="238.0" x2="926.0" y2="342.0" stroke="#d7e3ff" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.85"/>
+<text x="704.3" y="332.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#eaf1ff" text-anchor="middle" font-weight="normal">marge</text>
+<text x="945.0" y="332.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#eaf1ff" text-anchor="middle" font-weight="normal">marge</text>
+<text x="824.7" y="258.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#f4f8ff" text-anchor="middle" font-weight="bold">centre 256 px</text></svg>

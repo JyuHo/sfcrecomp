@@ -1,0 +1,51 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="340" viewBox="0 0 1000 340"><rect width="1000" height="340" fill="#0d131f"/><rect x="20.0" y="20.0" width="229.5" height="300.0" rx="12" fill="#151d2c" stroke="#2a3852" stroke-width="1.3"/>
+<text x="36.0" y="50.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" fill="#eef3ff" text-anchor="start" font-weight="bold">o0 p0</text>
+<text x="36.0" y="71.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">216 lignes, pixels carrés</text>
+<rect x="36.0" y="104.0" width="197.5" height="32.0" rx="6" fill="#0b1019" stroke="#2a3852" stroke-width="1"/>
+<rect x="60.7" y="104.0" width="148.1" height="32.0" rx="6" fill="#6f8dff" opacity="0.25"/>
+<rect x="60.7" y="104.0" width="148.1" height="32.0" rx="6" fill="none" stroke="#6f8dff" stroke-width="1.3"/>
+<text x="134.8" y="125.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#eef3ff" text-anchor="middle" font-weight="bold">384×224</text>
+<text x="36.0" y="170.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">largeur relative (max 512 px)</text>
+<rect x="85.4" y="98.0" width="49.4" height="44.0" rx="4" fill="#59d29a" opacity="0.18"/>
+<text x="36.0" y="216.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#eef3ff" text-anchor="start" font-weight="normal">marge 64</text>
+<text x="36.0" y="238.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#59d29a" text-anchor="start" font-weight="bold">384 px</text>
+<text x="36.0" y="272.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">calcul W1609 (ratio 16:9)</text>
+<rect x="263.5" y="20.0" width="229.5" height="300.0" rx="12" fill="#151d2c" stroke="#2a3852" stroke-width="1.3"/>
+<text x="279.5" y="50.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" fill="#eef3ff" text-anchor="start" font-weight="bold">o1 p0</text>
+<text x="279.5" y="71.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">224 lignes, pixels carrés</text>
+<rect x="279.5" y="104.0" width="197.5" height="32.0" rx="6" fill="#0b1019" stroke="#2a3852" stroke-width="1"/>
+<rect x="301.1" y="104.0" width="154.3" height="32.0" rx="6" fill="#6f8dff" opacity="0.25"/>
+<rect x="301.1" y="104.0" width="154.3" height="32.0" rx="6" fill="none" stroke="#6f8dff" stroke-width="1.3"/>
+<text x="378.2" y="125.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#eef3ff" text-anchor="middle" font-weight="bold">400×224</text>
+<text x="279.5" y="170.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">largeur relative (max 512 px)</text>
+<rect x="328.9" y="98.0" width="55.5" height="44.0" rx="4" fill="#59d29a" opacity="0.18"/>
+<text x="279.5" y="216.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#eef3ff" text-anchor="start" font-weight="normal">marge 72</text>
+<text x="279.5" y="238.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#59d29a" text-anchor="start" font-weight="bold">400 px</text>
+<text x="279.5" y="272.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">calcul W1609 (ratio 16:9)</text>
+<rect x="507.0" y="20.0" width="229.5" height="300.0" rx="12" fill="#151d2c" stroke="#2a3852" stroke-width="1.3"/>
+<text x="523.0" y="50.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" fill="#eef3ff" text-anchor="start" font-weight="bold">o0 p1</text>
+<text x="523.0" y="71.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">216 lignes, PAR 8:7</text>
+<rect x="523.0" y="104.0" width="197.5" height="32.0" rx="6" fill="#0b1019" stroke="#2a3852" stroke-width="1"/>
+<rect x="556.9" y="104.0" width="129.6" height="32.0" rx="6" fill="#6f8dff" opacity="0.25"/>
+<rect x="556.9" y="104.0" width="129.6" height="32.0" rx="6" fill="none" stroke="#6f8dff" stroke-width="1.3"/>
+<text x="621.8" y="125.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#eef3ff" text-anchor="middle" font-weight="bold">336×224</text>
+<text x="523.0" y="170.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">largeur relative (max 512 px)</text>
+<rect x="572.4" y="98.0" width="30.9" height="44.0" rx="4" fill="#59d29a" opacity="0.18"/>
+<text x="523.0" y="216.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#eef3ff" text-anchor="start" font-weight="normal">marge 40</text>
+<text x="523.0" y="238.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#59d29a" text-anchor="start" font-weight="bold">336 px</text>
+<text x="523.0" y="272.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">calcul W1609 (ratio 16:9)</text>
+<rect x="750.5" y="20.0" width="229.5" height="300.0" rx="12" fill="#151d2c" stroke="#2a3852" stroke-width="1.3"/>
+<text x="766.5" y="50.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="18" fill="#eef3ff" text-anchor="start" font-weight="bold">o1 p1</text>
+<text x="766.5" y="71.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#9eb0ca" text-anchor="start" font-weight="normal">224 lignes, PAR 8:7</text>
+<rect x="766.5" y="104.0" width="197.5" height="32.0" rx="6" fill="#0b1019" stroke="#2a3852" stroke-width="1"/>
+<rect x="797.4" y="104.0" width="135.8" height="32.0" rx="6" fill="#6f8dff" opacity="0.25"/>
+<rect x="797.4" y="104.0" width="135.8" height="32.0" rx="6" fill="none" stroke="#6f8dff" stroke-width="1.3"/>
+<text x="865.2" y="125.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="13" fill="#eef3ff" text-anchor="middle" font-weight="bold">352×224</text>
+<text x="766.5" y="170.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">largeur relative (max 512 px)</text>
+<rect x="815.9" y="98.0" width="37.0" height="44.0" rx="4" fill="#59d29a" opacity="0.18"/>
+<text x="766.5" y="216.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#eef3ff" text-anchor="start" font-weight="normal">marge 48</text>
+<text x="766.5" y="238.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#59d29a" text-anchor="start" font-weight="bold">352 px (16:9 SnesLab)</text>
+<text x="766.5" y="272.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">calcul W1609 (ratio 16:9)</text>
+<rect x="762.5" y="284.0" width="205.5" height="22.0" rx="6" fill="#163326" stroke="#59d29a" stroke-width="1" opacity="0.5"/>
+<text x="865.2" y="299.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#c9f5df" text-anchor="middle" font-weight="normal">défaut bsnes-hd recommandé</text>
+<text x="20.0" y="326.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">o et p entrent dans le calcul de marge pour W &gt; 200 ; l&#x27;effet d&#x27;affichage PAR/overscan reste à brancher (UI-2).</text></svg>

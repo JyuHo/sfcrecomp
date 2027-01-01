@@ -38,7 +38,9 @@ du nom de fichier, aucune image copyrightée).
   format IPS/BPS), `Statut AOT` (`Compilé (ABI v3)` si un projet C11 existe
   dans le dossier de config). Boutons `Jouer (Entrée)` (dégradé bleu-violet)
   et `Recompiler (C11)`.
-- **Éditeur BSO (`E` ou clic sur `BSO Widescreen`)** : modale d'édition du
+- **Éditeur BSO (`E` ou clic sur `BSO Widescreen`)** : voir aussi le guide
+  illustré [REGLAGES-BSO.md](REGLAGES-BSO.md) (effet et exemples côte à côte
+  de chaque clé). Modale d'édition du
   `.bso` de la ROM sélectionnée (créé videmment à côté de la ROM si absent) :
   mode `w` (désactivé / Mode 7 / toutes scènes), largeur/ratio `W` (natif,
   48/64/96/128 colonnes, ratios 2:1/16:9/21:9, valeur personnalisée

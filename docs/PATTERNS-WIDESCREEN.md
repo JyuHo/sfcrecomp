@@ -37,7 +37,7 @@ un test/contrôle 4:3.
 | `I` | `0..255` (`>255`→128) | x de repli des fenêtres ignorées | P5 |
 | `S` | `2` actif | bornes de fenêtres étirées `f(x)=2x−128` | P5 |
 | `m` | `0`, `1..10` lignes, `11..20` assombrir (alpha) | marqueur de debug | — |
-| `p`/`o` | `1` actif | PAR / overscan (affichage + calcul `W > 200`, branchement UI-2) | P16 |
+| `p`/`o` | `1` actif | PAR / overscan (affichage + calcul `W > 200`, branchement UI-2) — voir [REGLAGES-BSO.md](REGLAGES-BSO.md) | P16 |
 
 Rappels de sémantique utiles aux patterns : `w2` (défaut) n'étend que les
 scènes **Mode 7** ; une scène non-Mode 7 garde ses marges en backdrop et clippe

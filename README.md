@@ -233,7 +233,8 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
 - **fichier `.bso` par ROM** (format bsnes-hd, M5-A1/A2/A3/A4/A5) : un
   fichier `<rom>.bso` placé à côté de la ROM est découvert automatiquement
   (ou imposé par `--bso <fichier>`, y compris en headless) et chargé dans
-  `WidescreenConfig`. Toutes les clés sont consommées par le PPU :
+  `WidescreenConfig` ; guide illustré clé par clé :
+  [REGLAGES-BSO.md](docs/REGLAGES-BSO.md). Toutes les clés sont consommées par le PPU :
   - `w` : `0` aucune (4:3 forcé), `2` Mode 7 (défaut), `1` toutes scènes —
     en `w1`, les couches BG 0–6 sont étendues selon `bg[]` et les sprites
     selon `s` ;
@@ -313,6 +314,7 @@ existant — détails dans [docs/TESTING.md](docs/TESTING.md).
 - [Tests et validation](docs/TESTING.md)
 - [Recherche 16:9 / patchs ASM](docs/RECHERCHE-WIDESCREEN-16-9.md)
 - [Patterns widescreen P1–P16 et profil pilote F-Zero](docs/PATTERNS-WIDESCREEN.md)
+- [Réglages BSO illustrés (chaque clé, exemples désactivé/activé)](docs/REGLAGES-BSO.md)
 - ADR : [frontière Rust/C](docs/adr/0001-frontiere-rust-c-et-abi.md),
   [temps et synchro](docs/adr/0002-modele-temporel-et-synchronisation.md),
   [état et save states](docs/adr/0003-etat-et-save-states.md),
