@@ -97,6 +97,10 @@ enum Command {
         /// `scan-camera`, ex. `none:60 start:2 right:120`).
         #[arg(long)]
         input: Option<String>,
+        /// Fichier contenant un script d'entrées headless (`#` commentaires
+        /// et retours à la ligne acceptés).
+        #[arg(long, conflicts_with = "input")]
+        input_file: Option<PathBuf>,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -135,6 +139,9 @@ enum Command {
         /// Script d'entrées : « boutons:frames ... » (ex. `none:60 right:120 right+a:60`).
         #[arg(long)]
         input: Option<String>,
+        /// Fichier contenant un script d'entrées (`#` commentaires acceptés).
+        #[arg(long, conflicts_with = "input")]
+        input_file: Option<PathBuf>,
         /// Fichier de symboles WLA-DX `.sym` pour annoter les adresses WRAM.
         #[arg(long)]
         sym: Option<PathBuf>,
@@ -201,6 +208,19 @@ impl From<PortDeviceArg> for InputDevice {
     }
 }
 
+/// Charge le script d'entrées depuis `--input` ou `--input-file`.
+fn load_input_text(
+    input: Option<String>,
+    file: Option<&std::path::Path>,
+) -> Result<Option<String>, String> {
+    match file {
+        Some(path) => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| format!("lecture script {}: {e}", path.display())),
+        None => Ok(input),
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
 
@@ -225,10 +245,18 @@ fn main() -> ExitCode {
             save_state,
             shader,
             input,
+            input_file,
         } => {
             if headless && shader.is_some() {
                 eprintln!("sfcrecomp: --shader ignoré en mode headless");
             }
+            let input_text = match load_input_text(input, input_file.as_deref()) {
+                Ok(text) => text,
+                Err(msg) => {
+                    eprintln!("sfcrecomp: {msg}");
+                    return ExitCode::from(1);
+                }
+            };
             let result = if headless {
                 run_headless(
                     &rom,
@@ -238,7 +266,7 @@ fn main() -> ExitCode {
                     dump_audio.as_deref(),
                     trace_ppu.as_deref(),
                     dump_frames.as_deref(),
-                    input.as_deref(),
+                    input_text.as_deref(),
                     port1,
                     port2,
                     recompiled.as_deref(),
@@ -254,10 +282,10 @@ fn main() -> ExitCode {
                 || dump_audio.is_some()
                 || trace_ppu.is_some()
                 || dump_frames.is_some()
-                || input.is_some()
+                || input_text.is_some()
             {
                 Err(
-                    "--hash-frames, --dump-frame, --dump-audio, --trace-ppu, --dump-frames et --input nécessitent --headless"
+                    "--hash-frames, --dump-frame, --dump-audio, --trace-ppu, --dump-frames et --input/--input-file nécessitent --headless"
                         .to_string(),
                 )
             } else {
@@ -369,27 +397,37 @@ fn main() -> ExitCode {
             rom,
             frames,
             input,
+            input_file,
             sym,
             top,
             patch,
             no_patch,
             recompiled,
-        } => match run_scan_camera(
-            &rom,
-            frames,
-            input.as_deref(),
-            sym.as_deref(),
-            top,
-            patch.as_deref(),
-            no_patch,
-            recompiled.as_deref(),
-        ) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(msg) => {
-                eprintln!("sfcrecomp: {msg}");
-                ExitCode::from(1)
+        } => {
+            let input_text = match load_input_text(input, input_file.as_deref()) {
+                Ok(text) => text,
+                Err(msg) => {
+                    eprintln!("sfcrecomp: {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            match run_scan_camera(
+                &rom,
+                frames,
+                input_text.as_deref(),
+                sym.as_deref(),
+                top,
+                patch.as_deref(),
+                no_patch,
+                recompiled.as_deref(),
+            ) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(msg) => {
+                    eprintln!("sfcrecomp: {msg}");
+                    ExitCode::from(1)
+                }
             }
-        },
+        }
         Command::Library { dirs } => match run_library(&dirs) {
             Ok(()) => ExitCode::SUCCESS,
             Err(msg) => {
@@ -1190,10 +1228,12 @@ mod tests {
                 save_state,
                 shader,
                 input,
+                input_file,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(shader.is_none());
                 assert!(input.is_none());
+                assert!(input_file.is_none());
                 assert!(headless);
                 assert_eq!(frames, Some(60));
                 assert!(!hash_frames);
@@ -1398,6 +1438,7 @@ mod tests {
                 rom,
                 frames,
                 input,
+                input_file,
                 sym,
                 top,
                 patch,
@@ -1407,6 +1448,7 @@ mod tests {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert_eq!(frames, 120);
                 assert_eq!(input.as_deref(), Some("none:30 right:90"));
+                assert!(input_file.is_none());
                 assert!(sym.is_none());
                 assert_eq!(top, 5);
                 assert!(patch.is_none());

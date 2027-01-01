@@ -145,14 +145,19 @@ repérées servent de conditions `gates` dans un profil d'overrides
 # Rejoue un scénario scripté (même format que scan-camera)
 sfcrecomp run --headless --frames 120 --input "none:60 start:2 right:60" \
   --hash-frames rom.sfc
+
+# Ou depuis un fichier (commentaires # et retours à la ligne acceptés)
+sfcrecomp run --headless --frames 120 --input-file script.txt \
+  --hash-frames rom.sfc
 ```
 
 `--input "boutons:frames ..."` applique le masque de boutons au port 1
 (`bus.joypad1`) avant chaque frame ; boutons `b` `y` `select` `start` `up`
 `down` `left` `right` `a` `x` `l` `r` combinables par `+`, `none`/`-` pour
 aucun, dernière entrée maintenue jusqu'à la fin. Les commentaires `#` en fin
-de ligne ou sur une ligne entière sont ignorés (un fichier script peut être
-passé via `--input "$(cat script.txt)"`). Un script plus long que
+de ligne ou sur une ligne entière sont ignorés ; `--input-file FICHIER`
+(exclusif avec `--input`, disponible aussi pour `scan-camera`) lit le script
+depuis un fichier. Un script plus long que
 `--frames`, un bouton inconnu ou un segment à 0 frame échoue explicitement.
 L'option est réservée à `--headless` (`--input` en mode fenêtré → erreur) ;
 elle s'utilise avec `--save-state`, `--load-state`, `--widescreen`, `--bso`

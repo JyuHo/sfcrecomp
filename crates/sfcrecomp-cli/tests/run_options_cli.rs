@@ -157,6 +157,31 @@ fn headless_input_script_drives_joypad() {
         "le bouton B doit modifier le rendu : {scripted_hashes:?} vs {base_hashes:?}"
     );
 
+    // Même scénario via un fichier script (commentaires # et sauts de ligne).
+    let script_path = dir.join("inputs.txt");
+    fs::write(
+        &script_path,
+        "# attendre 3 frames puis appuyer sur B\nnone:3\n\nb:3 # rouge\n",
+    )
+    .unwrap();
+    let from_file = run_cli(&[
+        "run",
+        "--headless",
+        "--frames",
+        "6",
+        "--hash-frames",
+        "--input-file",
+        script_path.to_str().unwrap(),
+        "--no-patch",
+        rom_str,
+    ]);
+    assert!(
+        from_file.status.success(),
+        "{}",
+        String::from_utf8_lossy(&from_file.stderr)
+    );
+    assert_eq!(hash_values(&from_file), scripted_hashes);
+
     // Script invalide ou trop long : échec explicite.
     let bad = run_cli(&[
         "run",
