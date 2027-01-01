@@ -1866,9 +1866,10 @@ impl Frontend {
         }
         if self.menu_open {
             self.draw_game_menu_overlay(win_w, win_h);
-        } else {
-            self.draw_game_toast_overlay(win_w, win_h);
         }
+        // Les toasts restent visibles au-dessus de l'overlay (retour de
+        // sélection de shader, sauvegarde/chargement d'état, pause…).
+        self.draw_game_toast_overlay(win_w, win_h);
     }
 
     fn present_gl(&mut self, w: i32, h: i32) {
