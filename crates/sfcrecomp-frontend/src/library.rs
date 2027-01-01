@@ -477,7 +477,7 @@ fn bso_width_label(width: u16) -> String {
             if frac == 0 {
                 format!("{ratio}:1")
             } else {
-                format!("{}.{}:1", ratio, frac / 10)
+                format!("{ratio}:{frac}")
             }
         }
         w => format!("{w} col."),
@@ -3822,7 +3822,13 @@ impl Frontend {
         let config = discover_bso(&rom)
             .and_then(|p| fs::read_to_string(p).ok())
             .map(|t| parse_bso(&t).config)
-            .unwrap_or_default();
+            .unwrap_or_else(|| WidescreenConfig {
+                // Nouveau profil : 352×224 en PAR 8:7 (lignes actives
+                // complètes) pour remplir directement le cadre 16:9.
+                overscan: true,
+                pixel_aspect: true,
+                ..WidescreenConfig::default()
+            });
         state.bso_editor = Some(BsoEditorState {
             rom,
             title,
@@ -5661,6 +5667,13 @@ mod tests {
 
     #[test]
     fn bso_editor_cycles_and_saves_canonical_file() {
+        assert_eq!(bso_width_label(48), "16:9");
+        assert_eq!(bso_width_label(64), "2:1");
+        assert_eq!(bso_width_label(1609), "16:9");
+        assert_eq!(bso_width_label(2109), "21:9");
+        assert_eq!(bso_width_label(201), "2:1");
+        assert_eq!(bso_width_label(403), "4:3");
+        assert_eq!(bso_width_label(52), "52 col.");
         let mut cfg = WidescreenConfig::default();
         assert_eq!(bso_row_value(&cfg, 0), "Mode 7");
         assert_eq!(bso_row_value(&cfg, 1), "48 col. (352x224)");

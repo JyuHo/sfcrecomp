@@ -48,6 +48,10 @@ du nom de fichier, aucune image copyrightée).
   (Off/On/Auto H+V/Auto H/Crop/CropAuto/Désactivée), fenêtres marges `i`
   (None/Outside/Outside+always/All), repli `I` (pas de 8), stretch `S`,
   overscan `o`, PAR `p`, marqueur `m` (Off, lignes/assombri alpha 1–10).
+  Un nouveau profil (aucun `.bso` existant) démarre en Mode 7, `W=48`,
+  `o=1`, `p=1` (352×224 en PAR 8:7, plein cadre 16:9). Le résumé de la fiche
+  affiche correctement les ratios décimaux (`W1609` → `16:9`, `W2109` →
+  `21:9`, `W403` → `4:3`).
   Aperçu du `.bso` canonique en pied de modale ; `Entrée`/`Enregistrer`
   écrit le fichier (format canonique `w s W S i I o p b B c C m`, les
   clés inconnues/commentaires du fichier d'origine ne sont pas conservés),
