@@ -268,7 +268,7 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 |---|---|---|
 | UI-1 | Bibliothèque virtualisée, scan/import dossier, recherche/filtres/tri/favoris, réglages globaux, lancement jeu, souris/clavier/manette | ✅ |
 | Refonte maquettes | Bibliothèque + inspecteur C11 (badges, BSO/Patch/AOT), overlay F1 5 onglets, modale Pipeline AOT | ✅ |
-| UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés | partiel (overlay vidéo/entrées/audio/sprites/shader + inspecteur + éditeur BSO complet) |
+| UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés | partiel (overlay vidéo/entrées/audio/sprites/shader + inspecteur + éditeur BSO complet + affichage `o`/`p`/ratio du `.bso`) |
 | UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | partiel (bouton + pipeline + progression/logs/annulation + lancement C11 automatique depuis `Jouer`) |
 | UI-4 | Finitions HiDPI, icônes, retours visuels, packaging Linux/Windows/macOS (SDL3 embarqué), tests manuels | à faire |
 
@@ -282,20 +282,27 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   d'un autre projet ou de file d'attente de recompilation dans l'UI.
 - Pas de jaquettes téléchargées, de tri par date ni de section « Récents » ;
   les visuels de cartouches sont générés procéduralement.
-- Les réglages par jeu restent portés par les fichiers `.bso`/`.overrides.json` ;
-  l'éditeur graphique par couche/sprites/fenêtres viendra en UI-2.
-- Avec un `.bso` de largeur `W` > 48 (ratios 2:1/21:9, `p`/`o`, marqueurs),
-  l'overlay F1 propose pour l'instant les trois modes d'aspect génériques
-  (16:9/4:3/natif) : la gestion fine ratio/PAR/overscan/marqueurs à l'écran
-  sera branchée en UI-2 (le PPU expose déjà `config.margin()` et
-  `frame_dimensions()`).
+- Les réglages par jeu restent portés par les fichiers `.bso`/`.overrides.json` :
+  l'éditeur graphique BSO couvre toutes les clés `w s W S i I o p b B c C m`
+  (y compris les seuils par ligne standard), mais les overrides JSON ne sont
+  pas encore éditables dans l'UI.
+- **Affichage et `.bso`** : quand un `.bso` est chargé, `o=0` recadre 4 lignes
+  en haut et 4 en bas de la zone active (216 lignes ; 231 si `SETINI.2`),
+  `o=1` conserve toutes les lignes actives ; `p=1` applique le PAR 8:7,
+  `p=0` laisse des pixels carrés. En mode `16:9`, l'image remplit le canvas si
+  son ratio est à ≤ 2,5 % du 16:9 et ajoute sinon des bandes centrées (ex.
+  ratio 21:9) ; en mode `4:3`, elle est ajustée dans le cadre 4:3 ; en
+  `NATIF`, les pixels sont carrés (`p` ignoré). Sans `.bso`, le cadrage
+  historique est conservé. L'overlay F1 propose les trois modes d'aspect
+  génériques (16:9/4:3/natif) ; le ratio/PAR/overscan fins se règlent par le
+  `.bso` (éditeur bibliothèque). Le framebuffer headless et les hashes ne
+  sont jamais recadrés.
 - Overlay F1 : navigation clavier/souris (pas encore de navigation manette
   dédiée dans l'overlay).
 - Shaders : sélection via CLI `--shader`, `SFCRECOMP_SHADER`,
-  `settings.conf` (`shader=`) ou l'overlay F1 (onglet Vidéo, ligne
-  `Shader GLSL`, presets sous `<config>/shaders/`) ; pas encore de sélecteur
-  dans la page Réglages de la bibliothèque, pas de `.slangp` ni de buffers
-  de feedback.
+  `settings.conf` (`shader=`), l'overlay F1 (onglet Vidéo, ligne
+  `Shader GLSL`) ou la page Réglages de la bibliothèque (mêmes presets sous
+  `<config>/shaders/`) ; pas de `.slangp` ni de buffers de feedback.
 - Save states/rewind : pas de sélection de slot graphique dans l'overlay
   (raccourcis clavier + toasts) ; tampon de rewind en RAM non compressé
   (~3,2 Mo par snapshot) ; validation avec un vrai backend recompilé en

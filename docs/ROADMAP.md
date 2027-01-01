@@ -334,8 +334,9 @@ documenté ; build Linux/GCC + Windows/MSVC validé en CI ; passe UBSan OK.
   reste locale (binaire externe non embarqué). Frame 1 : corrigée depuis pour
   être étendue dès le lancement (voir `run_headless`/frontend : `set_widescreen`
   avant `reset`, test CI `widescreen_is_active_from_first_frame`). Reste le
-  branchement UI-2 ratio/PAR/overscan/marqueurs dans l'overlay F1 (le PPU
-  expose déjà `config.margin()`, `frame_dimensions()`).
+  affichage des clés `.bso` `o`/`p`/ratio (recadrage 216/224 lignes, PAR
+  8:7, bandes centrées hors 16:9) ; l'overlay F1 garde trois modes d'aspect
+  génériques et l'édition fine passe par l'éditeur BSO de la bibliothèque.
 
 ### M5-B — Pipeline ROM BPS/IPS + base de hashs (P0–P1, ~5–7 j)
 
@@ -412,7 +413,9 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > journal de recompilation persistant (`recompile.log` dans le dossier du
 > projet), lancement automatique du backend C11 depuis `Jouer` s'il existe pour la
 > ROM (repli interpréteur), conservation de la config widescreen/sprites au
-> chargement d'état F9 et au rembobinage F4.
+> chargement d'état F9 et au rembobinage F4, effet d'affichage des clés `.bso`
+> `o`/`p`/ratio (recadrage overscan 216/224 lignes, PAR 8:7 ou pixels carrés,
+> bandes centrées pour les ratios ≠ 16:9) et guide BSO illustré (16 illustrations).
 
 > **M5-D save states livré (2026-12-31)** : cœur (`5f33ec9`, `docs/SAVE-STATES.md`)
 > + intégration CLI/frontend : `--save-state`/`--load-state`, slots `1-5`

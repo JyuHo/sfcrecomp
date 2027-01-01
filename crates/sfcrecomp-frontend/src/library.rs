@@ -5234,10 +5234,12 @@ impl Frontend {
         let mut snes = Snes::new(cart, None);
         snes.set_port_device(0, InputDevice::Standard);
         snes.set_port_device(1, InputDevice::Standard);
+        let mut bso_attached = false;
         if let Some(bso) = discover_bso(rom) {
             if let Ok(text) = fs::read_to_string(&bso) {
                 let parsed = parse_bso(&text);
                 snes.bus.ppu.set_widescreen_config(parsed.config);
+                bso_attached = true;
             }
         }
         // SRAM persistante identique au chemin CLI.
@@ -5265,6 +5267,7 @@ impl Frontend {
             }
         }
         self.set_state_dir_for_rom(rom);
+        self.set_bso_attached(bso_attached);
         self.ui_stop_text();
         self.menu_open = false;
         self.prev_hotkeys = 0;

@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="578" viewBox="0 0 1000 578"><rect width="1000" height="578" fill="#0d131f"/><rect x="0.0" y="0.0" width="1000.0" height="578.0" rx="0" fill="#0d131f" opacity="1"/>
+<text x="24.0" y="34.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="19" fill="#eef3ff" text-anchor="start" font-weight="bold">Effet d'affichage des clés o (overscan) et p (PAR 8:7)</text>
+<text x="24.0" y="55.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#9eb0ca" text-anchor="start" font-weight="normal">Appliqué par le frontend quand un .bso est chargé ; le framebuffer headless et les hashes ne changent pas.</text>
+<rect x="20.0" y="72.0" width="310.7" height="232.0" rx="12" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.3"/>
+<text x="34.0" y="99.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" fill="#eef3ff" text-anchor="start" font-weight="bold">W1609 o1 p1 — 352×224</text>
+<text x="34.0" y="117.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">224 lignes, PAR 8:7 ≈ 16:9 → plein cadre</text>
+<rect x="34.0" y="130.0" width="282.7" height="159.0" rx="4" fill="#000000" opacity="1" stroke="#2a3852" stroke-width="1.0"/>
+<rect x="34.0" y="130.0" width="282.7" height="98.6" rx="0" fill="#2f4f82" opacity="1"/><rect x="34.0" y="161.8" width="282.7" height="31.8" rx="0" fill="#3f659f" opacity="0.55"/><rect x="34.0" y="228.6" width="282.7" height="60.4" rx="0" fill="#3f6f53" opacity="1"/><circle cx="260.1" cy="161.8" r="6" fill="#f3cf6b"/><rect x="118.8" y="139.5" width="113.1" height="17.5" rx="2" fill="#1b2a44" opacity="1" stroke="#8fa9df" stroke-width="0.8"/>
+<rect x="34.0" y="130.0" width="282.7" height="159.0" rx="4" fill="none" opacity="1" stroke="#374764" stroke-width="1.0"/>
+<text x="310.7" y="282.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#9eb0ca" text-anchor="end" font-weight="normal">16:9 rempli</text>
+<rect x="344.7" y="72.0" width="310.7" height="232.0" rx="12" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.3"/>
+<text x="358.7" y="99.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" fill="#eef3ff" text-anchor="start" font-weight="bold">W1609 o0 p0 — 384×216</text>
+<text x="358.7" y="117.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">216 lignes (4+4 recadrées), pixels carrés = 16:9</text>
+<rect x="358.7" y="130.0" width="282.7" height="159.0" rx="4" fill="#000000" opacity="1" stroke="#2a3852" stroke-width="1.0"/>
+<rect x="358.7" y="130.0" width="282.7" height="98.6" rx="0" fill="#2f4f82" opacity="1"/><rect x="358.7" y="161.8" width="282.7" height="31.8" rx="0" fill="#3f659f" opacity="0.55"/><rect x="358.7" y="228.6" width="282.7" height="60.4" rx="0" fill="#3f6f53" opacity="1"/><circle cx="584.8" cy="161.8" r="6" fill="#f3cf6b"/><rect x="443.5" y="139.5" width="113.1" height="17.5" rx="2" fill="#1b2a44" opacity="1" stroke="#8fa9df" stroke-width="0.8"/>
+<rect x="358.7" y="130.0" width="282.7" height="159.0" rx="4" fill="none" opacity="1" stroke="#374764" stroke-width="1.0"/>
+<text x="635.3" y="282.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#9eb0ca" text-anchor="end" font-weight="normal">16:9 rempli</text>
+<rect x="669.3" y="72.0" width="310.7" height="232.0" rx="12" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.3"/>
+<text x="683.3" y="99.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" fill="#eef3ff" text-anchor="start" font-weight="bold">W48 o0 p0 — 352×216</text>
+<text x="683.3" y="117.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">pixels carrés ≈ 1,63:1 → bandes latérales</text>
+<rect x="683.3" y="130.0" width="282.7" height="159.0" rx="4" fill="#000000" opacity="1" stroke="#2a3852" stroke-width="1.0"/>
+<rect x="695.1" y="130.0" width="259.1" height="98.6" rx="0" fill="#2f4f82" opacity="1"/><rect x="695.1" y="161.8" width="259.1" height="31.8" rx="0" fill="#3f659f" opacity="0.55"/><rect x="695.1" y="228.6" width="259.1" height="60.4" rx="0" fill="#3f6f53" opacity="1"/><circle cx="902.4" cy="161.8" r="6" fill="#f3cf6b"/><rect x="772.8" y="139.5" width="103.6" height="17.5" rx="2" fill="#1b2a44" opacity="1" stroke="#8fa9df" stroke-width="0.8"/>
+<rect x="683.3" y="130.0" width="11.8" height="159.0" rx="0" fill="#0a0e16" opacity="1"/>
+<rect x="954.2" y="130.0" width="11.8" height="159.0" rx="0" fill="#0a0e16" opacity="1"/>
+<rect x="695.1" y="130.0" width="259.1" height="159.0" rx="0" fill="none" opacity="0.8" stroke="#6f8dff" stroke-width="1.0"/>
+<rect x="683.3" y="130.0" width="282.7" height="159.0" rx="4" fill="none" opacity="1" stroke="#374764" stroke-width="1.0"/>
+<text x="688.3" y="282.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#9eb0ca" text-anchor="start" font-weight="normal">bande</text>
+<text x="961.0" y="282.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#9eb0ca" text-anchor="end" font-weight="normal">bande</text>
+<rect x="20.0" y="318.0" width="473.0" height="238.0" rx="12" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.3"/>
+<text x="34.0" y="345.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" fill="#eef3ff" text-anchor="start" font-weight="bold">Mode 4:3 — p1 (PAR 8:7)</text>
+<text x="34.0" y="363.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">256×224 × 8:7 ≈ 4:3 : cadre 4:3 rempli</text>
+<rect x="34.0" y="378.0" width="252.0" height="141.8" rx="4" fill="#000000" opacity="1" stroke="#2a3852" stroke-width="1.0"/>
+<rect x="65.5" y="378.0" width="189.0" height="87.9" rx="0" fill="#2f4f82" opacity="1"/><rect x="65.5" y="406.4" width="189.0" height="28.4" rx="0" fill="#3f659f" opacity="0.55"/><rect x="65.5" y="465.9" width="189.0" height="53.9" rx="0" fill="#3f6f53" opacity="1"/><circle cx="216.7" cy="406.4" r="6" fill="#f3cf6b"/><rect x="122.2" y="386.5" width="75.6" height="15.6" rx="2" fill="#1b2a44" opacity="1" stroke="#8fa9df" stroke-width="0.8"/>
+<rect x="65.5" y="378.0" width="189.0" height="141.8" rx="0" fill="none" opacity="0.9" stroke="#6f8dff" stroke-width="1.0"/>
+<text x="160.0" y="511.8" font-family="DejaVu Sans, Arial, sans-serif" font-size="9" fill="#e9f7ee" text-anchor="middle" font-weight="bold">cadre 4:3 rempli</text>
+<text x="302.0" y="396.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#eef3ff" text-anchor="start" font-weight="bold">o=0 : 216 lignes</text>
+<text x="302.0" y="414.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal">(4 haut + 4 bas)</text>
+<text x="302.0" y="432.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#eef3ff" text-anchor="start" font-weight="bold">p=1 : PAR 8:7</text>
+<text x="302.0" y="450.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal">p=0 : pixels carrés</text>
+<text x="302.0" y="468.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal"></text>
+<text x="302.0" y="486.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal">16:9 : ratio cible,</text>
+<text x="302.0" y="504.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal">tolérance 2,5 %</text>
+<rect x="507.0" y="318.0" width="473.0" height="238.0" rx="12" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.3"/>
+<text x="521.0" y="345.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="15" fill="#eef3ff" text-anchor="start" font-weight="bold">Mode 4:3 — p0 (pixels carrés)</text>
+<text x="521.0" y="363.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">256×224 = 1,14:1 : bandes dans le cadre 4:3</text>
+<rect x="521.0" y="378.0" width="252.0" height="141.8" rx="4" fill="#000000" opacity="1" stroke="#2a3852" stroke-width="1.0"/>
+<rect x="566.0" y="378.0" width="162.0" height="87.9" rx="0" fill="#2f4f82" opacity="1"/><rect x="566.0" y="406.4" width="162.0" height="28.4" rx="0" fill="#3f659f" opacity="0.55"/><rect x="566.0" y="465.9" width="162.0" height="53.9" rx="0" fill="#3f6f53" opacity="1"/><circle cx="695.6" cy="406.4" r="6" fill="#f3cf6b"/><rect x="614.6" y="386.5" width="64.8" height="15.6" rx="2" fill="#1b2a44" opacity="1" stroke="#8fa9df" stroke-width="0.8"/>
+<rect x="566.0" y="378.0" width="162.0" height="141.8" rx="0" fill="none" opacity="0.9" stroke="#6f8dff" stroke-width="1.0"/>
+<rect x="552.5" y="378.0" width="189.0" height="141.8" rx="0" fill="none" opacity="0.9" stroke="#9eb0ca" stroke-width="1.1" stroke-dasharray="4 3"/>
+<text x="647.0" y="511.8" font-family="DejaVu Sans, Arial, sans-serif" font-size="8.5" fill="#eef3ff" text-anchor="middle" font-weight="bold">bandes dans le cadre 4:3</text>
+<text x="789.0" y="396.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#eef3ff" text-anchor="start" font-weight="bold">W≤200 : largeur</text>
+<text x="789.0" y="414.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal">en colonnes SNES</text>
+<text x="789.0" y="432.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#eef3ff" text-anchor="start" font-weight="bold">W>200 : ratio</text>
+<text x="789.0" y="450.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal">décimal (ex. 2109)</text>
+<text x="789.0" y="468.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal"></text>
+<text x="789.0" y="486.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal">NATIF : pixels carrés</text>
+<text x="789.0" y="504.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal">(p ignoré)</text>
+<text x="24.0" y="570.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="10.5" fill="#9eb0ca" text-anchor="start" font-weight="normal">Sans .bso : cadrage historique conservé. En headless (--dump-frame, hashes), le framebuffer PPU n'est jamais recadré.</text></svg>

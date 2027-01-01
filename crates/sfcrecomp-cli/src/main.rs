@@ -848,6 +848,7 @@ fn run_gui(
     let mut frontend = sfcrecomp_frontend::Frontend::new(&title)?;
     frontend.set_port_devices(devices);
     frontend.set_state_dir_for_rom(rom);
+    frontend.set_bso_attached(bso_source.is_some());
     if let Some(path) = shader {
         frontend.set_shader_preset(path)?;
     }

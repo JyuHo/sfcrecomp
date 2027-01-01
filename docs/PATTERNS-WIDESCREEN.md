@@ -37,7 +37,7 @@ un test/contrôle 4:3.
 | `I` | `0..255` (`>255`→128) | x de repli des fenêtres ignorées | P5 |
 | `S` | `2` actif | bornes de fenêtres étirées `f(x)=2x−128` | P5 |
 | `m` | `0`, `1..10` lignes, `11..20` assombrir (alpha) | marqueur de debug | — |
-| `p`/`o` | `1` actif | PAR / overscan (affichage + calcul `W > 200`, branchement UI-2) — voir [REGLAGES-BSO.md](REGLAGES-BSO.md) | P16 |
+| `p`/`o` | `1` actif | PAR / overscan (affichage frontend + calcul `W > 200`) — voir [REGLAGES-BSO.md](REGLAGES-BSO.md) | P16 |
 
 Rappels de sémantique utiles aux patterns : `w2` (défaut) n'étend que les
 scènes **Mode 7** ; une scène non-Mode 7 garde ses marges en backdrop et clippe
@@ -284,7 +284,9 @@ w2s0W1609S0i0I0o1p1b1B1c2C3m0
 ```
 
 Variante historique validée en 352×224 : `w2s0W48S0i1I128o0p0b2B2c2C2m0`
-(équivalente en géométrie ; `W1609 o1 p1` exprime le ratio 16:9).
+(équivalente en géométrie ; `W1609 o1 p1` exprime le ratio 16:9 et remplit le
+cadre 16:9 sans bandes, alors que `W48 o0 p0` affiche 352×216 pixels carrés
+avec bandes latérales depuis que `o`/`p` pilotent l'affichage).
 
 Forme canonique complète (`WidescreenConfig::to_bso_string`) ; la forme
 abrégée équivalente est `w2s0W48`. Choix :
@@ -293,12 +295,12 @@ abrégée équivalente est `w2s0W48`. Choix :
 |---|---|---|
 | `w` | `2` (Mode 7) | F-Zero est une trame Mode 7 mixte en course (piste Mode 7 + bande HUD/ciel Mode 1 par HDMA) ; les lignes non-Mode 7 de la trame suivent `b/B/c/C` (BG1/BG2 étendus), tandis que les menus non-Mode 7 restent natifs (marges backdrop, sprites clippés) |
 | `s` | `0` (safe) | laisse les sprites à cheval sur la zone native déborder dans les marges sans exposer les sprites hors zone |
-| `W` | `48` | 352×224, référence 16:9 SnesLab/bsnes-hd |
+| `W` | `1609` | ratio 16:9 → marge 48 = 352×224 avec `o1 p1` (référence SnesLab/bsnes-hd) |
 | `S` | `0` | pas de stretch des fenêtres (le jeu n'adapte pas ses coordonnées) |
 | `i` | `1` (outside) | ignore les effets de fenêtre « outside » dans les marges |
 | `I` | `128` | repli au centre (défaut bsnes-hd) |
-| `o`/`p` | `0`/`0` | affichage par défaut (l'overlay 16:9 étire le canvas ; UI-2 branchera PAR/overscan) |
-| `b/B/c/C` | `2` (auto H+V) | sans effet en Mode 7 (toujours étendu) ; sûr si une scène non-Mode 7 passait en `w1` |
+| `o`/`p` | `1`/`1` | 224 lignes actives affichées (aucun recadrage) et PAR 8:7 → 352×224 ≈ 16:9 (écart 1 %, tolérance d'arrondi) : remplit le canvas 16:9 sans bandes |
+| `b/B/c/C` | `1/1/2/3` | en Mode 7 sans effet (toujours étendu) ; pour les lignes non-Mode 7 des trames mixtes en `w2` : BG1/BG2 étendus, BG3/BG4 auto |
 | `m` | `0` | pas de marqueur de debug |
 
 **Overrides** : aucun requis pour ce profil pilote. Le Mode 7 est étendu par
@@ -342,11 +344,12 @@ de ROM local obligatoire, ex. `features: ["cull","spawn","oam"]`, helpers
 - La comparaison pixel à pixel avec bsnes-hd reste **locale** (binaire
   externe non embarqué, pas de ROM dans le dépôt/CI) ; elle n'est pas
   automatisée ici.
-- UI-2 (overlay F1 : ratio/PAR/overscan/marqueurs et sélection de profil) et
-  l'édition graphique de profils ne sont pas encore branchés ; le PPU expose
-  déjà `WidescreenConfig::margin()`, `frame_dimensions()` et la configuration
-  courante. Les gates de scène sont disponibles côté profils JSON
-  (`gates`, voir [OVERRIDES.md](OVERRIDES.md)).
+- L'affichage applique désormais les clés du `.bso` (`o` : recadrage
+  216/224 lignes, `p` : PAR 8:7 / pixels carrés, ratio `W>200` avec bandes
+  centrées si nécessaire) ; l'overlay F1 garde ses trois modes d'aspect
+  génériques (16:9/4:3/natif) et l'édition fine se fait dans l'éditeur BSO de
+  la bibliothèque. Les overrides JSON (gates, ancres) restent des fichiers
+  hors UI (`gates`, voir [OVERRIDES.md](OVERRIDES.md)).
 - Aucun override F-Zero n'est fourni : le jeu n'en a pas besoin en Mode 7 ;
   le premier profil 2D (BG 64 tuiles, scène bornée, BSO + override local
   `ActorInRange` + portes) est documenté dans

@@ -103,7 +103,7 @@ const GP_AXIS_LEFT_TRIGGER: c_int = 4;
 const GP_AXIS_RIGHT_TRIGGER: c_int = 5;
 
 #[repr(C)]
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct FRect {
     x: f32,
     y: f32,
@@ -947,8 +947,17 @@ pub struct Frontend {
     scene_w: i32,
     scene_h: i32,
     pixels: Vec<u32>,
+    /// Dimensions de l'image affichée (framebuffer recadré sur la zone
+    /// active et l'overscan éventuel ; voir [`display_source_rect`]).
     width: i32,
     height: i32,
+    /// Coin de la zone affichée dans le framebuffer PPU d'origine (pour
+    /// ramener les coordonnées souris/SuperScope dans le repère complet).
+    src_x: i32,
+    src_y: i32,
+    /// Un `.bso` est chargé pour la session : les clés `o`/`p` pilotent le
+    /// recadrage overscan et l'aspect (PAR) à l'affichage.
+    bso_attached: bool,
     content_rect: FRect,
     settings: Settings,
     menu_open: bool,
@@ -1132,6 +1141,9 @@ impl Frontend {
             pixels: vec![0u32; 256 * 239],
             width: 256,
             height: 239,
+            src_x: 0,
+            src_y: 0,
+            bso_attached: false,
             content_rect: FRect {
                 x: 0.0,
                 y: 0.0,
@@ -1200,6 +1212,14 @@ impl Frontend {
     /// Configure les périphériques des deux ports (0 et 1).
     pub fn set_port_devices(&mut self, devices: [InputDevice; 2]) {
         self.port_devices = devices;
+    }
+
+    /// Indique qu'un fichier `.bso` est associé à la session en cours : son
+    /// overscan (`o`) et son PAR (`p`) sont alors appliqués à l'affichage
+    /// (recadrage 216/224 lignes et étirement 8:7 / pixels carrés). Sans
+    /// `.bso`, le cadrage historique est conservé.
+    pub fn set_bso_attached(&mut self, attached: bool) {
+        self.bso_attached = attached;
     }
 
     /// Charge un preset de shader RetroArch GLSL (`.glslp`) sur le backend
@@ -1872,7 +1892,7 @@ impl Frontend {
         self.draw_game_toast_overlay(win_w, win_h);
     }
 
-    fn present_gl(&mut self, w: i32, h: i32) {
+    fn present_gl(&mut self, w: i32, h: i32, image_aspect: Option<f32>) {
         let Some(mut gl) = self.gl_backend.take() else {
             return;
         };
@@ -1893,7 +1913,14 @@ impl Frontend {
             w: dw,
             h: dh,
         };
-        let content = content_rect_in_canvas(dw, dh, w as f32, h as f32, self.settings.aspect);
+        let content = display_content_rect(
+            dw,
+            dh,
+            w as f32,
+            h as f32,
+            self.settings.aspect,
+            image_aspect,
+        );
         let dest = FRect {
             x: canvas.x + content.x,
             y: canvas.y + content.y,
@@ -1979,18 +2006,36 @@ impl Frontend {
             self.ips_frames = 0;
             self.ips_t0 = Instant::now();
         }
-        let (w, h) = snes.frame_dimensions();
-        if w != self.width as usize || h != self.height as usize {
-            let nw = w as i32;
-            let nh = h as i32;
+        let (frame_w, frame_h) = snes.frame_dimensions();
+        let bso_display = if self.bso_attached {
+            let cfg = snes.bus.ppu.widescreen_config();
+            Some(BsoDisplay {
+                overscan: cfg.overscan,
+                pixel_aspect: cfg.pixel_aspect,
+            })
+        } else {
+            None
+        };
+        let (src_x, src_y, src_w, src_h) = display_source_rect(
+            frame_w,
+            frame_h,
+            snes.bus.ppu.row_offset,
+            snes.bus.ppu.visible_lines,
+            snes.bus.ppu.high_res_output,
+            bso_display,
+        );
+        let image_aspect = bso_display
+            .map(|b| bso_image_aspect(src_w, src_h, b.pixel_aspect, self.settings.aspect));
+        let (dwi, dhi) = (src_w as i32, src_h as i32);
+        if dwi != self.width || dhi != self.height {
             if self.gl_backend.is_none() {
                 unsafe {
                     let new_texture = (self.sdl.create_texture)(
                         self.renderer,
                         SDL_PIXELFORMAT_XRGB8888,
                         SDL_TEXTUREACCESS_STREAMING,
-                        nw,
-                        nh,
+                        dwi,
+                        dhi,
                     );
                     if !new_texture.is_null() {
                         (self.sdl.destroy_texture)(self.texture);
@@ -1998,20 +2043,30 @@ impl Frontend {
                     }
                 }
             }
-            self.width = nw;
-            self.height = nh;
-            self.pixels.resize(w * h, 0);
+            self.width = dwi;
+            self.height = dhi;
+            self.pixels.resize(src_w * src_h, 0);
         }
+        self.src_x = src_x as i32;
+        self.src_y = src_y as i32;
         let rgb = snes.frame_rgb();
-        let n = (w * h).min(self.pixels.len()).min(rgb.len() / 3);
-        for i in 0..n {
-            let r = rgb[i * 3] as u32;
-            let g = rgb[i * 3 + 1] as u32;
-            let b = rgb[i * 3 + 2] as u32;
-            self.pixels[i] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+        if rgb.len() >= frame_w * frame_h * 3 {
+            for row in 0..src_h {
+                let src_base = ((src_y + row) * frame_w + src_x) * 3;
+                let dst_base = row * src_w;
+                for col in 0..src_w {
+                    let i = src_base + col * 3;
+                    let r = rgb[i] as u32;
+                    let g = rgb[i + 1] as u32;
+                    let b = rgb[i + 2] as u32;
+                    self.pixels[dst_base + col] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
+                }
+            }
+        } else {
+            self.pixels.fill(0);
         }
         if self.gl_backend.is_some() {
-            self.present_gl(w as i32, h as i32);
+            self.present_gl(src_w as i32, src_h as i32, image_aspect);
             return;
         }
         // Cible de rendu interne 16:9 (720p → 4K UHD). Le PPU fournit une
@@ -2056,12 +2111,13 @@ impl Frontend {
             };
             let scene_fw = self.scene_w.max(1) as f32;
             let scene_fh = self.scene_h.max(1) as f32;
-            let content = content_rect_in_canvas(
+            let content = display_content_rect(
                 scene_fw,
                 scene_fh,
                 self.width as f32,
                 self.height as f32,
                 self.settings.aspect,
+                image_aspect,
             );
             if use_scene {
                 let _ = (self.sdl.set_render_target)(self.renderer, scene);
@@ -2102,20 +2158,21 @@ impl Frontend {
             };
             let sx = canvas_dst.w / scene_fw;
             let sy = canvas_dst.h / scene_fh;
-            self.content_rect = if use_scene {
-                FRect {
-                    x: canvas_dst.x + content.x * sx,
-                    y: canvas_dst.y + content.y * sy,
-                    w: content.w * sx,
-                    h: content.h * sy,
-                }
-            } else {
-                canvas_dst
+            self.content_rect = FRect {
+                x: canvas_dst.x + content.x * sx,
+                y: canvas_dst.y + content.y * sy,
+                w: content.w * sx,
+                h: content.h * sy,
             };
             let _ = (self.sdl.set_render_draw_blend_mode)(self.renderer, SDL_BLENDMODE_NONE);
             let _ = (self.sdl.set_draw_color)(self.renderer, 0, 0, 0, 255);
             let _ = (self.sdl.render_clear)(self.renderer);
             let final_tex = if use_scene { scene } else { self.texture };
+            let final_dst = if use_scene {
+                canvas_dst
+            } else {
+                self.content_rect
+            };
             let final_scale_mode = if matches!(
                 self.settings.filter,
                 FilterMode::Linear | FilterMode::Scanlines
@@ -2126,7 +2183,7 @@ impl Frontend {
             };
             let _ = (self.sdl.set_texture_scale_mode)(final_tex, final_scale_mode);
             let _ =
-                (self.sdl.render_texture)(self.renderer, final_tex, std::ptr::null(), &canvas_dst);
+                (self.sdl.render_texture)(self.renderer, final_tex, std::ptr::null(), &final_dst);
             if self.settings.filter == FilterMode::Scanlines {
                 let mut lines = Vec::new();
                 let y0 = canvas_dst.y.floor() as i32;
@@ -2468,13 +2525,21 @@ impl Frontend {
                     }
                     InputDevice::SuperScope => {
                         let (mx, my, flags) = self.read_mouse_absolute();
-                        let (x, y) = pointer_to_framebuffer_rect(
+                        let (px, py) = pointer_to_framebuffer_rect(
                             mx,
                             my,
                             self.width,
                             self.height,
                             &self.content_rect,
                         );
+                        let (x, y) = if px >= 0 && py >= 0 {
+                            (
+                                px.saturating_add(self.src_x as i16),
+                                py.saturating_add(self.src_y as i16),
+                            )
+                        } else {
+                            (-1, -1)
+                        };
                         snes.set_superscope_state(
                             port,
                             SuperScopeInput {
@@ -2601,6 +2666,120 @@ fn read_gamepad_mask(sdl: &Sdl, gp: *mut c_void) -> u16 {
     j
 }
 
+/// Réglages d'affichage issus du `.bso` de la session (clés `o`/`p`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BsoDisplay {
+    overscan: bool,
+    pixel_aspect: bool,
+}
+
+/// Zone source affichée dans le framebuffer PPU.
+///
+/// Sans `.bso` (`bso == None`), l'image complète est affichée comme
+/// auparavant (cadrage historique). Avec un `.bso`, on ne garde que la zone
+/// active (hors bandes noires Mesen 7/8 lignes en 256×239, ou 14/16 en
+/// hi-res 512×478) ; si `o=0`, on recadre en plus 4 lignes en haut et en bas
+/// (216 lignes visibles sur 224 actives, comme bsnes-hd ; 231 sur 239 si le
+/// jeu a activé SETINI.2). Renvoie `(x, y, largeur, hauteur)` en pixels du
+/// framebuffer (les lignes PPU sont doublées en hi-res/entrelacé).
+fn display_source_rect(
+    frame_w: usize,
+    frame_h: usize,
+    row_offset: usize,
+    visible_lines: usize,
+    high_res: bool,
+    bso: Option<BsoDisplay>,
+) -> (usize, usize, usize, usize) {
+    let fw = frame_w.max(1);
+    let fh = frame_h.max(1);
+    let Some(bso) = bso else {
+        return (0, 0, fw, fh);
+    };
+    let scale = if high_res { 2 } else { 1 };
+    let mut top = row_offset;
+    let mut lines = visible_lines.max(1);
+    if !bso.overscan && lines >= 224 {
+        top += 4;
+        lines -= 8;
+    }
+    let y = (top * scale).min(fh - 1);
+    let h = (lines * scale).min(fh - y).max(1);
+    (0, y, fw, h)
+}
+
+/// Rapport d'aspect effectif de l'image affichée : largeur × PAR / hauteur.
+/// `p=1` applique le PAR 8:7 des pixels SNES ; `p=0` laisse des pixels
+/// carrés. Le mode `NATIF` affiche toujours des pixels carrés.
+fn bso_image_aspect(src_w: usize, src_h: usize, pixel_aspect: bool, aspect: AspectMode) -> f32 {
+    let par = if pixel_aspect && aspect != AspectMode::Native {
+        8.0 / 7.0
+    } else {
+        1.0
+    };
+    (src_w.max(1) as f32 * par) / src_h.max(1) as f32
+}
+
+/// Ajuste un rapport d'aspect `aspect` dans `rect` en le centrant. Avec
+/// `snap = true`, un écart relatif ≤ 2,5 % remplit directement `rect` (absorbe
+/// les arrondis au multiple de 8 colonnes de la marge bsnes-hd, ex. 352×224
+/// en PAR 8:7 ≈ 16:9 à 1 % près).
+fn fit_aspect_in(rect: FRect, aspect: f32, snap: bool) -> FRect {
+    if rect.w <= 0.0 || rect.h <= 0.0 {
+        return rect;
+    }
+    let aspect = aspect.max(0.01);
+    let box_aspect = rect.w / rect.h;
+    if snap && ((aspect / box_aspect) - 1.0).abs() <= 0.025 {
+        return rect;
+    }
+    let (w, h) = if aspect > box_aspect {
+        (rect.w, rect.w / aspect)
+    } else {
+        (rect.h * aspect, rect.h)
+    };
+    FRect {
+        x: rect.x + ((rect.w - w) * 0.5).floor(),
+        y: rect.y + ((rect.h - h) * 0.5).floor(),
+        w,
+        h,
+    }
+}
+
+/// Calcule la zone d'affichage de l'image dans un canvas local
+/// `canvas_w × canvas_h`. `image_aspect = None` conserve le cadrage
+/// historique (`content_rect_in_canvas`) ; `Some` applique le rapport
+/// d'aspect effectif du `.bso` (PAR/overscan) :
+/// - `16:9` : remplit le canvas (tolérance d'arrondi 2,5 %) ou ajoute des
+///   bandes pour respecter le ratio demandé (ex. 21:9) ;
+/// - `4:3` : ajuste l'image dans le cadre 4:3 centré ;
+/// - `NATIF` : pixels carrés, sans PAR ni étirement.
+fn display_content_rect(
+    canvas_w: f32,
+    canvas_h: f32,
+    src_w: f32,
+    src_h: f32,
+    aspect: AspectMode,
+    image_aspect: Option<f32>,
+) -> FRect {
+    let Some(ia) = image_aspect else {
+        return content_rect_in_canvas(canvas_w, canvas_h, src_w, src_h, aspect);
+    };
+    let full = FRect {
+        x: 0.0,
+        y: 0.0,
+        w: canvas_w,
+        h: canvas_h,
+    };
+    match aspect {
+        AspectMode::Widescreen16x9 => fit_aspect_in(full, ia, true),
+        AspectMode::Classic4x3 => {
+            let box43 = content_rect_in_canvas(canvas_w, canvas_h, src_w, src_h, aspect);
+            fit_aspect_in(box43, ia, true)
+        }
+        AspectMode::Native => fit_aspect_in(full, ia, false),
+    }
+}
+
 /// Calcule la zone d'affichage de l'image SNES dans le canvas 16:9 selon le
 /// mode d'aspect.
 fn content_rect_in_canvas(
@@ -2720,7 +2899,8 @@ impl Drop for Frontend {
 #[cfg(test)]
 mod tests {
     use super::{
-        AspectMode, FRect, FilterMode, RES_PRESETS, Settings, content_rect_in_canvas,
+        AspectMode, BsoDisplay, FRect, FilterMode, RES_PRESETS, Settings, bso_image_aspect,
+        content_rect_in_canvas, display_content_rect, display_source_rect, fit_aspect_in,
         normalize_joypad, pointer_to_framebuffer_rect, preset_dims, scan_shader_presets_in,
     };
 
@@ -2792,6 +2972,181 @@ mod tests {
         assert_eq!((native.y, native.h), (0.0, 2160.0));
         assert!(native.w > 2313.0 && native.w < 2315.0);
         assert!(native.x > 762.0 && native.x < 764.0);
+    }
+
+    #[test]
+    fn bso_display_source_crops_active_area_and_overscan() {
+        let o1 = BsoDisplay {
+            overscan: true,
+            pixel_aspect: false,
+        };
+        let o0 = BsoDisplay {
+            overscan: false,
+            pixel_aspect: false,
+        };
+        // Sans .bso : image complète historique, bandes noires comprises.
+        assert_eq!(
+            display_source_rect(256, 239, 7, 224, false, None),
+            (0, 0, 256, 239)
+        );
+        // 4:3 Mesen : 7+8 lignes noires autour des 224 lignes actives.
+        assert_eq!(
+            display_source_rect(256, 239, 7, 224, false, Some(o1)),
+            (0, 7, 256, 224)
+        );
+        assert_eq!(
+            display_source_rect(256, 239, 7, 224, false, Some(o0)),
+            (0, 11, 256, 216)
+        );
+        // Wide 16:9 : pas de bandes noires intégrées ; o=0 retire 4+4 lignes.
+        assert_eq!(
+            display_source_rect(352, 224, 0, 224, false, Some(o1)),
+            (0, 0, 352, 224)
+        );
+        assert_eq!(
+            display_source_rect(352, 224, 0, 224, false, Some(o0)),
+            (0, 4, 352, 216)
+        );
+        // Overscan matériel (SETINI.2) : 239 lignes actives, o=0 → 231.
+        assert_eq!(
+            display_source_rect(256, 239, 0, 239, false, Some(o0)),
+            (0, 4, 256, 231)
+        );
+        assert_eq!(
+            display_source_rect(256, 239, 0, 239, false, Some(o1)),
+            (0, 0, 256, 239)
+        );
+        // Hi-res 512×478 : lignes doublées (14/16 bandes noires, 448 actives).
+        assert_eq!(
+            display_source_rect(512, 478, 7, 224, true, Some(o0)),
+            (0, 22, 512, 432)
+        );
+        assert_eq!(
+            display_source_rect(512, 478, 7, 224, true, Some(o1)),
+            (0, 14, 512, 448)
+        );
+        // Wide hi-res 704×448 (marge 48, mode 5) : o=0 → 8+8 pixels.
+        assert_eq!(
+            display_source_rect(704, 448, 0, 224, true, Some(o0)),
+            (0, 8, 704, 432)
+        );
+    }
+
+    #[test]
+    fn bso_display_aspect_par_and_overscan() {
+        // W1609 o0 p0 : 384×216 pixels carrés = 16:9 exact → remplit le canvas.
+        let ia = bso_image_aspect(384, 216, false, AspectMode::Widescreen16x9);
+        assert!((ia - 16.0 / 9.0).abs() < 1e-4);
+        let r = display_content_rect(
+            3840.0,
+            2160.0,
+            384.0,
+            216.0,
+            AspectMode::Widescreen16x9,
+            Some(ia),
+        );
+        assert_eq!((r.x, r.y, r.w, r.h), (0.0, 0.0, 3840.0, 2160.0));
+        // W1609 o1 p1 : 352×224 avec PAR 8:7 ≈ 16:9 (1 % d'écart) → tolérance,
+        // le canvas est rempli sans bandes noires (F-Zero).
+        let ia = bso_image_aspect(352, 224, true, AspectMode::Widescreen16x9);
+        assert!((ia - 352.0 * 8.0 / 7.0 / 224.0).abs() < 1e-4);
+        let r = display_content_rect(
+            3840.0,
+            2160.0,
+            352.0,
+            224.0,
+            AspectMode::Widescreen16x9,
+            Some(ia),
+        );
+        assert_eq!((r.x, r.y, r.w, r.h), (0.0, 0.0, 3840.0, 2160.0));
+        // W48 o0 p0 : 352×216 pixels carrés = 1.63 < 16:9 → pillarbox centré.
+        let ia = bso_image_aspect(352, 216, false, AspectMode::Widescreen16x9);
+        let r = display_content_rect(
+            3840.0,
+            2160.0,
+            352.0,
+            216.0,
+            AspectMode::Widescreen16x9,
+            Some(ia),
+        );
+        assert_eq!(r.h, 2160.0);
+        assert!((r.w - 2160.0 * 352.0 / 216.0).abs() < 1.0);
+        assert!((r.x - (3840.0 - r.w) * 0.5).abs() <= 1.0);
+        assert_eq!(r.y, 0.0);
+        // W48 o0 p1 : 352×216 en PAR 8:7 = 1.862 > 16:9 → bandes haut/bas.
+        let ia = bso_image_aspect(352, 216, true, AspectMode::Widescreen16x9);
+        let r = display_content_rect(
+            3840.0,
+            2160.0,
+            352.0,
+            216.0,
+            AspectMode::Widescreen16x9,
+            Some(ia),
+        );
+        assert_eq!(r.w, 3840.0);
+        assert!((r.h - 3840.0 / ia).abs() < 1.0);
+        assert!(r.h < 2160.0 && r.y > 0.0);
+        // Ratio 21:9 (512×216) dans un canvas 16:9 : letterbox, pas d'étirement.
+        let ia = bso_image_aspect(512, 216, false, AspectMode::Widescreen16x9);
+        let r = display_content_rect(
+            3840.0,
+            2160.0,
+            512.0,
+            216.0,
+            AspectMode::Widescreen16x9,
+            Some(ia),
+        );
+        assert_eq!(r.w, 3840.0);
+        assert!(r.h < 1800.0);
+        assert!((r.y - (2160.0 - r.h) * 0.5).abs() <= 1.0);
+        // 4:3 p1 : 256×224 en PAR 8:7 (2 % d'écart de 4:3) → cadre 4:3 rempli.
+        let ia = bso_image_aspect(256, 224, true, AspectMode::Classic4x3);
+        let r = display_content_rect(
+            3840.0,
+            2160.0,
+            256.0,
+            224.0,
+            AspectMode::Classic4x3,
+            Some(ia),
+        );
+        assert_eq!((r.x, r.y, r.w, r.h), (480.0, 0.0, 2880.0, 2160.0));
+        // 4:3 p0 : 256×224 pixels carrés → pillarbox dans le cadre 4:3.
+        let ia = bso_image_aspect(256, 224, false, AspectMode::Classic4x3);
+        let r = display_content_rect(
+            3840.0,
+            2160.0,
+            256.0,
+            224.0,
+            AspectMode::Classic4x3,
+            Some(ia),
+        );
+        assert_eq!(r.h, 2160.0);
+        assert!((r.w - 2160.0 * 256.0 / 224.0).abs() < 1.0);
+        assert!(r.x > 480.0 && r.x + r.w <= 3360.0);
+        // NATIF : pixels carrés, PAR ignoré.
+        let ia = bso_image_aspect(256, 216, true, AspectMode::Native);
+        assert!((ia - 256.0 / 216.0).abs() < 1e-4);
+        let r = display_content_rect(3840.0, 2160.0, 256.0, 216.0, AspectMode::Native, Some(ia));
+        assert_eq!(r.h, 2160.0);
+        assert!((r.w - 2160.0 * 256.0 / 216.0).abs() < 1.0);
+        assert!((r.x - (3840.0 - r.w) * 0.5).abs() <= 1.0);
+        // Sans .bso : cadrage historique identique à content_rect_in_canvas.
+        let legacy =
+            display_content_rect(3840.0, 2160.0, 256.0, 239.0, AspectMode::Classic4x3, None);
+        assert_eq!(
+            legacy,
+            content_rect_in_canvas(3840.0, 2160.0, 256.0, 239.0, AspectMode::Classic4x3)
+        );
+        // fit_aspect_in : hors tolérance, letterbox centré.
+        let area = FRect {
+            x: 10.0,
+            y: 20.0,
+            w: 400.0,
+            h: 300.0,
+        };
+        let fit = fit_aspect_in(area, 2.0, true);
+        assert_eq!((fit.x, fit.w), (10.0, 400.0));
+        assert_eq!((fit.y, fit.h), (70.0, 200.0));
     }
 
     #[test]

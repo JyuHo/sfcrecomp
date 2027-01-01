@@ -251,9 +251,10 @@ restent natives.
 
 ## `o` / `p` — overscan et PAR 8:7
 
-- `o` **overscan** : `1` = 224 lignes de référence (pas de recadrage), `0` =
-  216 lignes (défaut bsnes-hd). Entre dans le calcul de marge des ratios
-  `W > 200` (et dans l'arrondi `+0,5` des largeurs non multiples de 8).
+- `o` **overscan** : `1` = 224 lignes actives affichées (pas de recadrage),
+  `0` = 216 lignes affichées (4 lignes recadrées en haut et en bas, défaut
+  bsnes-hd). Entre dans le calcul de marge des ratios `W > 200` (et dans
+  l'arrondi `+0,5` des largeurs non multiples de 8).
 - `p` **PAR 8:7** : `1` = correction d'aspect des pixels SNES (8:7), `0` =
   pixels carrés. Entre aussi dans le calcul des ratios `W > 200`.
 
@@ -273,12 +274,26 @@ Exemple concret pour `W1609` (ratio 16:9) :
 | `w1W1609o0p0…` → marge 64, 384 px de large. | `w1W1609o1p1…` → marge 48, 352 px de large (16:9). |
 | `w1W1609o0p0…` → 384 px. | `w1W1609o0p1…` → 336 px (PAR pris en compte). |
 
-**État actuel dans sfcrecomp** : `o` et `p` sont parsés, exposés dans
-`WidescreenConfig` et **utilisés dans le calcul de marge** (tableau ci-dessus,
-et arrondi des valeurs `W ≤ 200` : ex. `W52` → marge 48 sans `o`/`p`, 56 avec
-`o1` ou `p1`). Leur effet d'affichage final (recadrage overscan et étirement
-PAR du canvas) est prévu avec les finitions UI-2 ; ils ne modifient pas le
-framebuffer headless ni les hashes.
+**Effet dans sfcrecomp** :
+
+- dans le **calcul de marge** (tableau ci-dessus, et arrondi des valeurs
+  `W ≤ 200` : ex. `W52` → marge 48 sans `o`/`p`, 56 avec `o1` ou `p1`) ;
+- à l'**affichage** (frontend SDL3, quand un `.bso` est chargé) :
+  `o=0` recadre 4 lignes en haut et 4 en bas de la zone active (216 lignes
+  visibles au lieu de 224 ; 231 au lieu de 239 si le jeu active `SETINI.2`),
+  `o=1` conserve toutes les lignes actives ; `p=1` applique le PAR 8:7
+  (étirement horizontal) au ratio affiché, `p=0` laisse des pixels carrés.
+  En mode `16:9`, l'image remplit le canvas si son ratio est à moins de 2,5 %
+  du 16:9 (arrondi au multiple de 8 colonnes) et ajoute sinon des bandes
+  centrées pour respecter le ratio demandé (ex. `W2109` = 21:9) ; en mode
+  `4:3`, l'image est ajustée dans le cadre 4:3 ; en mode `NATIF`, les pixels
+  sont toujours carrés (`p` ignoré). Sans `.bso`, le cadrage historique est
+  conservé ;
+- le **framebuffer headless** (`--dump-frame`, hashes, comparaisons pixel à
+  pixel) n'est jamais recadré par `o`/`p` : seules les dimensions calculées
+  depuis `W` changent, donc les hashes 4:3 restent bit-identiques.
+
+![Effet d'affichage de o et p : canvas 16:9, bandes latérales, cadre 4:3](img/bso/affichage-o-p.svg)
 
 ---
 
@@ -324,6 +339,10 @@ Exemple complet commenté :
 % w1 = toutes scenes, BG1/BG2 auto H, BG3 HUD natif %
 w1s0W48S0i1I128o0p0b3B3c0C0m0
 ```
+
+Profil *Aladdin* : `w1s0W48...o0p0...` (pixels carrés, 216 lignes) ; pour
+un remplissage 16:9 sans bandes, utiliser `W1609 o1 p1` (même marge 48,
+352×224) ou `p1`/`o1` selon le rendu voulu.
 
 Pour tester un fichier :
 

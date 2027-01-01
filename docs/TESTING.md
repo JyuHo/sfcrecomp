@@ -320,9 +320,10 @@ Limites M2 restantes : aucune sur le périmètre prévu.
   la zone native (dots marge−1 et marge+256, motif 4 lignes) ou
   assombrissement des marges, alpha 1..10 `(c·alpha+b)/(alpha+1)`, appliqués
   après composition en basse résolution et hi-res, supprimés en 4:3 et en
-  Mode 7 hors scène Mode 7. `p`/`o` sont exposés dans `WidescreenConfig`
-  (sémantique d'affichage documentée, branchement UI-2 à venir) sans
-  modifier le rendu 4:3.
+  Mode 7 hors scène Mode 7. `p`/`o` sont exposés dans `WidescreenConfig`,
+  utilisés dans le calcul de marge et appliqués à l'affichage par le frontend
+  (recadrage 216/224 lignes, PAR 8:7 / pixels carrés, bandes centrées pour les
+  ratios ≠ 16:9) sans modifier le framebuffer headless ni le rendu 4:3.
   Le mode natif reste inchangé (256×239 / 512×478, hashes 4:3 identiques
   avant/après sur *F-Zero*, *Zelda ALTTP*, *Aladdin*, 120 frames) et les
   hashes wide par défaut (F-Zero/Zelda/Aladdin, 120–900 frames, `w1+b1`
@@ -613,6 +614,24 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   (badges C11/Statut AOT mis à jour), overlay F1 onglets Vidéo/Entrées/
   Raccourcis ; test unitaire aller-retour `ws_sprites`/`audio_enabled` ;
   aucune image tierce embarquée. Détails dans `docs/UI.md`.
+- **Affichage `.bso` `o`/`p` (UI-2, 2027-01-01)** : le frontend applique
+  `o` (recadrage 4+4 lignes → 216 lignes visibles, ou 231 si `SETINI.2` ;
+  `o1` conserve 224/239 lignes) et `p` (PAR 8:7 ou pixels carrés) au ratio
+  affiché quand un `.bso` est chargé ; canvas 16:9 rempli si le ratio est à
+  ≤ 2,5 % (arrondi multiple de 8), sinon bandes centrées (ex. 21:9), cadre
+  4:3 ajusté, mode `NATIF` en pixels carrés sans PAR ; sans `.bso`, cadrage
+  historique inchangé. Tests unitaires :
+  `bso_display_source_crops_active_area_and_overscan` (4:3/wide/hi-res,
+  overscan matériel, `o0`/`o1`) et
+  `bso_display_aspect_par_and_overscan` (16:9 rempli/`pillarbox`/letterbox,
+  4:3 `p1`/`p0`, `NATIF`, tolérance 2,5 %). Validation locale par captures
+  SDL `offscreen` + `SDL_Renderer` (ROMs/états locaux hors dépôt, aucun hash
+  publié) : *Aladdin* (U) état local frame 2480 : wide `W48 o0 p0` →
+  352×216 pillarboxé, `W48 o1 p1` → 352×224 plein 16:9 ; 4:3 `p1` → cadre
+  4:3 rempli, `p0` → bandes dans le cadre ; *F-Zero* (E) : `W1609 o1 p1`
+  plein 16:9 sans bandes (identique à l'affichage historique), `W1609 o0 p0`
+  → 384×216 carré rempli en 16:9. Headless (`--dump-frame`, hashes) :
+  framebuffer non recadré, dimensions/hex inchangés.
 - **M5-D save states — intégration CLI/frontend (2026-12-31)** : `--load-state`
   / `--save-state` en headless et fenêtré (`run`), reprise comptée depuis
   l'état chargé (`--frames`), hashes repartant du run courant ; test CLI
