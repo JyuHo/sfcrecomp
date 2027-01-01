@@ -608,6 +608,15 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **UI — journal consultable (2027-01-01)** : modale `JOURNAL DE
+  RECOMPILATION` ouverte par `J` ou clic sur `Statut AOT` quand le projet
+  compilé de la ROM possède un `recompile.log` (titre/chemin, lignes
+  colorées succès/erreur/annulation, défilement clavier + barre, fermeture
+  `Échap`/`Entrée`/`J`/croix, plafond 2000 lignes) ; entrée `J Journal`
+  ajoutée au pied de page seulement si un journal existe ; test unitaire
+  `log_viewer_reads_and_bounds_recompile_log` (lecture, journal vide,
+  troncature 2500→2000 lignes) et capture de contrôle
+  `SFCRECOMP_UI_START=log`.
 - **UI — shader GLSL et lancement C11 (2027-01-01)** : sélecteur `Shader
   GLSL` dans l'overlay F1 (onglet Vidéo, découverte récursive triée des
   `.glslp` sous `<config>/shaders/`, plafond 64, chargement à chaud,

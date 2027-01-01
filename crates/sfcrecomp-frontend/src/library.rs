@@ -31,6 +31,7 @@ use super::{FRect, Frontend, InputDevice, SDL_EVENT_QUIT, glyph_rows};
 // Scancodes SDL3 utilisés par la bibliothèque.
 const SC_E: c_int = 8;
 const SC_F: c_int = 9;
+const SC_J: c_int = 13;
 const SC_S: c_int = 22;
 const SC_T: c_int = 23;
 const SC_R: c_int = 21;
@@ -567,6 +568,34 @@ fn write_recompile_log(out_dir: &Path, logs: &[String]) -> std::io::Result<PathB
     Ok(path)
 }
 
+/// Chemin du journal persistant d'un projet recompilé pour cette ROM.
+fn recompile_log_path(rom: &Path) -> Option<PathBuf> {
+    compiled_project_dir(rom).map(|d| d.join("recompile.log"))
+}
+
+/// Lit un journal de recompilation (plafonné aux 2000 dernières lignes).
+fn read_log_lines(path: &Path) -> Result<Vec<String>, String> {
+    let text = fs::read_to_string(path)
+        .map_err(|e| format!("lecture journal {} : {e}", path.display()))?;
+    let mut lines: Vec<String> = text.lines().map(|l| l.trim_end().to_string()).collect();
+    if lines.is_empty() {
+        lines.push("(journal vide)".to_string());
+    }
+    const MAX_LINES: usize = 2000;
+    if lines.len() > MAX_LINES {
+        lines = lines.split_off(lines.len() - MAX_LINES);
+    }
+    Ok(lines)
+}
+
+struct LogViewerState {
+    title: String,
+    path: PathBuf,
+    lines: Vec<String>,
+    scroll: usize,
+    hit_close: Option<Hit>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LibView {
     Library,
@@ -673,6 +702,8 @@ struct LibraryState {
     hit_pipeline_logs: Option<Hit>,
     bso_editor: Option<BsoEditorState>,
     hit_bso: Option<Hit>,
+    hit_aot: Option<Hit>,
+    log_viewer: Option<LogViewerState>,
     /// Base d'identification locale optionnelle (`SFCRECOMP_DAT`).
     dat: Option<RomDatabase>,
     dat_note: String,
@@ -958,6 +989,8 @@ impl LibraryState {
             hit_pipeline_logs: None,
             bso_editor: None,
             hit_bso: None,
+            hit_aot: None,
+            log_viewer: None,
             dat,
             dat_note,
             frames: 0,
@@ -2287,7 +2320,11 @@ impl Frontend {
             self.draw_footer(&ui, state, lw, footer_top, lh, false);
         }
 
-        if !state.status.is_empty() && !state.pipeline_open && state.bso_editor.is_none() {
+        if !state.status.is_empty()
+            && !state.pipeline_open
+            && state.bso_editor.is_none()
+            && state.log_viewer.is_none()
+        {
             self.draw_toast(&ui, state, main_x, det_x, lw, footer_top, det_w);
         }
         if state.pipeline_open {
@@ -2295,6 +2332,9 @@ impl Frontend {
         }
         if state.bso_editor.is_some() {
             self.draw_bso_editor_modal(&ui, state);
+        }
+        if state.log_viewer.is_some() {
+            self.draw_log_viewer_modal(&ui, state);
         }
     }
 
@@ -3335,6 +3375,7 @@ impl Frontend {
         draw_cartridge(ui, x + w * 0.5, y + 92.0, cw, ch, seed);
 
         state.hit_bso = None;
+        state.hit_aot = None;
         let Some(detail) = state.detail.as_ref() else {
             ui.text_center(
                 x + w * 0.5,
@@ -3407,10 +3448,14 @@ impl Frontend {
             ),
         ];
         let mut bso_hit: Option<Hit> = None;
+        let mut aot_hit: Option<Hit> = None;
         for (i, (label, value)) in rows.iter().enumerate() {
             let row_y = info_y + 5.0 + i as f32 * row_h;
             if *label == "BSO Widescreen" {
                 bso_hit = Some(Hit::new(title_x, row_y, w - 40.0, row_h, 0));
+            }
+            if *label == "Statut AOT" {
+                aot_hit = Some(Hit::new(title_x, row_y, w - 40.0, row_h, 0));
             }
             let text_y = row_y + (row_h - STYLE_SMALL.sy * 7.0) * 0.5;
             ui.text(label_x, text_y, label, STYLE_SMALL, (130, 143, 164));
@@ -3571,6 +3616,7 @@ impl Frontend {
             );
         }
         state.hit_bso = bso_hit;
+        state.hit_aot = aot_hit;
 
         // Bouton principal : Jouer.
         let btn_x = x + 16.0;
@@ -3836,7 +3882,7 @@ impl Frontend {
     fn draw_footer(
         &self,
         ui: &Ui,
-        _state: &mut LibraryState,
+        state: &mut LibraryState,
         lw: f32,
         footer_top: f32,
         lh: f32,
@@ -3844,30 +3890,39 @@ impl Frontend {
     ) {
         ui.fill(0.0, footer_top, lw, lh - footer_top, C_HEADER);
         ui.fill(0.0, footer_top, lw, 1.0, C_BORDER);
-        let hints: &[(&str, &str)] = if settings {
-            &[
+        let has_log = state
+            .current_entry()
+            .and_then(|e| recompile_log_path(&e.path))
+            .map(|p| p.is_file())
+            .unwrap_or(false);
+        let hints: Vec<(&str, &str)> = if settings {
+            vec![
                 ("arrows", "Choisir"),
                 ("lr", "Modifier"),
                 ("Echap", "Retour"),
                 ("F11", "Plein écran"),
             ]
         } else {
-            &[
+            let mut v = vec![
                 ("arrows", "Choisir"),
                 ("Entrée", "Jouer"),
                 ("Tab", "Filtre"),
                 ("F", "Favori"),
                 ("T", "Tri"),
                 ("E", "BSO"),
-                ("S", "Réglages"),
-                ("Echap", "Quitter"),
-            ]
+            ];
+            if has_log {
+                v.push(("J", "Journal"));
+            }
+            v.push(("S", "Réglages"));
+            v.push(("Echap", "Quitter"));
+            v
         };
         let key_y = footer_top + 9.0;
         let key_h = 24.0;
         let label_y = footer_top + (lh - footer_top - STYLE_BODY.sy * 7.0) * 0.5;
         let mut x = 16.0;
-        for (key, label) in hints {
+        for (key, label) in hints.iter() {
             if x > lw - 40.0 {
                 break;
             }
@@ -3964,6 +4019,175 @@ impl Frontend {
                 }
             }
         }
+    }
+
+    fn open_log_viewer(&self, state: &mut LibraryState) {
+        let Some(entry) = state.current_entry().cloned() else {
+            return;
+        };
+        let Some(path) = recompile_log_path(&entry.path) else {
+            state.set_status("Aucun journal de recompilation pour ce jeu", true);
+            return;
+        };
+        match read_log_lines(&path) {
+            Ok(lines) => {
+                state.log_viewer = Some(LogViewerState {
+                    title: entry.name_display.clone(),
+                    path,
+                    lines,
+                    scroll: usize::MAX,
+                    hit_close: None,
+                });
+                state.status.clear();
+                state.status_until = None;
+            }
+            Err(_) => {
+                state.set_status("Aucun journal de recompilation pour ce jeu", true);
+            }
+        }
+    }
+
+    fn draw_log_viewer_modal(&self, ui: &Ui, state: &mut LibraryState) {
+        let (ww, wh) = self.ui_window_pixels();
+        let k = (wh as f32 / 734.0).max(0.35);
+        let lw = ww as f32 / k;
+        let lh = wh as f32 / k;
+        ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 132);
+        let panel_w = (lw - 120.0).clamp(700.0, 960.0);
+        let panel_h = (lh - 120.0).clamp(420.0, 600.0);
+        let px = ((lw - panel_w) * 0.5).max(12.0);
+        let py = ((lh - panel_h) * 0.5).max(16.0);
+        ui.rounded_alpha(
+            px + 3.0,
+            py + 8.0,
+            panel_w,
+            panel_h,
+            [20.0; 4],
+            (0, 0, 0),
+            120,
+        );
+        ui.rounded_border(
+            px,
+            py,
+            panel_w,
+            panel_h,
+            [16.0; 4],
+            1.4,
+            (58, 70, 94),
+            (18, 24, 35),
+        );
+        ui.text(
+            px + 28.0,
+            py + 20.0,
+            "JOURNAL DE RECOMPILATION",
+            STYLE_HEADING,
+            (246, 249, 255),
+        );
+        let close_cx = px + panel_w - 30.0;
+        let close_cy = py + 30.0;
+        ui.line(
+            close_cx - 5.0,
+            close_cy - 5.0,
+            close_cx + 5.0,
+            close_cy + 5.0,
+            1.8,
+            (158, 172, 194),
+        );
+        ui.line(
+            close_cx + 5.0,
+            close_cy - 5.0,
+            close_cx - 5.0,
+            close_cy + 5.0,
+            1.8,
+            (158, 172, 194),
+        );
+        let close_hit = Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0);
+        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (40, 49, 66));
+
+        let body_x = px + 28.0;
+        let body_y = py + 90.0;
+        let body_w = panel_w - 56.0;
+        let body_h = panel_h - 90.0 - 46.0;
+        ui.rounded_border(
+            body_x,
+            body_y,
+            body_w,
+            body_h,
+            [10.0; 4],
+            1.0,
+            (39, 47, 64),
+            (13, 18, 28),
+        );
+        let Some(viewer) = state.log_viewer.as_mut() else {
+            return;
+        };
+        viewer.hit_close = Some(close_hit);
+        let subtitle = format!("{} — {}", viewer.title, viewer.path.display());
+        let subtitle = Ui::fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
+        ui.text(
+            px + 28.0,
+            py + 52.0,
+            &subtitle,
+            STYLE_SMALL,
+            (132, 146, 168),
+        );
+
+        let line_h = 16.0;
+        let rows = (((body_h - 16.0) / line_h).floor() as usize).max(1);
+        let total = viewer.lines.len();
+        let max_scroll = total.saturating_sub(rows);
+        viewer.scroll = viewer.scroll.min(max_scroll);
+        let text_x = body_x + 12.0;
+        let text_w = body_w - 34.0;
+        for i in 0..rows {
+            let idx = viewer.scroll + i;
+            if idx >= total {
+                break;
+            }
+            let line = &viewer.lines[idx];
+            let fit = Ui::fit_text(line, STYLE_SMALL, text_w);
+            let color = if line.contains("Erreur")
+                || line.contains("Échec")
+                || line.contains("échec")
+                || line.contains("illisible")
+            {
+                (244, 132, 124)
+            } else if line.contains("Bibliothèque prête") || line.contains("Journal :") {
+                (132, 224, 172)
+            } else if line.contains("annul") || line.contains("Annul") {
+                (240, 180, 110)
+            } else {
+                (198, 210, 228)
+            };
+            ui.text(
+                text_x,
+                body_y + 9.0 + i as f32 * line_h,
+                &fit,
+                STYLE_SMALL,
+                color,
+            );
+        }
+        if total > rows {
+            let track_x = body_x + body_w - 10.0;
+            let track_y = body_y + 8.0;
+            let track_h = body_h - 16.0;
+            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (28, 34, 48));
+            let thumb_h = ((rows as f32 / total as f32) * track_h).max(24.0);
+            let t = if max_scroll > 0 {
+                viewer.scroll as f32 / max_scroll as f32
+            } else {
+                0.0
+            };
+            let thumb_y = track_y + t.clamp(0.0, 1.0) * (track_h - thumb_h);
+            ui.rounded(track_x, thumb_y, 4.0, thumb_h, [2.0; 4], C_ACCENT);
+        }
+        ui.text(
+            px + 28.0,
+            py + panel_h - 34.0,
+            "Flèches / PgUp-PgDn / Home-Fin : défiler — Échap : fermer",
+            STYLE_SMALL,
+            (112, 125, 147),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4352,6 +4576,7 @@ impl Frontend {
             SC_HOME,
             SC_END,
             SC_F11,
+            SC_J,
         ];
         let mut mask = 0u32;
         for (bit, sc) in keys.iter().enumerate() {
@@ -4384,6 +4609,7 @@ impl Frontend {
         const B_HOME: u32 = 1 << 15;
         const B_END: u32 = 1 << 16;
         const B_F11: u32 = 1 << 17;
+        const B_J: u32 = 1 << 18;
 
         let pads = self.poll_gamepads();
         let pad = pads[0];
@@ -4408,6 +4634,53 @@ impl Frontend {
         let back = edges & B_ESCAPE != 0 || pad_back;
 
         let typed = std::mem::take(&mut state.pending_text);
+
+        if state.log_viewer.is_some() {
+            if let Some((mx, my)) = state.pending_click.take() {
+                let k = state.ui_k.max(0.1);
+                let vx = mx / k;
+                let vy = my / k;
+                let close = state
+                    .log_viewer
+                    .as_ref()
+                    .and_then(|v| v.hit_close)
+                    .map(|h| h.contains(vx, vy))
+                    .unwrap_or(false);
+                if close {
+                    state.log_viewer = None;
+                    return None;
+                }
+            }
+            let page = 16usize;
+            let mut closed = false;
+            if let Some(v) = state.log_viewer.as_mut() {
+                if up {
+                    v.scroll = v.scroll.saturating_sub(1);
+                }
+                if down {
+                    v.scroll = v.scroll.saturating_add(1);
+                }
+                if edges & B_PAGEUP != 0 {
+                    v.scroll = v.scroll.saturating_sub(page);
+                }
+                if edges & B_PAGEDOWN != 0 {
+                    v.scroll = v.scroll.saturating_add(page);
+                }
+                if edges & B_HOME != 0 {
+                    v.scroll = 0;
+                }
+                if edges & B_END != 0 {
+                    v.scroll = usize::MAX;
+                }
+                if back || confirm || edges & B_J != 0 {
+                    closed = true;
+                }
+            }
+            if closed {
+                state.log_viewer = None;
+            }
+            return None;
+        }
 
         if state.pipeline_open {
             if let Some((mx, my)) = state.pending_click.take() {
@@ -4599,6 +4872,10 @@ impl Frontend {
             self.open_bso_editor(state);
             return None;
         }
+        if hotkeys_allowed && edges & B_J != 0 {
+            self.open_log_viewer(state);
+            return None;
+        }
 
         // Clics souris.
         if let Some((mx, my)) = state.pending_click.take() {
@@ -4658,6 +4935,12 @@ impl Frontend {
             if let Some(hit) = state.hit_bso {
                 if hit.contains(vx, vy) {
                     self.open_bso_editor(state);
+                    return None;
+                }
+            }
+            if let Some(hit) = state.hit_aot {
+                if hit.contains(vx, vy) {
+                    self.open_log_viewer(state);
                     return None;
                 }
             }
@@ -5401,6 +5684,9 @@ impl Frontend {
         if start_mode.eq_ignore_ascii_case("bso") {
             self.open_bso_editor(&mut state);
         }
+        if start_mode.eq_ignore_ascii_case("log") {
+            self.open_log_viewer(&mut state);
+        }
         let auto_pipeline = start_mode.eq_ignore_ascii_case("pipeline");
         self.quit = false;
         self.window_close = false;
@@ -5755,6 +6041,29 @@ mod tests {
         let wrapped = wrap_words("10 Yard Fight (A&S NES Hack)", 15, 2);
         assert_eq!(wrapped.len(), 2);
         assert!(wrapped[0].starts_with("10 Yard"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_viewer_reads_and_bounds_recompile_log() {
+        let dir = std::env::temp_dir().join(format!("sfcrecomp_log_viewer_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recompile.log");
+        fs::write(&path, "Analyse CFG\nBibliothèque prête\n").unwrap();
+        let lines = read_log_lines(&path).expect("journal");
+        assert_eq!(lines, vec!["Analyse CFG", "Bibliothèque prête"]);
+        fs::write(&path, "").unwrap();
+        assert_eq!(read_log_lines(&path).unwrap(), vec!["(journal vide)"]);
+        let mut big = String::new();
+        for i in 0..2500 {
+            big.push_str(&format!("ligne {i}\n"));
+        }
+        fs::write(&path, big).unwrap();
+        let lines = read_log_lines(&path).unwrap();
+        assert_eq!(lines.len(), 2000);
+        assert_eq!(lines[0], "ligne 500");
+        assert_eq!(lines[1999], "ligne 2499");
         let _ = fs::remove_dir_all(&dir);
     }
 

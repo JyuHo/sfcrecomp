@@ -40,8 +40,15 @@ du nom de fichier, aucune image copyrightée).
   + géométrie, ex. `Mode 7 (16:9)`, ratios décimaux `W1609`→`16:9`,
   `W2109`→`21:9`, cliquable pour ouvrir l'éditeur BSO), `Patch` (nom +
   format IPS/BPS), `Statut AOT` (`Compilé (ABI v3)` si un projet C11 existe
-  dans le dossier de config). Boutons `Jouer (Entrée)` (dégradé bleu-violet)
-  et `Recompiler (C11)`.
+  dans le dossier de config, cliquable pour ouvrir le journal). Boutons
+  `Jouer (Entrée)` (dégradé bleu-violet) et `Recompiler (C11)`.
+- **Journal de recompilation (`J` ou clic sur `Statut AOT`)**, disponible dès
+  qu'un projet compilé possède un `recompile.log` : modale
+  `JOURNAL DE RECOMPILATION` (titre, chemin du projet, lignes colorées
+  succès/erreur/annulation, barre de défilement), `↑`/`↓` ligne par ligne,
+  `PgUp`/`PgDn` page, `Début`/`Fin`, `Échap`/`Entrée`/`J` ou clic sur la
+  croix pour fermer ; plafond 2000 dernières lignes lues. Le pied de page
+  affiche `J Journal` uniquement si un journal existe pour la sélection.
 - **Éditeur BSO (`E` ou clic sur `BSO Widescreen`)** : voir aussi le guide
   illustré [REGLAGES-BSO.md](REGLAGES-BSO.md) (effet et exemples côte à côte
   de chaque clé). Modale d'édition du
@@ -244,9 +251,10 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
     `SFCRECOMP_UI_SCREENSHOT_FRAME=N` (défaut 2) : capture BMP du tampon
     (via `SDL_RenderReadPixels`/`SDL_SaveBMP`, symboles optionnels) pour la
     bibliothèque et pour la session de jeu/overlay ;
-  - `SFCRECOMP_UI_START=settings|pipeline|bso` : démarre sur la page
-    Réglages, ouvre le pipeline et lance la recompilation, ou ouvre
-    l'éditeur BSO de la première ROM sélectionnée (captures de contrôle) ;
+  - `SFCRECOMP_UI_START=settings|pipeline|bso|log` : démarre sur la page
+    Réglages, ouvre le pipeline et lance la recompilation, ouvre l'éditeur
+    BSO ou le journal de recompilation de la première ROM sélectionnée
+    (captures de contrôle) ;
   - `SFCRECOMP_UI_MENU_OPEN=1`, `SFCRECOMP_UI_MENU_TAB=0..4`,
     `SFCRECOMP_UI_MENU_ROW=N` : ouvre l'overlay F1 sur un onglet/ligne donnés
     (captures de contrôle).

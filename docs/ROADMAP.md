@@ -430,8 +430,9 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > chargement d'état F9 et au rembobinage F4, effet d'affichage des clés `.bso`
 > `o`/`p`/ratio (recadrage overscan 216/224 lignes, PAR 8:7 ou pixels carrés,
 > bandes centrées pour les ratios ≠ 16:9), inspecteur CRC32 + DAT local
-> (`SFCRECOMP_DAT`), nouveau profil BSO en `o1 p1` et guide BSO illustré
-> (16 illustrations).
+> (`SFCRECOMP_DAT`), nouveau profil BSO en `o1 p1`, journal de recompilation
+> consultable depuis la bibliothèque (`J`/clic Statut AOT) et guide BSO
+> illustré (16 illustrations).
 
 > **M5-D save states livré (2026-12-31)** : cœur (`5f33ec9`, `docs/SAVE-STATES.md`)
 > + intégration CLI/frontend : `--save-state`/`--load-state`, slots `1-5`
