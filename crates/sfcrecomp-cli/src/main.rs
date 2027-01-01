@@ -1,11 +1,14 @@
 //! Interface en ligne de commande de `sfcrecomp`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sfcrecomp_core::cartridge::Cartridge;
 use sfcrecomp_core::cheats::{CheatSet, discover_cheat_file, load_cheat_file};
+use sfcrecomp_core::cpu::HaltState;
+use sfcrecomp_core::disasm::{self, DisasmInstruction, DisasmMode, SymbolMap};
 use sfcrecomp_core::hash_db::{RomDatabase, RomIdentity};
 use sfcrecomp_core::replay::Replay;
 use sfcrecomp_core::rom_patch::{PatchFormat, apply_patch, discover_patch};
@@ -122,6 +125,47 @@ enum Command {
         /// `--input`/`--input-file` et `--load-state`.
         #[arg(long = "replay-load", value_name = "FILE")]
         replay_load: Option<PathBuf>,
+        /// Point(s) d'arrêt (`--headless`) : adresse CPU 24 bits (`008000`,
+        /// `00:8000`), option répétable et/ou séparée par des virgules.
+        #[arg(long = "break", value_name = "ADDR24", value_delimiter = ',')]
+        breakpoints: Vec<String>,
+        /// Affiche N instructions autour du point d'arrêt atteint
+        /// (`--headless`, avec `--break`).
+        #[arg(long = "disasm-break", value_name = "N")]
+        disasm_break: Option<usize>,
+        /// Fichier de symboles WLA-DX `.sym` pour annoter le désassemblage
+        /// autour d'un point d'arrêt (`--headless`).
+        #[arg(long = "sym", value_name = "FILE")]
+        sym: Option<PathBuf>,
+    },
+    /// Désassemble la ROM 65816 autour d'un PC (vecteur reset par défaut).
+    Disasm {
+        /// Chemin de la ROM (.sfc / .smc).
+        rom: PathBuf,
+        /// Adresse CPU 24 bits de départ (`008000`, `00:8000`, `$00:8000`).
+        #[arg(long = "pc", value_name = "ADDR24")]
+        pc: Option<String>,
+        /// Nombre d'instructions à afficher (défaut : 16).
+        #[arg(long = "count", default_value_t = 16)]
+        count: usize,
+        /// Fichier de symboles WLA-DX `.sym` pour annoter les cibles.
+        #[arg(long = "sym", value_name = "FILE")]
+        sym: Option<PathBuf>,
+        /// Patch IPS/BPS à appliquer avant désassemblage.
+        #[arg(long = "patch", value_name = "FILE", conflicts_with = "no_patch")]
+        patch: Option<PathBuf>,
+        /// Ignore le patch IPS/BPS découvert automatiquement.
+        #[arg(long = "no-patch")]
+        no_patch: bool,
+        /// Désassemble en mode natif (E=0) au lieu du mode émulation (reset).
+        #[arg(long = "native")]
+        native: bool,
+        /// Mode natif avec accumulateur/mémoire 16 bits (M=16).
+        #[arg(long = "m16")]
+        m16: bool,
+        /// Mode natif avec index X/Y 16 bits (X=16).
+        #[arg(long = "x16")]
+        x16: bool,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -271,6 +315,9 @@ fn main() -> ExitCode {
             cheat_file,
             replay_save,
             replay_load,
+            breakpoints,
+            disasm_break,
+            sym,
         } => {
             if headless && shader.is_some() {
                 eprintln!("sfcrecomp: --shader ignoré en mode headless");
@@ -288,6 +335,27 @@ fn main() -> ExitCode {
                     eprintln!("sfcrecomp: {msg}");
                     return ExitCode::from(1);
                 }
+            };
+            let breakpoint_addrs = match parse_breakpoints(&breakpoints) {
+                Ok(v) => v,
+                Err(msg) => {
+                    eprintln!("sfcrecomp: {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            if disasm_break.is_some() && breakpoint_addrs.is_empty() {
+                eprintln!("sfcrecomp: --disasm-break nécessite au moins un --break");
+                return ExitCode::from(1);
+            }
+            let symbols = match sym.as_deref() {
+                Some(path) => match load_symbol_map(path) {
+                    Ok(map) => Some(map),
+                    Err(msg) => {
+                        eprintln!("sfcrecomp: {msg}");
+                        return ExitCode::from(1);
+                    }
+                },
+                None => None,
             };
             let result = if headless {
                 run_headless(
@@ -312,6 +380,9 @@ fn main() -> ExitCode {
                     cheat_source.as_deref(),
                     replay_save.as_deref(),
                     replay_load.as_deref(),
+                    &breakpoint_addrs,
+                    disasm_break,
+                    symbols.as_ref(),
                 )
             } else if hash_frames
                 || dump_frame.is_some()
@@ -321,9 +392,12 @@ fn main() -> ExitCode {
                 || input_text.is_some()
                 || replay_save.is_some()
                 || replay_load.is_some()
+                || !breakpoint_addrs.is_empty()
+                || disasm_break.is_some()
+                || symbols.is_some()
             {
                 Err(
-                    "--hash-frames, --dump-frame, --dump-audio, --trace-ppu, --dump-frames, --input/--input-file et --replay-save/--replay-load nécessitent --headless"
+                    "--hash-frames, --dump-frame, --dump-audio, --trace-ppu, --dump-frames, --input/--input-file, --replay-save/--replay-load, --break, --disasm-break et --sym nécessitent --headless"
                         .to_string(),
                 )
             } else {
@@ -351,6 +425,33 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Disasm {
+            rom,
+            pc,
+            count,
+            sym,
+            patch,
+            no_patch,
+            native,
+            m16,
+            x16,
+        } => match run_disasm(
+            &rom,
+            pc.as_deref(),
+            count,
+            sym.as_deref(),
+            patch.as_deref(),
+            no_patch,
+            native,
+            m16,
+            x16,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("sfcrecomp: {msg}");
+                ExitCode::from(1)
+            }
+        },
         Command::Recompile {
             rom,
             output,
@@ -492,6 +593,234 @@ fn main() -> ExitCode {
             "M1",
             &format!("filter={}", filter.as_deref().unwrap_or("<aucun>")),
         ),
+    }
+}
+
+/// Analyse une adresse CPU 24 bits (`008000`, `00:8000`, `$00:8000`,
+/// `0x008000`).
+fn parse_addr24(text: &str) -> Result<u32, String> {
+    let raw = text.trim();
+    if raw.is_empty() {
+        return Err(
+            "adresse 24 bits vide (formats : 008000, 00:8000, $00:8000, 0x008000)".to_string(),
+        );
+    }
+    let s = raw
+        .strip_prefix('$')
+        .or_else(|| raw.strip_prefix("0x"))
+        .or_else(|| raw.strip_prefix("0X"))
+        .unwrap_or(raw);
+    if let Some((bank_s, addr_s)) = s.split_once(':') {
+        if bank_s.is_empty()
+            || bank_s.len() > 2
+            || addr_s.is_empty()
+            || addr_s.len() > 4
+            || addr_s.contains(':')
+            || !bank_s.chars().all(|c| c.is_ascii_hexdigit())
+            || !addr_s.chars().all(|c| c.is_ascii_hexdigit())
+        {
+            return Err(format!(
+                "adresse 24 bits invalide `{text}` (formats : 008000, 00:8000, $00:8000, 0x008000)"
+            ));
+        }
+        let bank =
+            u8::from_str_radix(bank_s, 16).map_err(|_| format!("banque invalide dans `{text}`"))?;
+        let addr = u16::from_str_radix(addr_s, 16)
+            .map_err(|_| format!("adresse invalide dans `{text}`"))?;
+        return Ok(((bank as u32) << 16) | addr as u32);
+    }
+    if s.is_empty() || s.len() > 6 || !s.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!(
+            "adresse 24 bits invalide `{text}` (formats : 008000, 00:8000, $00:8000, 0x008000)"
+        ));
+    }
+    u32::from_str_radix(s, 16).map_err(|_| format!("adresse 24 bits invalide `{text}`"))
+}
+
+fn parse_breakpoints(specs: &[String]) -> Result<BTreeSet<u32>, String> {
+    let mut out = BTreeSet::new();
+    for spec in specs {
+        for part in spec.split(',') {
+            let addr = parse_addr24(part).map_err(|e| format!("--break : {e}"))?;
+            out.insert(addr);
+        }
+    }
+    Ok(out)
+}
+
+fn load_symbol_map(path: &std::path::Path) -> Result<SymbolMap, String> {
+    let table = sfcrecomp_recomp::SymbolTable::load(path)?;
+    let mut map = BTreeMap::new();
+    for sym in table.symbols {
+        map.entry(sym.pc24()).or_insert(sym.name);
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_disasm(
+    rom: &std::path::Path,
+    pc: Option<&str>,
+    count: usize,
+    sym: Option<&std::path::Path>,
+    patch: Option<&std::path::Path>,
+    no_patch: bool,
+    native: bool,
+    m16: bool,
+    x16: bool,
+) -> Result<(), String> {
+    if count == 0 {
+        return Err("--count doit être > 0".to_string());
+    }
+    let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
+    println!("ROM : {}", rom.display());
+    if let Some(info) = &patch_info {
+        println!("Patch : {} ({}) appliqué", info.path.display(), info.format);
+    }
+    println!("Mapping : {}", cart.mapping);
+    let symbols = match sym {
+        Some(path) => Some(load_symbol_map(path)?),
+        None => None,
+    };
+    let (start, from_reset) = match pc {
+        Some(text) => (parse_addr24(text)?, false),
+        None => (u32::from(cart.reset_vector()), true),
+    };
+    let bank = (start >> 16) as u8;
+    let addr = start as u16;
+    if cart.rom_offset(bank, addr).is_none() {
+        return Err(format!(
+            "adresse PC invalide ou non mappée dans la ROM : {bank:02X}:{addr:04X}"
+        ));
+    }
+    let mode = if native || m16 || x16 {
+        DisasmMode::native(m16, x16)
+    } else {
+        DisasmMode::emulation()
+    };
+    println!("Mode : {}", mode.label());
+    println!(
+        "PC : {bank:02X}:{addr:04X}{}",
+        if from_reset { " (vecteur reset)" } else { "" }
+    );
+    let mut read = |a: u32| -> Option<u8> {
+        cart.rom_offset((a >> 16) as u8, a as u16)
+            .and_then(|offset| cart.rom.get(offset).copied())
+    };
+    let lines = disasm::disassemble(mode, start, count, &mut read);
+    for line in &lines {
+        println!("{}", disasm::render_instruction(line, symbols.as_ref()));
+    }
+    Ok(())
+}
+
+fn disassemble_around(snes: &Snes, pc24: u32, count: usize) -> Vec<DisasmInstruction> {
+    if count == 0 {
+        return Vec::new();
+    }
+    let mode = DisasmMode::from_cpu_state(&snes.cpu.state);
+    let cart = &snes.bus.cart;
+    let mut read = |a: u32| -> Option<u8> {
+        cart.rom_offset((a >> 16) as u8, a as u16)
+            .and_then(|offset| cart.rom.get(offset).copied())
+    };
+    let bank = pc24 >> 16;
+    let before_wanted = count / 2;
+    let mut start = pc24;
+    let mut before_found = 0usize;
+    if before_wanted > 0 {
+        let max_back = before_wanted.saturating_mul(4).saturating_add(3).min(256);
+        let mut best: Option<(usize, u32)> = None;
+        for back in 1..=max_back {
+            let pc16 = (pc24 as u16).wrapping_sub(back as u16);
+            let cand = (bank << 16) | u32::from(pc16);
+            let mut cur = cand;
+            let mut k = 0usize;
+            let mut aligned = false;
+            while k < before_wanted {
+                let inst = disasm::decode_instruction(mode, cur, &mut read);
+                if !inst.valid {
+                    break;
+                }
+                let consumed = inst.bytes.len() as u32;
+                let next = (cur + consumed) & 0x00FF_FFFF;
+                k += 1;
+                if next == pc24 {
+                    aligned = true;
+                    break;
+                }
+                cur = next;
+            }
+            if aligned && best.is_none_or(|(bk, _)| k > bk) {
+                best = Some((k, cand));
+            }
+        }
+        if let Some((k, cand)) = best {
+            before_found = k;
+            start = cand;
+        }
+    }
+    let total = count.max(1 + before_found);
+    disasm::disassemble(mode, start, total, &mut read)
+}
+
+fn print_breakpoint_report(
+    snes: &Snes,
+    hit: u32,
+    instructions_executed: u64,
+    disasm_break: Option<usize>,
+    symbols: Option<&SymbolMap>,
+) {
+    let st = snes.cpu.state;
+    let mode = DisasmMode::from_cpu_state(&st);
+    let bank = hit >> 16;
+    let pc = hit as u16;
+    println!("Breakpoint atteint (point d'arrêt avant exécution) : {bank:02X}:{pc:04X}");
+    println!("Instructions exécutées : {instructions_executed}");
+    println!("Frame : {}", snes.frames());
+    println!(
+        "CPU : PC={:02X}:{:04X} PC24={:06X} A={:04X} X={:04X} Y={:04X} S={:04X} P={:02X} D={:04X} DBR={:02X} PBR={:02X} E={} M={} X={}",
+        st.pbr,
+        st.pc,
+        (u32::from(st.pbr) << 16) | u32::from(st.pc),
+        st.a,
+        st.x,
+        st.y,
+        st.s,
+        st.p,
+        st.d,
+        st.dbr,
+        st.pbr,
+        st.e & 1,
+        if mode.emulation || !mode.m16 { 8 } else { 16 },
+        if mode.emulation || !mode.x16 { 8 } else { 16 },
+    );
+    let ppu = &snes.bus.ppu;
+    println!(
+        "PPU : INIDISP={:02X} BGMODE={:02X} TM={:02X} TS={:02X} OBSEL={:02X} SETINI={:02X} COLD={:02X?} CGWSEL={:02X} CGADSUB={:02X} LN={}/{} DOT={}",
+        ppu.inidisp,
+        ppu.bgmode,
+        ppu.tm,
+        ppu.ts,
+        ppu.obsel,
+        ppu.setini,
+        ppu.coldata,
+        ppu.cgwsel,
+        ppu.cgadsub,
+        snes.bus.v_line,
+        match snes.region {
+            sfcrecomp_core::Region::Ntsc => 262,
+            sfcrecomp_core::Region::Pal => 312,
+        },
+        snes.bus.h_dot,
+    );
+    if let Some(n) = disasm_break {
+        if n > 0 {
+            println!("Désassemblage ({n} instruction(s) autour de {bank:02X}:{pc:04X}) :");
+            for line in disassemble_around(snes, hit, n) {
+                println!("{}", disasm::render_instruction(&line, symbols));
+            }
+        }
     }
 }
 
@@ -966,6 +1295,9 @@ fn run_headless(
     cheat_source: Option<&std::path::Path>,
     replay_save: Option<&std::path::Path>,
     replay_load: Option<&std::path::Path>,
+    breakpoints: &BTreeSet<u32>,
+    disasm_break: Option<usize>,
+    symbols: Option<&SymbolMap>,
 ) -> Result<(), String> {
     let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
     println!("ROM : {}", rom.display());
@@ -1028,6 +1360,18 @@ fn run_headless(
     if let Some(dir) = recompiled {
         sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
         println!("Backend : recompilé ({})", dir.display());
+    }
+    // Les breakpoints doivent s'arrêter avant chaque instruction : avec le
+    // backend recompilé (bloc entier par pas), on garde le projet chargé mais
+    // on exécute via l'interpréteur de référence pour un PC24 exact par
+    // instruction, sans modifier les hashes attendus.
+    let breakpoint_backend = if breakpoints.is_empty() {
+        None
+    } else {
+        snes.recompiled.take()
+    };
+    if breakpoint_backend.is_some() {
+        println!("Backend : interpréteur pour les breakpoints (arrêt exact par instruction)");
     }
     let replay_loaded = match replay_load {
         Some(path) => {
@@ -1133,8 +1477,21 @@ fn run_headless(
         recorded_inputs.push((snes.bus.joypad1, snes.bus.joypad2));
     }
     let mut dumped_frames = 0u64;
+    let mut instructions_executed = 0u64;
+    let mut break_hit: Option<u32> = None;
     while snes.bus.frames < target {
+        let cpu_running = snes.cpu.halt == HaltState::Running;
+        if !breakpoints.is_empty() && cpu_running {
+            let pc24 = (u32::from(snes.cpu.state.pbr) << 16) | u32::from(snes.cpu.state.pc);
+            if breakpoints.contains(&pc24) {
+                break_hit = Some(pc24);
+                break;
+            }
+        }
         snes.step();
+        if !breakpoints.is_empty() && cpu_running {
+            instructions_executed = instructions_executed.saturating_add(1);
+        }
         if snes.bus.frames != last_frame {
             last_frame = snes.bus.frames;
             input_index += 1;
@@ -1176,6 +1533,16 @@ fn run_headless(
         if snes.cpu.halt == sfcrecomp_core::cpu::HaltState::Stopped {
             break;
         }
+    }
+    if let Some(hit) = break_hit {
+        if let Some(mut writer) = trace_out.take() {
+            use std::io::Write as _;
+            writer
+                .flush()
+                .map_err(|e| format!("flush trace PPU: {e}"))?;
+        }
+        print_breakpoint_report(&snes, hit, instructions_executed, disasm_break, symbols);
+        return Ok(());
     }
     if let Some(path) = save_state {
         let data = snes.save_state()?;
@@ -1413,10 +1780,16 @@ mod tests {
                 cheat_file,
                 replay_save,
                 replay_load,
+                breakpoints,
+                disasm_break,
+                sym,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(replay_save.is_none());
                 assert!(replay_load.is_none());
+                assert!(breakpoints.is_empty());
+                assert!(disasm_break.is_none());
+                assert!(sym.is_none());
                 assert!(shader.is_none());
                 assert!(input.is_none());
                 assert!(input_file.is_none());
@@ -1755,5 +2128,103 @@ mod tests {
         assert_eq!(u32::from_le_bytes(data[24..28].try_into().unwrap()), 32_040);
         // 4 octets d'en-tête data + 4 échantillons i16 stéréo (16 octets).
         assert_eq!(data.len(), 44 + samples.len() * 2);
+    }
+
+    #[test]
+    fn parses_addr24_formats_and_breakpoints() {
+        assert_eq!(parse_addr24("008000").unwrap(), 0x008000);
+        assert_eq!(parse_addr24("00:8000").unwrap(), 0x008000);
+        assert_eq!(parse_addr24("$00:8000").unwrap(), 0x008000);
+        assert_eq!(parse_addr24("0x008000").unwrap(), 0x008000);
+        assert_eq!(parse_addr24("12:3456").unwrap(), 0x123456);
+        assert_eq!(parse_addr24("8000").unwrap(), 0x008000);
+        for bad in ["", "xyz", "00:80000", "123:4567", "1000000", "00:80:00"] {
+            assert!(parse_addr24(bad).is_err(), "doit rejeter {bad:?}");
+        }
+        let set =
+            parse_breakpoints(&["00:9000,00:8003".to_string(), "0x00A000".to_string()]).unwrap();
+        assert!(set.contains(&0x9000));
+        assert!(set.contains(&0x8003));
+        assert!(set.contains(&0xA000));
+        assert_eq!(set.len(), 3);
+        assert!(parse_breakpoints(&["00:8003,".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parses_disasm_command_and_run_debug_options() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "disasm",
+            "--pc",
+            "00:8000",
+            "--count",
+            "8",
+            "--sym",
+            "game.sym",
+            "--no-patch",
+            "--native",
+            "--m16",
+            "--x16",
+            "rom.sfc",
+        ])
+        .expect("arguments disasm valides");
+        match cli.command {
+            Command::Disasm {
+                rom,
+                pc,
+                count,
+                sym,
+                patch,
+                no_patch,
+                native,
+                m16,
+                x16,
+            } => {
+                assert_eq!(rom, PathBuf::from("rom.sfc"));
+                assert_eq!(pc.as_deref(), Some("00:8000"));
+                assert_eq!(count, 8);
+                assert_eq!(sym, Some(PathBuf::from("game.sym")));
+                assert!(patch.is_none());
+                assert!(no_patch);
+                assert!(native);
+                assert!(m16);
+                assert!(x16);
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "run",
+            "--headless",
+            "--frames",
+            "5",
+            "--break",
+            "00:9000,00:8003",
+            "--break",
+            "00:A000",
+            "--disasm-break",
+            "3",
+            "--sym",
+            "game.sym",
+            "rom.sfc",
+        ])
+        .expect("arguments run debug valides");
+        match cli.command {
+            Command::Run {
+                breakpoints,
+                disasm_break,
+                sym,
+                ..
+            } => {
+                assert_eq!(breakpoints.len(), 3);
+                assert!(breakpoints.contains(&"00:9000".to_string()));
+                assert!(breakpoints.contains(&"00:8003".to_string()));
+                assert!(breakpoints.contains(&"00:A000".to_string()));
+                assert_eq!(disasm_break, Some(3));
+                assert_eq!(sym, Some(PathBuf::from("game.sym")));
+            }
+            other => panic!("sous-commande inattendue : {other:?}"),
+        }
     }
 }

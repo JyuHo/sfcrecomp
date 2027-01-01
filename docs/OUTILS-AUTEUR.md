@@ -1,12 +1,14 @@
-# Outils d'auteur (M5-C1, partiel)
+# Outils d'auteur (M5-C1/M5-D, partiel)
 
-*Capturer, tracer et diagnostiquer une scène sans debugger externe — 2026-12-31.*
+*Capturer, tracer, désassembler et diagnostiquer une scène sans debugger
+externe — 2027-01-01.*
 
-Ce document décrit les outils livrés avec M5-C1 pour préparer un profil
+Ce document décrit les outils livrés avec M5-C1/M5-D pour préparer un profil
 d'overrides (M5-C2, voir [OVERRIDES.md](OVERRIDES.md)) : import de symboles
-WLA-DX, cartographie vers le C généré, trace PPU par frame et captures/diffs
-RGB24. La recherche automatique de variables caméra et les gates de scène
-intégrés restent à faire (voir limites).
+WLA-DX, cartographie vers le C généré, trace PPU par frame, captures/diffs
+RGB24, désassembleur 65816 et breakpoints headless (voir
+[DISASM.md](DISASM.md)). La recherche automatique de variables caméra et les
+gates de scène intégrés restent à faire (voir limites).
 
 ## 1. Symboles WLA-DX `.sym`
 
@@ -176,6 +178,40 @@ par clic) ; `Entrée` enregistre le format canonique
 profil (`w1`, `W48`, `b3`/`B3`, `c0`/`C0`, `s0`, `i1`, `I128`…) sans éditer
 le fichier à la main ; voir [REGLAGES-BSO.md](REGLAGES-BSO.md) pour l'effet
 détaillé de chaque clé. Capture de contrôle : `SFCRECOMP_UI_START=bso`.
+
+## 3 quinquies. Désassembleur 65816 et breakpoints (M5-D)
+
+```sh
+# Désassembler autour du vecteur reset (ou d'un PC24), avec symboles .sym
+sfcrecomp disasm --count 16 --sym jeu.sym --no-patch rom.sfc
+sfcrecomp disasm --pc 00:8003 --count 8 --no-patch rom.sfc
+
+# Modes M/X/E : émulation par défaut (reset), natif explicite
+sfcrecomp disasm --pc 80:8000 --native --m16 --x16 --no-patch rom.sfc
+
+# S'arrêter avant l'instruction à 00:8003 et désassembler autour
+sfcrecomp run --headless --frames 120 --break 00:8003 \
+  --disasm-break 5 --sym jeu.sym --no-patch rom.sfc
+
+# Plusieurs breakpoints (répétition et/ou virgules)
+sfcrecomp run --headless --frames 120 --break 00:8003,01:A2B4 --no-patch rom.sfc
+```
+
+`disasm` lit la ROM mappée via `Cartridge` (LoROM/HiROM, patch IPS/BPS
+optionnel), affiche `BB:AAAA  octets  MNEMONIQUE operande` et annote les
+symboles WLA-DX optionnels (`; Label`, `; -> Cible`). Le format par défaut
+est le mode émulation (E=1, M=8, X=8) car le vecteur reset est chargé ainsi ;
+`--native`, `--m16` et `--x16` couvrent le mode natif et les largeurs
+d'immédiats. Les octets tronqués/illisibles deviennent `.byte $XX`.
+
+Avec `run --headless`, `--break ADDR24` (répétable ou séparé par virgules)
+arrête le CPU **avant l'exécution** de l'instruction au PC24 correspondant,
+affiche le résumé CPU/PPU/frame et le nombre d'instructions exécutées, puis
+sort avec le code 0. `--disasm-break N` affiche N instructions autour du
+point d'arrêt (mode M/X/E courant, symboles via `--sym`) ; les options sont
+réservées à `--headless`. Un breakpoint jamais atteint laisse les hashes et
+le run complet inchangés. Détails, API pure `sfcrecomp_core::disasm`,
+exemples et limites : [DISASM.md](DISASM.md).
 
 ## 4. Workflow conseillé pour un profil widescreen
 
