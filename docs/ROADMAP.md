@@ -79,9 +79,14 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
   non couverte ; **save states v2** (discriminant coprocesseur + état DSP-1,
   v1 refusée explicitement) ; tests cœur/CLI CI (CI verte) — voir
   `docs/DSP1.md`.
-- **En cours / prochain** : finitions UI-4 (HiDPI/icônes/dialogues natifs/
-  macOS) et/ou quirks/perf côté session principale ; côté cœur, prochains
-  coprocesseurs M6 (DSP-2/3/4, CX4/ST010, S-DD1/SPC7110, SuperFX, SA-1).
+- **Performance/profiling livré (2027-01-01)** : sous-commande
+  `sfcrecomp bench` (`--frames/--warmup/--recompiled/--widescreen/--bso/
+  --patch/--json`) : fps, ratio temps réel NTSC/PAL, moyenne/p50/p95/min/max
+  par frame, sortie JSON ; tests CLI `bench_cli` ; docs `PERFORMANCE.md`.
+- **En cours / prochain** : quirks de précision côté cœur (session 2) ;
+  finitions UI-4 (HiDPI/icônes/dialogues natifs/macOS) et optimisations
+  avancées côté session principale ; prochains coprocesseurs M6 (DSP-2/3/4,
+  CX4/ST010, S-DD1/SPC7110, SuperFX, SA-1).
 - **Reste M5** : quirks de précision (open bus, latches, révisions PPU),
   performance/profiling, finitions UI-4 et paquet macOS/SDL3 embarqué.
 
@@ -514,9 +519,10 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > et release sur tag `v*`) — voir [PACKAGING.md](PACKAGING.md). Restent :
 > quirks, performance et finitions UI-4/macOS.
 
-- Quirks de précision : open bus, latches, révisions PPU1/PPU2.
-- Performance : profiling, regroupement de blocs, options de compilation
-  (dont budget du rendu 16:9).
+- Quirks de précision : open bus, latches, révisions PPU1/PPU2 (en cours).
+- Performance : outil de profiling `bench` et métriques livrés ; restent les
+  optimisations avancées (regroupement de blocs, options de compilation) et
+  le budget de rendu 16:9 à documenter au cas par cas.
 - Finitions UI-4 : HiDPI, icônes, boîtes de dialogue natives, paquet macOS et
   SDL3 embarqué (le packaging Linux/Windows et les paquets d'artefacts sont
   livrés).

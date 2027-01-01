@@ -130,6 +130,7 @@ docs/DISASM.md           Désassembleur 65816 et breakpoints headless
 docs/REPLAY.md           Replays déterministes (.replay, CLI, GUI F10/F12)
 docs/CHEATS.md           Codes de triche Game Genie / Pro Action Replay
 docs/PACKAGING.md        Paquets Linux/Windows et workflow de release
+docs/PERFORMANCE.md      Banc d'essai headless (sfcrecomp bench) et métriques
 docs/adr/                Décisions d'architecture (ADR 0001–0005)
 scripts/fetch-test-roms.sh   Télécharge les ROMs de test libres (tests/roms/, ignoré)
 scripts/package-release.sh   Paquet release Linux (binaire + docs + sha256)
@@ -164,6 +165,10 @@ cargo run --release -p sfcrecomp-cli -- run --shader /chemin/crt-royale.glslp ro
 # Codes de triche Game Genie / Pro Action Replay (voir docs/CHEATS.md)
 ./target/release/sfcrecomp run --headless --frames 120 --hash-frames \
   --cheat par:7E001063 rom.sfc
+
+# Banc d'essai headless (fps, ms/frame, ratio temps réel)
+./target/release/sfcrecomp bench --frames 300 rom.sfc
+./target/release/sfcrecomp bench --recompiled build --frames 600 --json rom.sfc
 
 # Paquet de release local (Linux ; Windows : scripts/package-release.ps1)
 ./scripts/package-release.sh    # dist/sfcrecomp-0.1.0-linux-x86_64.tar.gz + .sha256

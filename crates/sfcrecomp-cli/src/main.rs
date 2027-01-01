@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sfcrecomp_core::cartridge::Cartridge;
@@ -166,6 +167,36 @@ enum Command {
         /// Mode natif avec index X/Y 16 bits (X=16).
         #[arg(long = "x16")]
         x16: bool,
+    },
+    /// Mesure les performances headless (fps, ms/frame, ratio temps réel).
+    Bench {
+        /// Chemin de la ROM (.sfc / .smc).
+        rom: PathBuf,
+        /// Nombre de frames mesurées (défaut : 300).
+        #[arg(long, default_value_t = 300)]
+        frames: u32,
+        /// Nombre de frames de chauffe non mesurées (défaut : 30).
+        #[arg(long, default_value_t = 30)]
+        warmup: u32,
+        /// Projet recompilé (`sfcrecomp recompile`) à mesurer au lieu de
+        /// l'interpréteur.
+        #[arg(long)]
+        recompiled: Option<PathBuf>,
+        /// Active l'extension horizontale 16:9 du PPU.
+        #[arg(long)]
+        widescreen: bool,
+        /// Fichier `.bso` (défaut : découverte `<rom>.bso`).
+        #[arg(long)]
+        bso: Option<PathBuf>,
+        /// Patch IPS/BPS à appliquer avant le banc (défaut : découverte).
+        #[arg(long, conflicts_with = "no_patch")]
+        patch: Option<PathBuf>,
+        /// Ignore le patch IPS/BPS découvert automatiquement.
+        #[arg(long)]
+        no_patch: bool,
+        /// Sortie JSON sur une ligne (pour scripts/comparaisons).
+        #[arg(long)]
+        json: bool,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -425,6 +456,33 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Command::Bench {
+            rom,
+            frames,
+            warmup,
+            recompiled,
+            widescreen,
+            bso,
+            patch,
+            no_patch,
+            json,
+        } => match run_benchmark(
+            &rom,
+            frames,
+            warmup,
+            recompiled.as_deref(),
+            widescreen,
+            bso.as_deref(),
+            patch.as_deref(),
+            no_patch,
+            json,
+        ) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(msg) => {
+                eprintln!("sfcrecomp: {msg}");
+                ExitCode::from(1)
+            }
+        },
         Command::Disasm {
             rom,
             pc,
@@ -655,6 +713,151 @@ fn load_symbol_map(path: &std::path::Path) -> Result<SymbolMap, String> {
         map.entry(sym.pc24()).or_insert(sym.name);
     }
     Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_benchmark(
+    rom: &std::path::Path,
+    frames: u32,
+    warmup: u32,
+    recompiled: Option<&std::path::Path>,
+    widescreen: bool,
+    bso: Option<&std::path::Path>,
+    patch: Option<&std::path::Path>,
+    no_patch: bool,
+    json: bool,
+) -> Result<(), String> {
+    if frames == 0 {
+        return Err("--frames doit être >= 1 pour le banc d'essai".to_string());
+    }
+    let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
+    let mut snes = Snes::new(cart, None);
+    let (bso_source, widescreen_config) = resolve_widescreen_config(rom, bso, widescreen);
+    snes.bus.ppu.set_widescreen_config(widescreen_config);
+    if let Some(dir) = recompiled {
+        sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
+    }
+    snes.bus.ppu.set_widescreen(widescreen);
+    snes.reset();
+    let warmup_target = snes.frames() + u64::from(warmup);
+    let mut warmup_guard = 0u64;
+    while snes.frames() < warmup_target {
+        snes.step();
+        warmup_guard += 1;
+        if snes.cpu.halt == sfcrecomp_core::cpu::HaltState::Stopped {
+            break;
+        }
+        if warmup_guard > 200_000_000 {
+            return Err("chauffe du banc interrompue (limite de pas atteinte)".to_string());
+        }
+    }
+    let start_frames = snes.frames();
+    let target = start_frames + u64::from(frames);
+    let mut last_frame = snes.frames();
+    let mut frame_t0 = Instant::now();
+    let wall_t0 = Instant::now();
+    let mut durations_ms: Vec<f64> = Vec::with_capacity(frames as usize);
+    let mut loop_guard = 0u64;
+    while snes.frames() < target {
+        snes.step();
+        loop_guard += 1;
+        if snes.frames() != last_frame {
+            let now = Instant::now();
+            durations_ms.push(now.duration_since(frame_t0).as_secs_f64() * 1000.0);
+            frame_t0 = now;
+            last_frame = snes.frames();
+        }
+        if snes.cpu.halt == sfcrecomp_core::cpu::HaltState::Stopped {
+            break;
+        }
+        if loop_guard > 500_000_000 {
+            return Err("mesure du banc interrompue (limite de pas atteinte)".to_string());
+        }
+    }
+    let elapsed = wall_t0.elapsed().as_secs_f64().max(1e-9);
+    let measured = durations_ms.len();
+    if measured == 0 {
+        return Err("aucune frame exécutée (CPU arrêté avant la mesure ?)".to_string());
+    }
+    let fps = measured as f64 / elapsed;
+    let region = snes.bus.region();
+    let (frame_period, region_label) = match region {
+        sfcrecomp_core::Region::Ntsc => (357_366.0 / 21_477_270.0, "NTSC 60.10 Hz"),
+        sfcrecomp_core::Region::Pal => (425_566.0 / 21_281_370.0, "PAL 50.01 Hz"),
+    };
+    let realtime_ratio = fps * frame_period;
+    let avg_ms = elapsed * 1000.0 / measured as f64;
+    let mut sorted = durations_ms.clone();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let percentile = |p: f64| -> f64 {
+        let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    };
+    let p50 = percentile(0.5);
+    let p95 = percentile(0.95);
+    let (min_ms, max_ms) = (sorted[0], sorted[sorted.len() - 1]);
+    let backend_json = if recompiled.is_some() {
+        "recompiled"
+    } else {
+        "interpreter"
+    };
+    if json {
+        let escape = |s: &str| -> String {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\n', " ")
+        };
+        println!(
+            "{{\"rom\":\"{}\",\"backend\":\"{}\",\"widescreen\":{},\"region\":\"{}\",\"frames\":{},\"warmup\":{},\"elapsed_s\":{:.6},\"fps\":{:.3},\"realtime_ratio\":{:.4},\"ms_per_frame\":{:.4},\"ms_p50\":{:.4},\"ms_p95\":{:.4},\"ms_min\":{:.4},\"ms_max\":{:.4}}}",
+            escape(&rom.display().to_string()),
+            backend_json,
+            widescreen,
+            match region {
+                sfcrecomp_core::Region::Ntsc => "ntsc",
+                sfcrecomp_core::Region::Pal => "pal",
+            },
+            measured,
+            warmup,
+            elapsed,
+            fps,
+            realtime_ratio,
+            avg_ms,
+            p50,
+            p95,
+            min_ms,
+            max_ms
+        );
+        return Ok(());
+    }
+    println!("Banc d'essai : {}", rom.display());
+    if let Some(info) = &patch_info {
+        println!("Patch : {} ({})", info.path.display(), info.format);
+    }
+    if let Some(source) = &bso_source {
+        println!("Profil BSO : {}", source.display());
+    }
+    println!(
+        "Backend : {}",
+        match recompiled {
+            Some(dir) => format!("recompilé ({})", dir.display()),
+            None => "interpréteur".to_string(),
+        }
+    );
+    println!(
+        "Widescreen : {} | région : {}",
+        if widescreen { "oui" } else { "non" },
+        region_label
+    );
+    println!("Frames mesurées : {measured} (chauffe {warmup})");
+    println!("Temps total : {elapsed:.3} s");
+    println!(
+        "Débit : {fps:.2} fps — {:.2}× temps réel ({region_label})",
+        realtime_ratio
+    );
+    println!(
+        "Par frame : moyenne {avg_ms:.3} ms | p50 {p50:.3} | p95 {p95:.3} | min {min_ms:.3} | max {max_ms:.3}"
+    );
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2148,6 +2351,48 @@ mod tests {
         assert!(set.contains(&0xA000));
         assert_eq!(set.len(), 3);
         assert!(parse_breakpoints(&["00:8003,".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parses_bench_command() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "bench",
+            "--frames",
+            "60",
+            "--warmup",
+            "5",
+            "--recompiled",
+            "out",
+            "--widescreen",
+            "--json",
+            "rom.sfc",
+        ])
+        .expect("arguments bench valides");
+        match cli.command {
+            Command::Bench {
+                rom,
+                frames,
+                warmup,
+                recompiled,
+                widescreen,
+                bso,
+                patch,
+                no_patch,
+                json,
+            } => {
+                assert_eq!(rom, PathBuf::from("rom.sfc"));
+                assert_eq!(frames, 60);
+                assert_eq!(warmup, 5);
+                assert_eq!(recompiled, Some(PathBuf::from("out")));
+                assert!(widescreen);
+                assert!(bso.is_none());
+                assert!(patch.is_none());
+                assert!(!no_patch);
+                assert!(json);
+            }
+            _ => panic!("sous-commande Bench attendue"),
+        }
     }
 
     #[test]
