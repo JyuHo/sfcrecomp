@@ -572,6 +572,10 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   fichier découvert), relecture/round-trip `parse_bso`, test unitaire
   `bso_editor_cycles_and_saves_canonical_file` et capture de contrôle
   `SFCRECOMP_UI_START=bso` ; docs UI/OUTILS/README mises à jour.
+- **UI — journal de recompilation persistant (2027-01-01)** : `recompile.log`
+  écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
+  (succès/échec/annulation), test unitaire
+  `recompile_log_is_persisted_in_project_dir`.
 - **UI — shader GLSL et lancement C11 (2027-01-01)** : sélecteur `Shader
   GLSL` dans l'overlay F1 (onglet Vidéo, découverte récursive triée des
   `.glslp` sous `<config>/shaders/`, plafond 64, chargement à chaud,

@@ -106,7 +106,10 @@ Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
 - **Télémétrie** : blocs C11 traduits, instructions C11, temps écoulé réel
   (mis à jour pendant la compilation), optimisations `C11 -O2` / `ABI v3`.
 - **Logs** : bouton `Voir les logs` / `Masquer les logs` (journal des étapes,
-  erreurs et résultat).
+  erreurs et résultat), également persisté dans
+  `<config>/recompiled/<nom_rom>-<hash>/recompile.log` à la fin de chaque
+  tentative (succès, échec ou annulation) ; le chemin est rappelé en fin de
+  journal.
 - **Annulation coopérative** : `Annuler`, `X` ou `Échap` positionne un drapeau
   `AtomicBool` ; le callback interrompt la compilation entre fichiers/étapes
   et renvoie « recompilation annulée ». Après succès, boutons `Fermer` /

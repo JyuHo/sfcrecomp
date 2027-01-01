@@ -521,6 +521,14 @@ fn has_compiled_project(rom: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Écrit le journal de recompilation dans `<projet>/recompile.log`.
+fn write_recompile_log(out_dir: &Path, logs: &[String]) -> std::io::Result<PathBuf> {
+    fs::create_dir_all(out_dir)?;
+    let path = out_dir.join("recompile.log");
+    fs::write(&path, format!("{}\n", logs.join("\n")))?;
+    Ok(path)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LibView {
     Library,
@@ -2094,6 +2102,12 @@ impl Frontend {
                                 cancel_done = true;
                             } else {
                                 status_update = Some((format!("Échec recompilation : {e}"), true));
+                            }
+                        }
+                        if let Some(out_dir) = compiled_project_dir(&job.rom) {
+                            match write_recompile_log(&out_dir, &job.logs) {
+                                Ok(path) => job.logs.push(format!("Journal : {}", path.display())),
+                                Err(e) => job.logs.push(format!("Journal non écrit : {e}")),
                             }
                         }
                         job.finished = Some(res);
@@ -5682,6 +5696,26 @@ mod tests {
         assert_eq!(text.trim(), cfg.to_bso_string());
         assert_eq!(parse_bso(&text).config, cfg);
         assert_eq!(bso_editor_path(&rom), path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recompile_log_is_persisted_in_project_dir() {
+        let dir =
+            std::env::temp_dir().join(format!("sfcrecomp_recompile_log_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let logs = vec![
+            "Analyse CFG 65816".to_string(),
+            "Génération C11 par banque".to_string(),
+            "Bibliothèque prête".to_string(),
+        ];
+        let path = write_recompile_log(&dir, &logs).expect("journal");
+        assert_eq!(path, dir.join("recompile.log"));
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "Analyse CFG 65816\nGénération C11 par banque\nBibliothèque prête\n"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }
