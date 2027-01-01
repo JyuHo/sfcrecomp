@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::cartridge::{Cartridge, Mapping};
 use sfcrecomp_core::cpu::{AddrMode, Op, decode};
 
 use crate::overrides::SceneGate;
@@ -235,9 +235,10 @@ fn all_modes() -> Vec<Mode> {
 }
 
 /// Scan prudent d'une table de sauts `JMP/JSR (abs,X)` : entrées 16 bits
-/// dans la banque courante. On s'arrête dès qu'une entrée pointe hors de la
-/// zone de code proche (les tables sont souvent suivies d'autres données) et
-/// le nombre de nœuds découverts est plafonné pour éviter toute explosion.
+/// dans la banque courante. Les cases vides `$FFFF` sont sautées (tables
+/// indexées par kind), on s'arrête dès qu'une entrée pointe hors de la zone
+/// de code proche ou hors ROM sans repli miroir, et le nombre d'entrées est
+/// plafonné par `max_entries` pour éviter toute explosion.
 fn scan_jump_table(
     cart: &Cartridge,
     pbr: u8,
@@ -245,25 +246,63 @@ fn scan_jump_table(
     base: u16,
     mode: Mode,
     max_entries: usize,
+    enhanced: bool,
 ) -> Vec<(u32, Mode)> {
     const MAX_DELTA: u16 = 0x1000;
     let mut out = Vec::new();
     let mut seen = BTreeSet::new();
     let mut prev = caller;
+    if !enhanced {
+        // Comportement historique (conservé pour la découverte legacy et la
+        // stabilité des fichiers/ancres d'overrides) : arrêt sur la première
+        // entrée hors zone, sans saut des cases $FFFF ni filtre miroir.
+        for i in 0..max_entries {
+            let addr = ((pbr as u32) << 16) | (base.wrapping_add((i * 2) as u16) as u32);
+            let Some(lo) = rom_byte(cart, addr) else {
+                break;
+            };
+            let Some(hi) = rom_byte(cart, addr + 1) else {
+                break;
+            };
+            let target_pc = (lo as u16) | ((hi as u16) << 8);
+            if target_pc.abs_diff(prev) > MAX_DELTA {
+                break;
+            }
+            let target = ((pbr as u32) << 16) | target_pc as u32;
+            if rom_byte(cart, target).is_none() {
+                break;
+            }
+            prev = target_pc;
+            if seen.insert(target) {
+                out.push((target, mode));
+            }
+        }
+        return out;
+    }
     for i in 0..max_entries {
-        let addr = ((pbr as u32) << 16) | (base.wrapping_add((i * 2) as u16) as u32);
-        let Some(lo) = rom_byte(cart, addr) else {
+        let off = (i * 2) as u32;
+        if u32::from(base) + off + 1 > 0xFFFF {
+            break;
+        }
+        let addr = ((pbr as u32) << 16) | (base as u32 + off);
+        let Some(lo) = rom_byte_direct(cart, addr) else {
             break;
         };
-        let Some(hi) = rom_byte(cart, addr + 1) else {
+        let Some(hi) = rom_byte_direct(cart, addr + 1) else {
             break;
         };
         let target_pc = (lo as u16) | ((hi as u16) << 8);
+        // Les tables indexées par kind contiennent des cases vides $FFFF
+        // avant les entrées remplies : on les saute au lieu d'arrêter le
+        // scan, tout en gardant la borne d'entrées et l'écart maximal.
+        if target_pc == 0xFFFF {
+            continue;
+        }
         if target_pc.abs_diff(prev) > MAX_DELTA {
             break;
         }
         let target = ((pbr as u32) << 16) | target_pc as u32;
-        if rom_byte(cart, target).is_none() {
+        if rom_byte_direct(cart, target).is_none() {
             break;
         }
         prev = target_pc;
@@ -274,11 +313,139 @@ fn scan_jump_table(
     out
 }
 
+/// Lecture ROM sans repli miroir : rejette les banques hors de la taille
+/// réelle de la cartouche (évite de valider des pointeurs aléatoires par le
+/// miroir LoROM/HiROM).
+fn rom_byte_direct(cart: &Cartridge, addr24: u32) -> Option<u8> {
+    let bank = (addr24 >> 16) as u8;
+    let off = (addr24 & 0xFFFF) as u16;
+    if bank == 0x7E || bank == 0x7F {
+        return None;
+    }
+    let raw: u32 = match cart.mapping {
+        Mapping::LoRom => {
+            let direct = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+            if direct && off < 0x8000 {
+                return None;
+            }
+            (((bank & 0x7F) as u32) << 15) | (off as u32 & 0x7FFF)
+        }
+        Mapping::HiRom => {
+            let direct = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+            if direct && off < 0x8000 {
+                return None;
+            }
+            (((bank & 0x3F) as u32) << 16) | off as u32
+        }
+        Mapping::ExLoRom => {
+            if off < 0x8000 || !(bank <= 0x7D || bank >= 0x80) {
+                return None;
+            }
+            let base = (((bank & 0x7F) as u32) << 15) | (off as u32 & 0x7FFF);
+            if bank < 0x80 { 0x40_0000 + base } else { base }
+        }
+        Mapping::ExHiRom => {
+            let upper = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
+            if upper && off < 0x8000 {
+                return None;
+            }
+            let base = (((bank & 0x3F) as u32) << 16) | off as u32;
+            let second = (0x40..=0x7D).contains(&bank) || bank <= 0x3F;
+            if second { 0x40_0000 + base } else { base }
+        }
+    };
+    cart.rom.get(raw as usize).copied()
+}
+
+/// Un appel `JSL` peut être suivi d'arguments inline (motif TaskCreate/
+/// TaskExec) si la routine appelée lit son adresse de retour sur la pile via
+/// `TSC`+`TCD`. On ne tente l'extraction inline que pour ces routines.
+fn looks_like_inline_args_callee(cart: &Cartridge, target: u32) -> bool {
+    let bank = target >> 16;
+    let pc = target & 0xFFFF;
+    let mut prev: Option<u8> = None;
+    for i in 0..12u32 {
+        if pc + i > 0xFFFF {
+            break;
+        }
+        let Some(b) = rom_byte_direct(cart, (bank << 16) | (pc + i)) else {
+            break;
+        };
+        if prev == Some(0x3B) && b == 0x5B {
+            // TSC ; TCD : la pile devient le direct page pour lire les
+            // arguments inline sur l'adresse de retour.
+            return true;
+        }
+        prev = Some(b);
+    }
+    false
+}
+
+/// Extrait les cibles potentielles d'un appel `JSL` suivi de données inline :
+/// `dl cible` (3 octets) ou `db params` + `dl cible` (5 octets). Chaque cible
+/// et l'adresse de reprise doivent être des octets ROM directs valides et
+/// décoder une instruction supportée ; au plus un candidat (le plus court en
+/// cas d'égalité) est retenu pour rester borné et éviter les faux positifs.
+fn scan_inline_jsl(
+    cart: &Cartridge,
+    pbr: u8,
+    next_pc: u16,
+    mode: Mode,
+    callee: u32,
+) -> Vec<(u32, Mode)> {
+    if !looks_like_inline_args_callee(cart, callee) {
+        return Vec::new();
+    }
+    let mut chosen: Option<(u32, u32)> = None;
+    for (args_len, ptr_off) in [(3u16, 0u16), (5u16, 2u16)] {
+        let Some(ptr_start) = next_pc.checked_add(ptr_off) else {
+            continue;
+        };
+        let Some(resume_pc) = next_pc.checked_add(args_len) else {
+            continue;
+        };
+        if ptr_start.checked_add(2).is_none() {
+            continue;
+        }
+        let mut bytes = [0u8; 3];
+        let mut ok = true;
+        for (i, b) in bytes.iter_mut().enumerate() {
+            match rom_byte_direct(cart, ((pbr as u32) << 16) | (ptr_start + i as u16) as u32) {
+                Some(v) => *b = v,
+                None => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let target_pc = (bytes[0] as u16) | ((bytes[1] as u16) << 8);
+        let target = ((bytes[2] as u32) << 16) | target_pc as u32;
+        let resume = ((pbr as u32) << 16) | resume_pc as u32;
+        if rom_byte_direct(cart, target).is_none()
+            || rom_byte_direct(cart, resume).is_none()
+            || analyze_instr(cart, target, mode, &[], false).is_none()
+            || analyze_instr(cart, resume, mode, &[], false).is_none()
+        {
+            continue;
+        }
+        chosen = Some((target, resume));
+        break;
+    }
+    match chosen {
+        Some((target, resume)) => vec![(target, mode), (resume, mode)],
+        None => Vec::new(),
+    }
+}
+
 fn analyze_instr(
     cart: &Cartridge,
     pc24: u32,
     mode_state: Mode,
     p_stack: &[Option<Mode>],
+    enhanced: bool,
 ) -> Option<Instr> {
     let pbr = (pc24 >> 16) as u8;
     let pc = (pc24 & 0xFFFF) as u16;
@@ -385,7 +552,9 @@ fn analyze_instr(
                 successors.push((((pbr as u32) << 16) | target_pc as u32, mode_state));
             } else if opcode == 0x7C {
                 let base = u16::from_le_bytes([bytes[1], bytes[2]]);
-                successors.extend(scan_jump_table(cart, pbr, pc, base, mode_state, 64));
+                successors.extend(scan_jump_table(
+                    cart, pbr, pc, base, mode_state, 64, enhanced,
+                ));
             } else if opcode == 0x6C {
                 let ptr = u16::from_le_bytes([bytes[1], bytes[2]]);
                 if let (Some(lo), Some(hi)) =
@@ -426,11 +595,17 @@ fn analyze_instr(
             let bank = bytes[3];
             successors.push((((bank as u32) << 16) | target_pc as u32, mode_state));
             successors.push((next_addr(4), mode_state));
+            if enhanced {
+                let callee = ((bank as u32) << 16) | target_pc as u32;
+                successors.extend(scan_inline_jsl(cart, pbr, next_pc(4), mode_state, callee));
+            }
         }
         Op::JsrIndX => {
             control = true;
             let base = u16::from_le_bytes([bytes[1], bytes[2]]);
-            successors.extend(scan_jump_table(cart, pbr, pc, base, mode_state, 64));
+            successors.extend(scan_jump_table(
+                cart, pbr, pc, base, mode_state, 64, enhanced,
+            ));
             successors.push((next_addr(3), mode_state));
         }
         Op::Rts | Op::Rtl => {
@@ -663,7 +838,7 @@ type NodeKey = (u32, Mode);
 type Nodes = HashMap<NodeKey, Instr>;
 type Leaders = BTreeSet<NodeKey>;
 
-fn discover(cart: &Cartridge) -> (Nodes, Leaders) {
+fn discover_with(cart: &Cartridge, enhanced: bool) -> (Nodes, Leaders) {
     let mut nodes: Nodes = HashMap::new();
     let mut leaders: Leaders = BTreeSet::new();
     let mut queue: VecDeque<(u32, Mode, Vec<Option<Mode>>)> = VecDeque::new();
@@ -682,7 +857,7 @@ fn discover(cart: &Cartridge) -> (Nodes, Leaders) {
         if nodes.len() >= MAX_NODES {
             break;
         }
-        let Some(info) = analyze_instr(cart, addr, m, &p_stack) else {
+        let Some(info) = analyze_instr(cart, addr, m, &p_stack, enhanced) else {
             continue;
         };
         let succs = info.successors.clone();
@@ -954,8 +1129,21 @@ pub fn generate_c(
     out_dir: &Path,
     library_name: &str,
 ) -> Result<Manifest, String> {
-    let (nodes, leaders) = discover(cart);
-    let blocks = build_blocks(&nodes, &leaders);
+    // Découverte legacy d'abord : ses blocs gardent exactement leur ordre et
+    // leur fichier `bank_XX_N.c` d'origine (ancres d'overrides stables). Les
+    // blocs supplémentaires issus de la découverte étendue sont ajoutés
+    // après, sans renuméroter les fichiers existants.
+    let (legacy_nodes, legacy_leaders) = discover_with(cart, false);
+    let legacy_blocks = build_blocks(&legacy_nodes, &legacy_leaders);
+    let legacy_keys: BTreeSet<(u32, Mode)> = legacy_blocks.iter().map(|b| b.key).collect();
+    let (nodes, leaders) = discover_with(cart, true);
+    let enhanced_blocks = build_blocks(&nodes, &leaders);
+    let mut blocks = legacy_blocks;
+    for block in enhanced_blocks {
+        if !legacy_keys.contains(&block.key) {
+            blocks.push(block);
+        }
+    }
     std::fs::create_dir_all(out_dir).map_err(|e| format!("création {}: {e}", out_dir.display()))?;
     let abi_h = include_str!("../assets/sfc_abi.h");
     let helpers_h = include_str!("../assets/sfc_cpu_helpers.h");
@@ -1147,4 +1335,208 @@ pub fn generate_c(
         .map_err(|e| format!("écriture manifest.json: {e}"))?;
     let _ = compiled_files;
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn synth_cart() -> Cartridge {
+        let mut rom = vec![0u8; 0x8000];
+        let h = &mut rom[0x7FC0..0x8000];
+        h[..8].copy_from_slice(b"CG TEST!");
+        h[0x15] = 0x20; // LoROM
+        h[0x17] = 0x05;
+        h[0x19] = 0x01;
+        h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        Cartridge::from_bytes(rom).expect("cartouche synthétique valide")
+    }
+
+    fn write(cart: &mut Cartridge, bank: u8, pc: u16, bytes: &[u8]) {
+        let off = (((bank & 0x7F) as usize) << 15) | (pc as usize & 0x7FFF);
+        cart.rom[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn write16(cart: &mut Cartridge, bank: u8, pc: u16, val: u16) {
+        write(cart, bank, pc, &val.to_le_bytes());
+    }
+
+    #[test]
+    fn rom_byte_direct_rejects_mirror_wrap() {
+        let cart = synth_cart();
+        assert!(rom_byte_direct(&cart, 0x009000).is_some());
+        assert!(rom_byte_direct(&cart, 0x809000).is_some());
+        assert!(rom_byte_direct(&cart, 0x449000).is_none());
+        assert!(rom_byte_direct(&cart, 0xC09000).is_none());
+        assert!(rom_byte_direct(&cart, 0x7E9000).is_none());
+    }
+
+    #[test]
+    fn inline_jsl_requires_signature_and_bounds_candidates() {
+        let mut cart = synth_cart();
+        // Routine appelée avec TSC ; TCD puis RTL.
+        write(&mut cart, 0, 0x9000, &[0x3B, 0x5B, 0x6B]);
+        // Entrée de tâche cible et instruction de reprise.
+        write(&mut cart, 0, 0x9100, &[0xEA, 0x60]);
+        write(&mut cart, 0, 0x8010, &[0x60]);
+        assert!(looks_like_inline_args_callee(&cart, 0x009000));
+
+        let mode = Mode {
+            e: false,
+            m16: false,
+            x16: false,
+        };
+        // Appel JSL + 5 octets inline (params puis dl cible) -> reprise 5 octets plus loin.
+        let mut caller = synth_cart();
+        write(&mut caller, 0, 0x9000, &[0x3B, 0x5B, 0x6B]);
+        write(&mut caller, 0, 0x9100, &[0xEA, 0x60]);
+        write(&mut caller, 0, 0x8010, &[0x60]);
+        // next_pc = 0x8004 : [params 18,04][cible 00 91 80][reprise 60]
+        write(
+            &mut caller,
+            0,
+            0x8004,
+            &[0x18, 0x04, 0x00, 0x91, 0x80, 0x60],
+        );
+        let out = scan_inline_jsl(&caller, 0, 0x8004, mode, 0x009000);
+        assert_eq!(out, vec![(0x809100, mode), (0x008009, mode)]);
+
+        // 3 octets inline (dl cible seulement) -> reprise 3 octets plus loin.
+        write(&mut caller, 0, 0x8004, &[0x00, 0x91, 0x80, 0x60]);
+        let out = scan_inline_jsl(&caller, 0, 0x8004, mode, 0x009000);
+        assert_eq!(out, vec![(0x809100, mode), (0x008007, mode)]);
+
+        // Signature absente : aucun candidat même avec des octets qui ressemblent à un pointeur.
+        let mut no_sig = synth_cart();
+        write(&mut no_sig, 0, 0x9000, &[0x3B, 0xEA, 0x5B, 0x6B]);
+        write(&mut no_sig, 0, 0x9100, &[0x60]);
+        write(&mut no_sig, 0, 0x8004, &[0x00, 0x91, 0x80, 0x60]);
+        assert!(!looks_like_inline_args_callee(&no_sig, 0x009000));
+        assert!(scan_inline_jsl(&no_sig, 0, 0x8004, mode, 0x009000).is_empty());
+
+        // Pointeur vers une banque hors ROM (miroir) : rejeté sans repli.
+        write(
+            &mut caller,
+            0,
+            0x8004,
+            &[0x00, 0x91, 0x44, 0x60, 0x60, 0x60],
+        );
+        assert!(scan_inline_jsl(&caller, 0, 0x8004, mode, 0x009000).is_empty());
+
+        // Cible sur opcode non supporté (BRK) : rejetée.
+        write(&mut caller, 0, 0x9100, &[0x00, 0x60]);
+        write(&mut caller, 0, 0x8004, &[0x00, 0x91, 0x80, 0x60]);
+        assert!(scan_inline_jsl(&caller, 0, 0x8004, mode, 0x009000).is_empty());
+
+        // Deux candidats valides (3 et 5 octets) : seul le plus court est retenu.
+        let mut both = synth_cart();
+        write(&mut both, 0, 0x9000, &[0x3B, 0x5B, 0x6B]);
+        write(&mut both, 0, 0x9100, &[0x60]);
+        write(&mut both, 0, 0xEA80, &[0x60]);
+        // 3 octets : cible 80:9100, reprise 00:8007 (NOP).
+        // 5 octets : cible 80:EA80, reprise 00:8009 (RTS).
+        write(
+            &mut both,
+            0,
+            0x8004,
+            &[0x00, 0x91, 0x80, 0xEA, 0x80, 0x60, 0x60],
+        );
+        assert_eq!(
+            scan_inline_jsl(&both, 0, 0x8004, mode, 0x009000),
+            vec![(0x809100, mode), (0x008007, mode)]
+        );
+
+        // Appel en fin de banque : pas de lecture qui déborde dans la banque
+        // suivante par repli u16, ni de reprise hors banque.
+        let mut edge = synth_cart();
+        write(&mut edge, 0, 0x9000, &[0x3B, 0x5B, 0x6B]);
+        write(&mut edge, 0, 0x9100, &[0x60]);
+        assert!(scan_inline_jsl(&edge, 0, 0xFFFD, mode, 0x009000).is_empty());
+        assert!(scan_inline_jsl(&edge, 0, 0xFFFF, mode, 0x009000).is_empty());
+    }
+
+    #[test]
+    fn inline_jsl_targets_and_resume_are_discovered() {
+        let mut cart = synth_cart();
+        // $8000 : JSL $009000 ; octets inline (5) ; RTS
+        write(
+            &mut cart,
+            0,
+            0x8000,
+            &[0x22, 0x00, 0x90, 0x00, 0x18, 0x04, 0x00, 0x91, 0x80, 0x60],
+        );
+        write(&mut cart, 0, 0x9000, &[0x3B, 0x5B, 0x6B]);
+        write(&mut cart, 0, 0x9100, &[0xEA, 0x60]);
+        let (nodes, leaders) = discover_with(&cart, true);
+        let mode = Mode {
+            e: true,
+            m16: false,
+            x16: false,
+        };
+        assert!(nodes.contains_key(&(0x809100, mode)));
+        assert!(nodes.contains_key(&(0x008009, mode)));
+        assert!(leaders.contains(&(0x809100, mode)));
+        assert!(leaders.contains(&(0x008009, mode)));
+    }
+
+    #[test]
+    fn jump_table_skips_holes_and_stays_bounded() {
+        let mut cart = synth_cart();
+        let mode = Mode {
+            e: false,
+            m16: false,
+            x16: false,
+        };
+        // Table avec cases vides $FFFF : les cibles valides après les trous
+        // doivent être découvertes.
+        write(
+            &mut cart,
+            0,
+            0x8100,
+            &[0xFF, 0xFF, 0x20, 0x80, 0xFF, 0xFF, 0x40, 0x80, 0xFF, 0xFF],
+        );
+        write(&mut cart, 0, 0x8020, &[0x60]);
+        write(&mut cart, 0, 0x8040, &[0x60]);
+        let out = scan_jump_table(&cart, 0, 0x8000, 0x8100, mode, 64, true);
+        assert_eq!(
+            out,
+            vec![(0x008020, mode), (0x008040, mode)],
+            "trous $FFFF sautés"
+        );
+
+        // Borne max_entries : 64 entrées valides, la 65e ne doit pas être lue.
+        let mut big = synth_cart();
+        for i in 0..64u16 {
+            write16(&mut big, 0, 0x8100 + i * 2, 0x9000 + i * 2);
+            write(&mut big, 0, 0x9000 + i * 2, &[0x60]);
+        }
+        // 65e entrée dans la table voisine (doit rester hors borne).
+        write16(&mut big, 0, 0x8100 + 64 * 2, 0x9200);
+        write(&mut big, 0, 0x9200, &[0x60]);
+        let out = scan_jump_table(&big, 0, 0x8000, 0x8100, mode, 64, true);
+        assert_eq!(out.len(), 64);
+        assert!(out.contains(&(0x009000, mode)));
+        assert!(!out.contains(&(0x009200, mode)));
+        let out8 = scan_jump_table(&big, 0, 0x8000, 0x8100, mode, 8, true);
+        assert_eq!(out8.len(), 8);
+
+        // Pointeur hors ROM (miroir) : arrêt propre, pas d'ajout.
+        let mut bad = synth_cart();
+        write16(&mut bad, 0, 0x8100, 0x8020);
+        write16(&mut bad, 0, 0x8102, 0x1234); // LoROM $0000-$7FFF invalide
+        write16(&mut bad, 0, 0x8104, 0x8040);
+        write(&mut bad, 0, 0x8020, &[0x60]);
+        let out = scan_jump_table(&bad, 0, 0x8000, 0x8100, mode, 64, true);
+        assert_eq!(out, vec![(0x008020, mode)]);
+
+        // Écart > MAX_DELTA : arrêt propre.
+        let mut far = synth_cart();
+        write16(&mut far, 0, 0x8100, 0x8020);
+        write16(&mut far, 0, 0x8102, 0xA000); // > 0x1000 de $8020
+        write16(&mut far, 0, 0x8104, 0x8040);
+        write(&mut far, 0, 0x8020, &[0x60]);
+        write(&mut far, 0, 0xA000, &[0x60]);
+        let out = scan_jump_table(&far, 0, 0x8000, 0x8100, mode, 64, true);
+        assert_eq!(out, vec![(0x008020, mode)]);
+    }
 }
