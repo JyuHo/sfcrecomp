@@ -608,6 +608,19 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **Triches Game Genie / Pro Action Replay (2027-01-01)** : module cœur
+  `cheats` (`Cheat::parse`, `CheatSet`, `from_text`, `discover_cheat_file`,
+  `load_cheat_file`, plafond 256, doublons ignorés), hooks bus (Game Genie :
+  substitution exacte des lectures CPU 24 bits sans modifier la ROM ; PAR :
+  écritures au début de chaque trame, après reset et après `load_state`,
+  chiches conservées au reset/chargement car non sérialisées). Tests
+  unitaires : vecteurs de décodage GG (`135C-7B85` → `$6E @ $ED7CA6`,
+  `DF47-E76D`, `00CE-6D69`), PAR, rejets de codes invalides, fichiers et
+  découverte `<rom>.cheats` ; tests bus `game_genie_overrides_cpu_read...` et
+  `par_cheat_writes_at_frame_boundary...` (reset, save/load, miroirs non
+  interceptés) ; tests CLI `cheats_cli` (`--cheat`, `--cheat-file`,
+  auto-découverte, hashes modifiés par PAR, listing GG, code invalide refusé).
+  Détails et limites dans `docs/CHEATS.md`.
 - **UI — sélection manuelle de projet C11 (2027-01-01)** : modale `PROJETS
   RECOMPILES` (`P`) listant `Automatique`, `Interpréteur` et les projets de
   `<config>/recompiled/` (manifeste lu sans dlopen : titre, hash court, blocs,

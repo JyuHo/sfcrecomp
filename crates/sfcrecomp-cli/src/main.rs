@@ -5,6 +5,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::cheats::{CheatSet, discover_cheat_file, load_cheat_file};
 use sfcrecomp_core::hash_db::{RomDatabase, RomIdentity};
 use sfcrecomp_core::rom_patch::{PatchFormat, apply_patch, discover_patch};
 use sfcrecomp_core::widescreen::{WidescreenConfig, WsMode, discover_bso, parse_bso};
@@ -24,6 +25,7 @@ struct Cli {
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 enum Command {
     /// Exécute une ROM avec l'interpréteur (headless ou fenêtre SDL3).
     Run {
@@ -101,6 +103,16 @@ enum Command {
         /// et retours à la ligne acceptés).
         #[arg(long, conflicts_with = "input")]
         input_file: Option<PathBuf>,
+        /// Code de triche Game Genie (`XXXX-XXXX` ou `gg:CODE`) ou Pro Action
+        /// Replay (`AAAAAAVV` ou `par:CODE`) ; répétable, plusieurs codes
+        /// séparés par `,` ou `+`.
+        #[arg(long = "cheat", value_name = "CODE")]
+        cheat: Vec<String>,
+        /// Fichier de codes de triche (`#` commentaires, préfixes `gg:`/`par:`
+        /// acceptés). Par défaut, `<rom>.cheats` est découvert si aucun
+        /// `--cheat` n'est fourni.
+        #[arg(long = "cheat-file", value_name = "FILE")]
+        cheat_file: Option<PathBuf>,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -246,12 +258,21 @@ fn main() -> ExitCode {
             shader,
             input,
             input_file,
+            cheat,
+            cheat_file,
         } => {
             if headless && shader.is_some() {
                 eprintln!("sfcrecomp: --shader ignoré en mode headless");
             }
             let input_text = match load_input_text(input, input_file.as_deref()) {
                 Ok(text) => text,
+                Err(msg) => {
+                    eprintln!("sfcrecomp: {msg}");
+                    return ExitCode::from(1);
+                }
+            };
+            let (cheats, cheat_source) = match resolve_cheats(&rom, &cheat, cheat_file.as_deref()) {
+                Ok(v) => v,
                 Err(msg) => {
                     eprintln!("sfcrecomp: {msg}");
                     return ExitCode::from(1);
@@ -276,6 +297,8 @@ fn main() -> ExitCode {
                     no_patch,
                     load_state.as_deref(),
                     save_state.as_deref(),
+                    &cheats,
+                    cheat_source.as_deref(),
                 )
             } else if hash_frames
                 || dump_frame.is_some()
@@ -301,6 +324,8 @@ fn main() -> ExitCode {
                     load_state.as_deref(),
                     save_state.as_deref(),
                     shader.as_deref(),
+                    &cheats,
+                    cheat_source.as_deref(),
                 )
             };
             match result {
@@ -791,6 +816,27 @@ fn save_sram_file(snes: &mut Snes, rom: &std::path::Path) -> Result<(), String> 
     std::fs::write(&path, snes.sram()).map_err(|e| format!("écriture SRAM {}: {e}", path.display()))
 }
 
+fn resolve_cheats(
+    rom: &std::path::Path,
+    specs: &[String],
+    cheat_file: Option<&std::path::Path>,
+) -> Result<(CheatSet, Option<PathBuf>), String> {
+    let mut set = CheatSet::new();
+    for spec in specs {
+        set.add_spec(spec)?;
+    }
+    let file = match cheat_file {
+        Some(path) => Some(path.to_path_buf()),
+        None if specs.is_empty() => discover_cheat_file(rom),
+        None => None,
+    };
+    if let Some(path) = &file {
+        let extra = load_cheat_file(path)?;
+        set.extend(extra)?;
+    }
+    Ok((set, file))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_gui(
     rom: &std::path::Path,
@@ -804,6 +850,8 @@ fn run_gui(
     load_state: Option<&std::path::Path>,
     save_state: Option<&std::path::Path>,
     shader: Option<&std::path::Path>,
+    cheats: &CheatSet,
+    cheat_source: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
     if let Some(info) = &patch_info {
@@ -822,6 +870,19 @@ fn run_gui(
     let mut snes = Snes::new(cart, None);
     snes.set_port_device(0, devices[0]);
     snes.set_port_device(1, devices[1]);
+    if !cheats.is_empty() {
+        eprintln!(
+            "sfcrecomp: triches actives : {} code(s){}",
+            cheats.len(),
+            cheat_source
+                .map(|p| format!(" ({})", p.display()))
+                .unwrap_or_default()
+        );
+        for cheat in cheats.cheats() {
+            eprintln!("  {cheat}");
+        }
+        snes.bus.cheats = cheats.clone();
+    }
     let (bso_source, widescreen_config) = resolve_widescreen_config(rom, bso, false);
     snes.bus
         .ppu
@@ -886,6 +947,8 @@ fn run_headless(
     no_patch: bool,
     load_state: Option<&std::path::Path>,
     save_state: Option<&std::path::Path>,
+    cheats: &CheatSet,
+    cheat_source: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
     println!("ROM : {}", rom.display());
@@ -920,6 +983,19 @@ fn run_headless(
     let mut snes = Snes::new(cart, None);
     snes.set_port_device(0, InputDevice::from(port1));
     snes.set_port_device(1, InputDevice::from(port2));
+    if !cheats.is_empty() {
+        println!(
+            "Triches : {} code(s){}",
+            cheats.len(),
+            cheat_source
+                .map(|p| format!(" ({})", p.display()))
+                .unwrap_or_default()
+        );
+        for cheat in cheats.cheats() {
+            println!("  {cheat}");
+        }
+        snes.bus.cheats = cheats.clone();
+    }
     let (bso_source, widescreen_config) = resolve_widescreen_config(rom, bso, widescreen);
     snes.bus
         .ppu
@@ -1230,11 +1306,15 @@ mod tests {
                 shader,
                 input,
                 input_file,
+                cheat,
+                cheat_file,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
                 assert!(shader.is_none());
                 assert!(input.is_none());
                 assert!(input_file.is_none());
+                assert!(cheat.is_empty());
+                assert!(cheat_file.is_none());
                 assert!(headless);
                 assert_eq!(frames, Some(60));
                 assert!(!hash_frames);
@@ -1469,6 +1549,32 @@ mod tests {
                 assert_eq!(dirs, vec![PathBuf::from("roms"), PathBuf::from("autres")]);
             }
             other => panic!("sous-commande inattendue : {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_run_cheat_options() {
+        let cli = Cli::try_parse_from([
+            "sfcrecomp",
+            "run",
+            "--cheat",
+            "par:7E001063",
+            "--cheat",
+            "gg:135C-7B85",
+            "rom.sfc",
+        ])
+        .expect("arguments valides");
+        match cli.command {
+            Command::Run {
+                cheat, cheat_file, ..
+            } => {
+                assert_eq!(
+                    cheat,
+                    vec!["par:7E001063".to_string(), "gg:135C-7B85".to_string()]
+                );
+                assert!(cheat_file.is_none());
+            }
+            _ => panic!("sous-commande Run attendue"),
         }
     }
 

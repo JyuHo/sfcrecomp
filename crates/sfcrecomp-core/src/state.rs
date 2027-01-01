@@ -398,6 +398,9 @@ impl Snes {
         // Commit transactionnel : toutes les validations ont réussi.
         self.cpu = cpu;
         self.bus.apply_state(bus_state);
+        // Les codes de triche ne sont pas sérialisés (configuration de
+        // session) : réapplique immédiatement les écritures PAR après reprise.
+        self.bus.apply_par_cheats();
         Ok(())
     }
 }

@@ -59,7 +59,8 @@ Interface graphique (option A, UI maison SDL3 en Rust) :
   patch, statut AOT), boutons `Jouer (Entrée)` et `Recompiler (C11)` ;
   `Jouer` utilise automatiquement le backend C11 si un projet compilé existe
   pour la ROM (repli interpréteur sinon), sélection manuelle du projet C11
-  (`P`) ; éditeur `.bso` par jeu (`E` ou clic sur `BSO Widescreen`), clés
+  (`P`) ; codes de triche Game Genie / Pro Action Replay (`--cheat`,
+  `--cheat-file`, `<rom>.cheats`, voir [docs/CHEATS.md](docs/CHEATS.md)) ; éditeur `.bso` par jeu (`E` ou clic sur `BSO Widescreen`), clés
   `o`/`p`/ratio appliquées à l'affichage (recadrage 216/224 lignes, PAR 8:7,
   bandes centrées hors 16:9) ;
 - **overlay F1 en jeu** translucide à 5 onglets (Vidéo, Entrées, Audio,
@@ -143,6 +144,10 @@ cargo run --release -p sfcrecomp-cli -- run rom.sfc
 
 # Rendu avec un preset de shader RetroArch multi-passes (ex. crt-royal externe)
 cargo run --release -p sfcrecomp-cli -- run --shader /chemin/crt-royale.glslp rom.sfc
+# Codes de triche Game Genie / Pro Action Replay (voir docs/CHEATS.md)
+./target/release/sfcrecomp run --headless --frames 120 --hash-frames \
+  --cheat par:7E001063 rom.sfc
+
 # Repli SDL_Renderer (sans OpenGL) : SFCRECOMP_BACKEND=sdl
 
 # Exécution headless + hashes de frames / dump RGB24 / dump audio WAV 32 040 Hz

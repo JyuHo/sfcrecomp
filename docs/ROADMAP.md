@@ -444,12 +444,15 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > outillés (`run --headless --input/--input-file`, commentaires `#`),
 > validation locale recompiled+save state sur *Aladdin* (reprise 4:3 → wide
 > 100/100 hashes identiques). Restent : replay déterministe enregistré en
-> GUI, viewers debug, cheats, quirks, performance, packaging/GPU.
+> GUI, viewers debug, quirks, performance, packaging/GPU. **Cheats Game
+> Genie / Pro Action Replay livrés (2027-01-01)** : module `cheats` du cœur
+> (décodage GG, PAR écrit au début de trame, hooks bus, reset/save state),
+> CLI `--cheat`/`--cheat-file` et découverte `<rom>.cheats` (CLI + bibliothèque),
+> tests unitaires/bus/CLI — voir [CHEATS.md](CHEATS.md).
 
 - Save states, rewind, frame advance, replay déterministe.
 - Debug : viewers VRAM/OAM/CGRAM, désassemblage autour du PC, breakpoints
   (mutualisés avec C1).
-- Cheats Game Genie / Pro Action Replay.
 - Quirks de précision : open bus, latches, révisions PPU1/PPU2.
 - Performance : profiling, regroupement de blocs, options de compilation
   (dont budget du rendu 16:9).

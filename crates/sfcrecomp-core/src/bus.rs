@@ -8,6 +8,7 @@
 use crate::Region;
 use crate::apu::Apu;
 use crate::cartridge::Cartridge;
+use crate::cheats::CheatSet;
 use crate::cpu::CpuBus;
 use crate::ppu::Ppu;
 use crate::state::{
@@ -334,6 +335,10 @@ pub struct Bus {
     pub sram: Vec<u8>,
     pub sram_dirty: bool,
     pub open_bus: u8,
+    /// Codes de triche actifs (Game Genie : substitution en lecture ;
+    /// Pro Action Replay : écritures au début de chaque trame). Non
+    /// sérialisés dans les save states et conservés au reset/chargement.
+    pub cheats: CheatSet,
 
     // I/O divers.
     pub apu: Apu,
@@ -895,6 +900,7 @@ impl Bus {
             sram: vec![0u8; sram_size],
             sram_dirty: false,
             open_bus: 0,
+            cheats: CheatSet::new(),
             apu: Apu::new(),
             dma_regs: [0; 0x80],
             dma_active: 0,
@@ -1046,8 +1052,8 @@ impl Bus {
         self.auto_read_port2_value = 0;
         self.joy_shift = [0; 2];
         self.joy_strobe = [false; 2];
-        // Les périphériques configurés (input_devices, multitap_masks)
-        // survivent au reset machine, comme dans Mesen.
+        // Les périphériques configurés (input_devices, multitap_masks) et
+        // les codes de triche (`cheats`) survivent au reset machine.
         self.multitap_shift = [[0; 4]; 2];
         self.multitap_strobe = [false; 2];
         self.mouse_state = [MouseState::default(); 2];
@@ -1076,6 +1082,7 @@ impl Bus {
         self.frame_vblank_start = vbstart;
         self.total_lines = total;
         self.ppu.begin_frame(visible as usize, false);
+        self.apply_par_cheats();
         // Alignement power-on CPU/PPU de Mesen : la première instruction CPU
         // démarre 192 clocks master après le début de la trame PPU (48 dots).
         self.advance_master(186);
@@ -1394,7 +1401,19 @@ impl Bus {
         }
     }
 
+    /// Applique les écritures Pro Action Replay actives (utilisé au début de
+    /// chaque trame et après reset/chargement d'état).
+    pub fn apply_par_cheats(&mut self) {
+        if !self.cheats.has_par() {
+            return;
+        }
+        for (addr, value) in self.cheats.par_writes() {
+            self.write_byte(addr, value);
+        }
+    }
+
     fn begin_new_frame(&mut self) {
+        self.apply_par_cheats();
         self.odd_frame = !self.odd_frame;
         let overscan = self.ppu.setini & 0x04 != 0;
         let (visible, vbstart, mut total) = geometry(self.region, overscan);
@@ -2367,6 +2386,9 @@ impl Bus {
 
     fn read_byte(&mut self, addr: u32) -> u8 {
         let addr = addr & 0x00FF_FFFF;
+        if let Some(value) = self.cheats.game_genie_value(addr) {
+            return value;
+        }
         let bank = (addr >> 16) as u8;
         let off = addr as u16;
         match bank {
@@ -2975,5 +2997,76 @@ mod tests {
         }
         // bits 0..3 = fire/cursor/turbo/pause, bit6 offscreen=0, signature 0xFF00.
         assert_eq!(value & 0xFF0F, 0xFF03);
+    }
+
+    #[test]
+    fn game_genie_overrides_cpu_read_without_touching_rom() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.cart.rom[0] = 0xAA;
+        bus.cart.rom[1] = 0xBB;
+        // Sans triche : lecture ROM normale (LoROM banque $80 offset $8000).
+        assert_eq!(bus.cpu_read(0x80_8000), 0xAA);
+        let mut cheats = CheatSet::new();
+        cheats.add_spec("gg:046D-4DDD").unwrap(); // $42 @ $80:8000
+        bus.cheats = cheats;
+        assert_eq!(bus.cpu_read(0x80_8000), 0x42);
+        // Adresse exacte uniquement ; miroir $00:8000 non intercepté.
+        assert_eq!(bus.cpu_read(0x80_8001), 0xBB);
+        assert_eq!(bus.cpu_read(0x00_8000), 0xAA);
+        // La ROM n'est jamais modifiée.
+        assert_eq!(bus.cart.rom[0], 0xAA);
+        // Reset : la triche survit.
+        bus.reset_machine();
+        assert_eq!(bus.cpu_read(0x80_8000), 0x42);
+    }
+
+    #[test]
+    fn par_cheat_writes_at_frame_boundary_and_survives_reset() {
+        // Programme minimal : écrit 0 dans $7E0010 puis attend.
+        let mut rom = vec![0u8; 0x8000];
+        let code = [
+            0xA9, 0x00, // LDA #$00
+            0x8F, 0x10, 0x00, 0x7E, // STA $7E0010
+            0xCB, // WAI
+        ];
+        rom[..code.len()].copy_from_slice(&code);
+        let h = &mut rom[0x7FC0..0x8000];
+        h[0x15] = 0x20;
+        h[0x17] = 0x05;
+        h[0x19] = 0x01;
+        let checksum: u16 = 0x1234;
+        h[0x1C..0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
+        h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        let cart = Cartridge::from_bytes(rom).unwrap();
+        let mut snes = crate::Snes::new(cart, None);
+        let mut cheats = CheatSet::new();
+        cheats.add_spec("par:7E001063").unwrap();
+        snes.bus.cheats = cheats;
+        snes.reset();
+        assert_eq!(snes.bus.wram[0x10], 0x63, "PAR appliqué au reset");
+        snes.step(); // LDA #$00
+        snes.step(); // STA $7E0010 : le jeu écrase la valeur
+        assert_eq!(snes.bus.wram[0x10], 0x00);
+        // Avance jusqu'au début de la trame suivante : PAR réappliqué.
+        let mut guard = 0;
+        while snes.frames() < 2 && guard < 500_000 {
+            snes.step();
+            guard += 1;
+        }
+        assert!(snes.frames() >= 2);
+        assert_eq!(snes.bus.wram[0x10], 0x63);
+        // Le code Game Genie peut aussi cibler une lecture ROM.
+        let mut gg = CheatSet::new();
+        gg.add_spec("gg:046D-4DDD").unwrap();
+        snes.bus.cheats.extend(gg).unwrap();
+        assert_eq!(snes.bus.cpu_read(0x80_8000), 0x42);
+        // Save state / load state : triches de session conservées et PAR
+        // réappliqué immédiatement après la reprise.
+        let state = snes.save_state().unwrap();
+        snes.bus.wram[0x10] = 0;
+        snes.load_state(&state).unwrap();
+        assert_eq!(snes.bus.wram[0x10], 0x63);
+        assert_eq!(snes.bus.cpu_read(0x80_8000), 0x42);
     }
 }

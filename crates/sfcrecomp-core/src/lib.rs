@@ -12,6 +12,7 @@
 pub mod apu;
 pub mod bus;
 pub mod cartridge;
+pub mod cheats;
 pub mod cpu;
 pub mod hash_db;
 pub mod ppu;

@@ -42,6 +42,9 @@ du nom de fichier, aucune image copyrightée).
   format IPS/BPS), `Statut AOT` (`Compilé (ABI v3)` si un projet C11 existe
   dans le dossier de config, cliquable pour ouvrir le journal). Boutons
   `Jouer (Entrée)` (dégradé bleu-violet) et `Recompiler (C11)`.
+- **Triches** : chargées depuis `<rom>.cheats` au lancement (ou `--cheat` /
+  `--cheat-file` en CLI) ; pas encore d'édition/toggle dans l'overlay F1 ou la
+  bibliothèque — voir [CHEATS.md](CHEATS.md).
 - **Projets C11 (`P`)** : modale `PROJETS RECOMPILES` listant les projets de
   `<config>/recompiled/` (manifeste lu sans charger la bibliothèque) pour la
   ROM sélectionnée : `Automatique` (projet par défaut du pipeline ou
@@ -87,9 +90,10 @@ du nom de fichier, aucune image copyrightée).
   premier caractère est un raccourci `F`/`S`/`T`) active la recherche ;
   `Retour arrière` efface, `Échap` vide puis quitte. `Tab` cycle les filtres.
 - **Lançement d'un jeu** : `Entrée`, double-clic sur une carte ou clic sur
-  `Jouer` ; patch `.bps`/`.ips` et `.bso` découverts automatiquement, SRAM
-  `.srm` persistée, retour bibliothèque sur `Échap` (la fermeture de fenêtre
-  quitte l'application).
+  `Jouer` ; patch `.bps`/`.ips`, `.bso` et fichier de triches `<rom>.cheats`
+  (formats Game Genie / Pro Action Replay, voir [CHEATS.md](CHEATS.md))
+  découverts automatiquement, SRAM `.srm` persistée, retour bibliothèque sur
+  `Échap` (la fermeture de fenêtre quitte l'application).
 - **Réglages globaux** (touche `S` ou icône engrenage) : page dédiée reprenant
   les réglages vidéo existants (résolution interne, filtre, aspect, taille de
   fenêtre, plein écran, IPS) avec navigation clavier/souris.

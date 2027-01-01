@@ -6441,6 +6441,23 @@ impl Frontend {
                 bso_attached = true;
             }
         }
+        // Fichier de triches associé à la ROM (`<rom>.cheats`, optionnel) :
+        // chargé avant le reset ; les codes survivent au reset et aux états.
+        if let Some(cheat_path) = sfcrecomp_core::cheats::discover_cheat_file(rom) {
+            match sfcrecomp_core::cheats::load_cheat_file(&cheat_path) {
+                Ok(cheats) => {
+                    if !cheats.is_empty() {
+                        eprintln!(
+                            "sfcrecomp: {} code(s) de triche chargé(s) ({})",
+                            cheats.len(),
+                            cheat_path.display()
+                        );
+                        snes.bus.cheats = cheats;
+                    }
+                }
+                Err(e) => eprintln!("sfcrecomp: fichier de triches ignoré : {e}"),
+            }
+        }
         // SRAM persistante identique au chemin CLI.
         let sram_enabled = std::env::var_os("SFCRECOMP_NO_SRAM").is_none();
         if sram_enabled && snes.has_battery_sram() {
