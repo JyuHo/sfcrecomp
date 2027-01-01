@@ -17,7 +17,8 @@
 //! SRAM, bus/registres I/O, DMA/HDMA, contrôleurs, horloge/trame/synchro, PPU
 //! (mémoires, registres, pipelines, framebuffers, configuration widescreen),
 //! APU/SPC700/S-DSP (ARAM, registres, timers, moniteur IPL, voix, écho,
-//! échantillons en attente) et, en version 2, état protocole du DSP-1 HLE.
+//! échantillons en attente), état protocole du DSP-1 HLE (version 2) et, en
+//! version 3, open bus internes PPU1/PPU2 (`$213E`/`$213F`/`$213B`/`$213C-D`).
 //!
 //! Le backend recompilé (`Snes::recompiled`) n'est pas sérialisé : après
 //! restauration, il reste rattaché à la machine et continue de s'exécuter sur
@@ -36,7 +37,7 @@ use crate::system::Snes;
 /// Magie d'en-tête d'un save state.
 pub const STATE_MAGIC: &[u8; 8] = b"SFCSTATE";
 /// Version courante du format de save state.
-pub const STATE_VERSION: u16 = 2;
+pub const STATE_VERSION: u16 = 3;
 /// Taille de l'en-tête binaire.
 pub const STATE_HEADER_LEN: usize = 8 + 2 + 4 + 8;
 
@@ -1119,17 +1120,18 @@ mod tests {
     }
 
     #[test]
-    fn state_version_2_rejects_v1_and_roundtrips_dsp1_protocol() {
-        assert_eq!(STATE_VERSION, 2);
+    fn state_version_3_rejects_v2_and_roundtrips_dsp1_protocol() {
+        assert_eq!(STATE_VERSION, 3);
         let mut base = Snes::new(rich_lorom(), None);
         base.reset();
         let base_state = base.save_state().unwrap();
-        assert_eq!(u16::from_le_bytes([base_state[8], base_state[9]]), 2);
-        let mut old = base_state.clone();
-        old[8] = 1;
-        old[9] = 0;
-        let err = base.load_state(&old).unwrap_err();
-        assert!(err.contains("version"), "{err}");
+        assert_eq!(u16::from_le_bytes([base_state[8], base_state[9]]), 3);
+        for old_version in [1u16, 2] {
+            let mut old = base_state.clone();
+            old[8..10].copy_from_slice(&old_version.to_le_bytes());
+            let err = base.load_state(&old).unwrap_err();
+            assert!(err.contains("version"), "{err}");
+        }
 
         let mut a = Snes::new(dsp1_state_cart(), None);
         a.reset();
@@ -1182,5 +1184,50 @@ mod tests {
         let err = plain.load_state(&saved).unwrap_err();
         assert!(err.contains("coprocesseur"), "{err}");
         assert_eq!(plain.save_state().unwrap(), before);
+    }
+
+    #[test]
+    fn state_roundtrip_preserves_ppu_open_bus_latches_and_cgram_flipflop() {
+        let mut a = Snes::new(rich_lorom(), None);
+        a.reset();
+        a.bus.cpu_write(0x2100, 0x80); // forced blank
+        a.bus.ppu.oam_internal = 0x40;
+        a.bus.ppu.oam[0x40] = 0x9C;
+        assert_eq!(a.bus.cpu_read(0x2138), 0x9C);
+        assert_eq!(a.bus.ppu.ppu1_open_bus, 0x9C);
+
+        a.bus.cpu_write(0x2121, 0x00);
+        a.bus.cpu_write(0x2122, 0x21);
+        a.bus.cpu_write(0x2122, 0x43);
+        a.bus.cpu_write(0x2121, 0x00);
+        assert_eq!(a.bus.cpu_read(0x213B), 0x21); // bas, flip-flop -> haut
+        assert_eq!(a.bus.ppu.ppu2_open_bus, 0x21);
+        a.bus.ppu.slhv_latch = true;
+        a.bus.ppu.ophct = 0x0123;
+        a.bus.ppu.opvct = 0x0045;
+        a.bus.ppu.ophct_toggle = true;
+        a.bus.ppu.opvct_toggle = false;
+
+        let saved = a.save_state().unwrap();
+        let mut b = Snes::new(rich_lorom(), None);
+        b.reset();
+        b.load_state(&saved).unwrap();
+        assert_eq!(b.save_state().unwrap(), saved, "save->load->save canonique");
+        assert_eq!(b.bus.ppu.ppu1_open_bus, 0x9C);
+        assert_eq!(b.bus.ppu.ppu2_open_bus, 0x21);
+        assert!(b.bus.ppu.slhv_latch);
+        assert_eq!(b.bus.ppu.ophct, 0x0123);
+        assert_eq!(b.bus.ppu.opvct, 0x0045);
+        assert!(b.bus.ppu.ophct_toggle);
+        assert!(!b.bus.ppu.opvct_toggle);
+        assert!(b.bus.ppu.cgram_byte);
+
+        // L'open bus PPU1 restauré est utilisé par les miroirs même si
+        // l'open bus CPU externe diffère.
+        b.bus.open_bus = 0x55;
+        assert_eq!(b.bus.cpu_read(0x2104), 0x9C);
+        // Le flip-flop CGRAM restauré en phase haute lit bien l'octet haut.
+        assert_eq!(b.bus.cpu_read(0x213B), 0x43);
+        assert!(!b.bus.ppu.cgram_byte);
     }
 }

@@ -931,7 +931,7 @@ impl Bus {
             dma_active: 0,
             hdma_enable: 0,
             memsel: false,
-            wrio: 0,
+            wrio: 0xFF,
             joypad_strobe: 0,
             wmadd: 0,
             mul_a: 0,
@@ -1069,7 +1069,9 @@ impl Bus {
         self.wai_over = false;
         self.joypad_enable = false;
         self.joypad_strobe = 0;
-        self.wrio = 0;
+        // Valeur d'allumage de WRIO.7 = 1 (MesenCE IoPortOutput = 0xFF) :
+        // autorise le latch H/V par SLHV tant que le programme n'y touche pas.
+        self.wrio = 0xFF;
         self.controller_data = [0; 4];
         self.auto_read_strobe = false;
         self.auto_read_clock_start = 0;
@@ -1359,10 +1361,9 @@ impl Bus {
         self.apu.run_until(target);
     }
 
-    /// Position horizontale PPU (GetCycle de Mesen) pour le dot `h` :
-    /// process_dot(h) s'exécute à hClock = 4*(h+1).
-    fn ppu_cycle_for_dot(h: u16) -> u16 {
-        let hc = h.wrapping_mul(4).wrapping_add(4);
+    /// Conversion hClock master -> cycle PPU (`GetCycle` de MesenCE) : les
+    /// dots 323 et 327 durent 6 clocks master au lieu de 4.
+    fn ppu_cycle_from_h_clock(hc: u16) -> u16 {
         if hc <= 1292 {
             hc >> 2
         } else if hc <= 1310 {
@@ -1370,6 +1371,12 @@ impl Bus {
         } else {
             (hc - 4) >> 2
         }
+    }
+
+    /// Position horizontale PPU (GetCycle de Mesen) pour le dot `h` :
+    /// process_dot(h) s'exécute à hClock = 4*(h+1).
+    fn ppu_cycle_for_dot(h: u16) -> u16 {
+        Self::ppu_cycle_from_h_clock(h.wrapping_mul(4).wrapping_add(4))
     }
 
     fn process_dot(&mut self) {
@@ -1900,8 +1907,9 @@ impl Bus {
                 let bank = c.table_bank as u32;
 
                 let addr = c.table_addr;
-                self.advance_master(4);
-                let lcr = self.read_byte((bank << 16) | addr as u32);
+                // ReadDma(forBusA=true) : 4 clocks avant, open bus mis à
+                // jour, puis 4 clocks après (comme MesenCE HDMA).
+                let lcr = self.dma_read((bank << 16) | addr as u32, true);
                 self.advance_master(4);
                 self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
                 c.line_counter_and_repeat = lcr;
@@ -1911,15 +1919,13 @@ impl Bus {
                 }
                 if c.indirect {
                     let addr = c.table_addr;
-                    self.advance_master(4);
-                    let lsb = self.read_byte((bank << 16) | addr as u32);
+                    let lsb = self.dma_read((bank << 16) | addr as u32, true);
                     self.advance_master(4);
                     self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
                     c.table_addr = addr.wrapping_add(1);
                     if !c.finished {
                         let addr = c.table_addr;
-                        self.advance_master(4);
-                        let msb = self.read_byte((bank << 16) | addr as u32);
+                        let msb = self.dma_read((bank << 16) | addr as u32, true);
                         self.advance_master(4);
                         self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
                         c.table_addr = addr.wrapping_add(1);
@@ -2010,8 +2016,7 @@ impl Bus {
 
             let src_bank = self.hdma[ch].table_bank as u32;
             let addr = self.hdma[ch].table_addr;
-            self.advance_master(4);
-            let new_counter = self.read_byte((src_bank << 16) | addr as u32);
+            let new_counter = self.dma_read((src_bank << 16) | addr as u32, true);
             self.advance_master(4);
             self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
 
@@ -2022,19 +2027,16 @@ impl Bus {
                     let last = self.is_last_active_hdma_channel(ch);
                     let a = self.hdma[ch].table_addr;
                     if new_counter == 0 && last {
-                        self.advance_master(4);
-                        let msb = self.read_byte((src_bank << 16) | a as u32);
+                        let msb = self.dma_read((src_bank << 16) | a as u32, true);
                         self.advance_master(4);
                         self.dma_clock_counter = self.dma_clock_counter.wrapping_add(8);
                         self.hdma[ch].table_addr = a.wrapping_add(1);
                         self.hdma[ch].transfer_size = (msb as u16) << 8;
                     } else {
-                        self.advance_master(4);
-                        let lsb = self.read_byte((src_bank << 16) | a as u32);
+                        let lsb = self.dma_read((src_bank << 16) | a as u32, true);
                         self.advance_master(4);
                         let a2 = a.wrapping_add(1);
-                        self.advance_master(4);
-                        let msb = self.read_byte((src_bank << 16) | a2 as u32);
+                        let msb = self.dma_read((src_bank << 16) | a2 as u32, true);
                         self.advance_master(4);
                         self.dma_clock_counter = self.dma_clock_counter.wrapping_add(16);
                         self.hdma[ch].table_addr = a2.wrapping_add(1);
@@ -2175,18 +2177,21 @@ impl Bus {
 
     fn io_read(&mut self, addr: u16) -> u8 {
         match addr {
-            0x2100..=0x213F => {
+            // Le bus B (`$2000-$2FFF`) route tout sauf l'APU et WMDATA vers
+            // le PPU (MesenCE RegisterHandlerB). Le PPU applique alors son
+            // décodage partiel `addr & $210F` pour les miroirs de l'open bus
+            // PPU1 et renvoie l'open bus CPU sinon.
+            0x2000..=0x213F | 0x2181..=0x2FFF => {
                 self.ppu.cur_scanline = self.v_line;
                 self.ppu.cur_h_clock = self.current_h_clock();
-                let reg = addr - 0x2100;
-                if reg >= 0x34 {
-                    if reg == 0x37 {
-                        self.ppu.latch_counters(self.h_dot, self.v_line);
-                    }
-                    self.ppu.read_reg(reg, self.open_bus)
-                } else {
-                    self.open_bus
+                if addr == 0x2137 && (self.wrio & 0x80) != 0 {
+                    // SLHV : verrouille H/V seulement si WRIO.7 est à 1, avec
+                    // la conversion GetCycle de MesenCE (dots 323/327).
+                    let cycle = Self::ppu_cycle_from_h_clock(self.current_h_clock());
+                    self.ppu.latch_counters(cycle, self.v_line);
                 }
+                self.ppu
+                    .read_reg(addr, self.open_bus, (self.wrio & 0x80) != 0)
             }
             0x2140..=0x217F => self.apu.cpu_read_port(((addr - 0x2140) & 3) as usize),
             0x2180 => {
@@ -2194,12 +2199,11 @@ impl Bus {
                 self.wmadd = (self.wmadd + 1) & 0x1FFFF;
                 v
             }
-            0x2181 => (self.wmadd & 0xFF) as u8,
-            0x2182 => ((self.wmadd >> 8) & 0xFF) as u8,
-            0x2183 => ((self.wmadd >> 16) & 0x01) as u8,
             0x4016 | 0x4017 => self.read_joypad_port(addr, false),
             0x4210 => {
-                let v = (if self.nmi_flag { 0x80 } else { 0x02 }) | (self.open_bus & 0x70);
+                // RDNMI : bit7 = flag NMI, bit1 = révision CPU (toujours 1),
+                // bits6-4 = open bus, autres bits à 0 (MesenCE).
+                let v = (if self.nmi_flag { 0x80 } else { 0x00 }) | 0x02 | (self.open_bus & 0x70);
                 // Lecture de $4210 acquitte le drapeau PPU, sauf pendant les
                 // 4 premiers cycles de la ligne NMI (modèle Mesen).
                 if self.nmi_flag
@@ -2221,7 +2225,11 @@ impl Bus {
                 // 1 sinon comme Mesen), bits 5..1 = open bus, bit0 = auto-
                 // joypad read in progress.
                 self.process_auto_joypad();
-                let mut v = if self.vblank { 0x80 } else { 0x00 };
+                let mut v = if self.v_line >= self.frame_vblank_start {
+                    0x80
+                } else {
+                    0x00
+                };
                 let h_clock = self.current_h_clock();
                 if !(4..=274 * 4).contains(&h_clock) {
                     v |= 0x40;
@@ -2237,12 +2245,6 @@ impl Bus {
             0x4216 => (self.rdmpy & 0xFF) as u8,
             0x4217 => (self.rdmpy >> 8) as u8,
             0x4218..=0x421F => self.read_auto_joy((addr - 0x4218) as usize),
-            0x4202 | 0x4203 => self.open_bus,
-            0x4204..=0x4206 => self.open_bus,
-            0x4207 => (self.htime & 0xFF) as u8,
-            0x4208 => (self.htime >> 8) as u8,
-            0x4209 => (self.vtime & 0xFF) as u8,
-            0x420A => (self.vtime >> 8) as u8,
             0x4300..=0x437F => {
                 let off = (addr - 0x4300) as usize;
                 let ch = off >> 4;
@@ -2253,6 +2255,10 @@ impl Bus {
                     0x08 => self.hdma[ch].table_addr as u8,
                     0x09 => (self.hdma[ch].table_addr >> 8) as u8,
                     0x0A => self.hdma[ch].line_counter_and_repeat,
+                    // $43xB et son miroir $43xF partagent le même octet.
+                    0x0B | 0x0F => self.dma_regs[ch * 16 + 0x0B],
+                    // $43xC-$43xE non implémentés : open bus.
+                    0x0C..=0x0E => self.open_bus,
                     _ => self.dma_regs[off],
                 }
             }
@@ -2317,14 +2323,20 @@ impl Bus {
                 self.process_auto_joypad();
                 if (self.wrio & 0x80 != 0) && (val & 0x80 == 0) {
                     // Latch H/V à la retombée de WRIO.7 (utilisé par le
-                    // SuperScope pour $2137).
-                    self.ppu.latch_counters(self.h_dot, self.v_line);
+                    // SuperScope). GetCycle inclut les dots 323/327 à 6
+                    // clocks master.
+                    let cycle = Self::ppu_cycle_from_h_clock(self.current_h_clock());
+                    self.ppu.latch_counters(cycle, self.v_line);
                 }
                 self.wrio = val;
             }
             0x4202 => self.mul_a = val,
             0x4203 => {
                 self.mul_b = val;
+                // Le multiplicateur matériel réutilise l'ALU division :
+                // une multiplication écrase RDDIV ($4214/15) avec WRMPYB
+                // (octet bas) et 0 en octet haut (fullsnes/MesenCE).
+                self.rddiv = val as u16;
                 self.rdmpy = self.mul_a as u16 * val as u16;
             }
             0x4204 => self.div_dividend = (self.div_dividend & 0xFF00) | val as u16,
@@ -2374,36 +2386,45 @@ impl Bus {
                 let off = (addr - 0x4300) as usize;
                 let ch = off >> 4;
                 let reg = off & 0x0F;
-                self.dma_regs[off] = val;
                 match reg {
-                    0x00 => {
-                        self.hdma[ch].indirect = val & 0x40 != 0;
+                    // $43xC-$43xE non implémentés : écriture ignorée.
+                    0x0C..=0x0E => {}
+                    // $43xF est un miroir de $43xB.
+                    0x0F => self.dma_regs[ch * 16 + 0x0B] = val,
+                    _ => {
+                        self.dma_regs[off] = val;
+                        match reg {
+                            0x00 => {
+                                self.hdma[ch].indirect = val & 0x40 != 0;
+                            }
+                            0x04 => {
+                                self.hdma[ch].table_bank = val;
+                            }
+                            0x05 => {
+                                self.hdma[ch].transfer_size =
+                                    (self.hdma[ch].transfer_size & 0xFF00) | val as u16;
+                            }
+                            0x06 => {
+                                self.hdma[ch].transfer_size =
+                                    (self.hdma[ch].transfer_size & 0x00FF) | ((val as u16) << 8);
+                            }
+                            0x07 => {
+                                self.hdma[ch].indirect_bank = val;
+                            }
+                            0x08 => {
+                                self.hdma[ch].table_addr =
+                                    (self.hdma[ch].table_addr & 0xFF00) | val as u16;
+                            }
+                            0x09 => {
+                                self.hdma[ch].table_addr =
+                                    (self.hdma[ch].table_addr & 0x00FF) | ((val as u16) << 8);
+                            }
+                            0x0A => {
+                                self.hdma[ch].line_counter_and_repeat = val;
+                            }
+                            _ => {}
+                        }
                     }
-                    0x04 => {
-                        self.hdma[ch].table_bank = val;
-                    }
-                    0x05 => {
-                        self.hdma[ch].transfer_size =
-                            (self.hdma[ch].transfer_size & 0xFF00) | val as u16;
-                    }
-                    0x06 => {
-                        self.hdma[ch].transfer_size =
-                            (self.hdma[ch].transfer_size & 0x00FF) | ((val as u16) << 8);
-                    }
-                    0x07 => {
-                        self.hdma[ch].indirect_bank = val;
-                    }
-                    0x08 => {
-                        self.hdma[ch].table_addr = (self.hdma[ch].table_addr & 0xFF00) | val as u16;
-                    }
-                    0x09 => {
-                        self.hdma[ch].table_addr =
-                            (self.hdma[ch].table_addr & 0x00FF) | ((val as u16) << 8);
-                    }
-                    0x0A => {
-                        self.hdma[ch].line_counter_and_repeat = val;
-                    }
-                    _ => {}
                 }
             }
             _ => {}
@@ -2561,14 +2582,14 @@ impl CpuBus for Bus {
 
     fn cpu_write(&mut self, addr: u32, value: u8) {
         // Modèle Mesen : l'écriture consomme la totalité du coût d'accès avant
-        // l'effet du registre.
+        // l'effet du registre. Contrairement aux lectures (hors registres CPU
+        // $4000-$4FFF), une écriture CPU ne met pas à jour l'open bus.
         let cost = self.access_cost(addr);
         self.cycle_cost = cost;
         self.cpu_speed = cost as u8;
         self.cpu_cycle_start();
         self.advance_master(cost);
         self.access_advanced = true;
-        self.open_bus = value;
         self.write_byte(addr, value);
     }
 
@@ -2975,6 +2996,7 @@ mod tests {
         assert_eq!(bus.input_devices[0], InputDevice::Mouse);
         assert_eq!(bus.input_devices[1], InputDevice::Multitap);
         assert_eq!(bus.multitap_masks[1][2], 0x0123);
+        assert_eq!(bus.wrio, 0xFF, "WRIO revient à sa valeur d'allumage");
     }
 
     #[test]
@@ -3289,5 +3311,406 @@ mod tests {
         // Reset/lectures inchangés, aucun port DSP créé.
         bus.reset_machine();
         assert!(bus.dsp1.is_none());
+    }
+
+    #[test]
+    fn open_bus_cpu_writes_and_read_handler_rules() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.open_bus = 0x5A;
+        // Les écritures CPU ne modifient jamais l'open bus (MesenCE).
+        bus.cpu_write(0x7E0000, 0xCC);
+        assert_eq!(bus.open_bus, 0x5A);
+        bus.cpu_write(0x008000, 0x33); // ROM ignorée
+        assert_eq!(bus.open_bus, 0x5A);
+        bus.cpu_write(0x2100, 0x80);
+        assert_eq!(bus.open_bus, 0x5A);
+        bus.cpu_write(0x4201, 0x80);
+        assert_eq!(bus.open_bus, 0x5A);
+        bus.cpu_write(0x430F, 0x12);
+        assert_eq!(bus.open_bus, 0x5A);
+
+        // Les lectures hors registres CPU ($4000-$4FFF) mettent à jour
+        // l'open bus (WRAM, miroir WRAM, ROM, port B/PPU/APU).
+        bus.wram[0x10] = 0x44;
+        assert_eq!(bus.cpu_read(0x7E0010), 0x44);
+        assert_eq!(bus.open_bus, 0x44);
+        bus.wram[0x11] = 0x45;
+        assert_eq!(bus.cpu_read(0x0011), 0x45);
+        assert_eq!(bus.open_bus, 0x45);
+        assert_eq!(bus.cpu_read(0x008000), 0x11);
+        assert_eq!(bus.open_bus, 0x11);
+        bus.wmadd = 0;
+        bus.wram[0] = 0x99;
+        assert_eq!(bus.cpu_read(0x2180), 0x99);
+        assert_eq!(bus.open_bus, 0x99);
+        let apu_port = bus.cpu_read(0x2140);
+        assert_eq!(bus.open_bus, apu_port);
+
+        // Les lectures du handler A ($4000-$4FFF : joypads, CPU, DMA) ne
+        // mettent pas à jour l'open bus externe.
+        for (addr, value) in [
+            (0x4016u32, 0x10u8),
+            (0x4017, 0x20),
+            (0x4210, 0x30),
+            (0x4211, 0x40),
+            (0x4212, 0x50),
+            (0x4213, 0x60),
+            (0x4214, 0x70),
+            (0x4217, 0x80),
+            (0x4300, 0x90),
+        ] {
+            bus.open_bus = value;
+            let _ = bus.cpu_read(addr);
+            assert_eq!(bus.open_bus, value, "adresse ${addr:06X}");
+        }
+    }
+
+    #[test]
+    fn open_bus_unused_io_bits_and_write_only_registers() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.set_port_device(0, InputDevice::None);
+        bus.set_port_device(1, InputDevice::None);
+
+        // $4210 : bit1 (révision CPU) toujours à 1, bits6-4 open bus, bit0=0.
+        bus.open_bus = 0xFF;
+        bus.nmi_flag = false;
+        assert_eq!(bus.io_read(0x4210), 0x02 | 0x70);
+        bus.v_line = 10;
+        bus.frame_vblank_start = 225;
+        bus.nmi_flag = true;
+        assert_eq!(bus.io_read(0x4210), 0x80 | 0x02 | 0x70);
+
+        // $4211 : bit7 IRQ, bits6-0 open bus ; acquittement différé par need_irq.
+        bus.open_bus = 0xFF;
+        bus.irq_flag = false;
+        bus.need_irq = 0;
+        assert_eq!(bus.io_read(0x4211), 0x7F);
+        bus.irq_enabled = true;
+        bus.irq_flag = true;
+        bus.irq_source = true;
+        bus.need_irq = 3;
+        assert_eq!(bus.io_read(0x4211), 0xFF);
+        assert!(bus.irq_flag);
+        bus.need_irq = 0;
+        assert_eq!(bus.io_read(0x4211), 0xFF);
+        assert!(!bus.irq_flag);
+
+        // $4212 : bits VBlank/HBlank, bit0 busy, bits5-1 open bus.
+        bus.open_bus = 0xFF;
+        bus.auto_read_disabled = true;
+        bus.auto_read_clock_start = 0;
+        bus.auto_read_active = false;
+        bus.v_line = 10;
+        bus.frame_vblank_start = 225;
+        bus.h_dot = 1;
+        bus.dot_phase = 0; // hClock=4 : pas HBlank
+        assert_eq!(bus.io_read(0x4212), 0x3E);
+        bus.v_line = 225;
+        bus.h_dot = 0;
+        bus.dot_phase = 0; // hClock=0 : HBlank
+        bus.auto_read_active = true;
+        assert_eq!(bus.io_read(0x4212), 0x80 | 0x40 | 0x3E | 0x01);
+
+        // $4016 : bits7-2 open bus, bits1-0 (aucun périphérique) = 0.
+        // $4017 : bits7-5 open bus, bits4-2 forcés à 1, bits1-0 = 0.
+        bus.open_bus = 0xFF;
+        assert_eq!(bus.io_read(0x4016), 0xFC);
+        assert_eq!(bus.io_read(0x4017), 0xFC);
+        bus.open_bus = 0x00;
+        assert_eq!(bus.io_read(0x4016), 0x00);
+        assert_eq!(bus.io_read(0x4017), 0x1C);
+
+        // $2181-$2183 sont en écriture seule : les lectures renvoient l'open bus.
+        bus.open_bus = 0xA5;
+        bus.cpu_write(0x2181, 0x34);
+        bus.cpu_write(0x2182, 0x12);
+        bus.cpu_write(0x2183, 0x01);
+        assert_eq!(bus.wmadd, 0x11234);
+        assert_eq!(bus.cpu_read(0x2181), 0xA5);
+        assert_eq!(bus.cpu_read(0x2182), 0xA5);
+        assert_eq!(bus.cpu_read(0x2183), 0xA5);
+
+        // $4202-$420A en écriture seule (mul/div/timers) : open bus en lecture.
+        bus.open_bus = 0x5A;
+        bus.cpu_write(0x4202, 0x12);
+        bus.cpu_write(0x4203, 0x34);
+        bus.cpu_write(0x4207, 0x77);
+        bus.cpu_write(0x4208, 0x01);
+        bus.cpu_write(0x4209, 0x88);
+        bus.cpu_write(0x420A, 0x01);
+        for addr in [
+            0x4202u32, 0x4203, 0x4204, 0x4205, 0x4206, 0x4207, 0x4208, 0x4209, 0x420A,
+        ] {
+            assert_eq!(bus.cpu_read(addr), 0x5A, "adresse ${addr:06X}");
+            assert_eq!(bus.open_bus, 0x5A);
+        }
+        // $4214-$4217 restent lisibles (résultats ALU) sans toucher l'open bus.
+        bus.open_bus = 0x66;
+        assert_eq!(bus.cpu_read(0x4216), 0xA8); // 0x12 * 0x34 low
+        assert_eq!(bus.cpu_read(0x4217), 0x03);
+        assert_eq!(bus.cpu_read(0x4214), 0x34); // RDDIVL = WRMPYB
+        assert_eq!(bus.cpu_read(0x4215), 0x00);
+        assert_eq!(bus.open_bus, 0x66);
+        // WRIO/RDIO $4213 valeur d'allumage 0xFF.
+        assert_eq!(bus.cpu_read(0x4213), 0xFF);
+    }
+
+    #[test]
+    fn dma_registers_mirrors_and_open_bus() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.open_bus = 0x5A;
+        bus.cpu_write(0x430B, 0x3C);
+        assert_eq!(bus.cpu_read(0x430B), 0x3C);
+        assert_eq!(bus.cpu_read(0x430F), 0x3C);
+        bus.cpu_write(0x430F, 0xC3);
+        assert_eq!(bus.cpu_read(0x430B), 0xC3);
+        assert_eq!(bus.cpu_read(0x430F), 0xC3);
+
+        // $43xC-$43xE non implémentés : écritures ignorées, lectures open bus.
+        bus.open_bus = 0x77;
+        for addr in [0x430Cu32, 0x430D, 0x430E, 0x431C, 0x431D, 0x431E] {
+            assert_eq!(bus.cpu_read(addr), 0x77, "adresse ${addr:06X}");
+            bus.cpu_write(addr, 0x12);
+            assert_eq!(bus.cpu_read(addr), 0x77, "adresse ${addr:06X}");
+        }
+        // Les lectures DMA (handler A) ne modifient pas l'open bus.
+        assert_eq!(bus.open_bus, 0x77);
+    }
+
+    #[test]
+    fn dma_hdma_read_write_open_bus_and_bus_a_exclusions() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.v_line = 5;
+        bus.h_dot = 40;
+        bus.refresh_done = true;
+        bus.ppu.inidisp = 0x80;
+        bus.ppu.oam[0] = 0x42;
+        bus.ppu.oam_internal = 0;
+
+        // Lecture Bus A d'un registre Bus B ($21xx) : open bus, pas d'effet.
+        bus.open_bus = 0x5A;
+        assert_eq!(bus.dma_read(0x00_2138, true), 0x5A);
+        assert_eq!(bus.ppu.oam_internal, 0);
+        assert_eq!(bus.open_bus, 0x5A);
+        // Lecture Bus B réelle : valeur lue et open bus mis à jour.
+        assert_eq!(bus.dma_read(0x00_2138, false), 0x42);
+        assert_eq!(bus.ppu.oam_internal, 1);
+        assert_eq!(bus.open_bus, 0x42);
+        // Lecture des registres du contrôleur DMA via DMA : open bus.
+        bus.open_bus = 0x33;
+        assert_eq!(bus.dma_read(0x00_420B, true), 0x33);
+        assert_eq!(bus.dma_read(0x00_437F, false), 0x33);
+        assert_eq!(bus.open_bus, 0x33);
+
+        // Écriture Bus A vers Bus B ($21xx) : ignorée mais open bus mis à jour.
+        bus.ppu.cgadd = 3;
+        bus.dma_write(0x00_2121, 0x07, true);
+        assert_eq!(bus.ppu.cgadd, 3);
+        assert_eq!(bus.open_bus, 0x07);
+        // Écriture Bus B réelle : effet + open bus mis à jour.
+        bus.dma_write(0x00_2121, 0x09, false);
+        assert_eq!(bus.ppu.cgadd, 9);
+        assert_eq!(bus.open_bus, 0x09);
+        // Écriture d'un registre DMA via DMA : ignorée, open bus mis à jour.
+        bus.dma_pending = false;
+        bus.dma_write(0x00_420B, 0x01, false);
+        assert!(!bus.dma_pending);
+        assert_eq!(bus.open_bus, 0x01);
+
+        // Transfert DMA réel (ROM -> CGDATA) : l'open bus reflète le dernier
+        // octet transféré, et la valeur atteint le PPU.
+        bus.cart.rom[0x1000] = 0x7E;
+        bus.cpu_write(0x4300, 0x00);
+        bus.cpu_write(0x4301, 0x22); // CGDATA
+        bus.cpu_write(0x4302, 0x00);
+        bus.cpu_write(0x4303, 0x90);
+        bus.cpu_write(0x4304, 0x00);
+        bus.cpu_write(0x4305, 0x01);
+        bus.cpu_write(0x4306, 0x00);
+        bus.open_bus = 0x11;
+        bus.cpu_write(0x420B, 0x01);
+        assert_eq!(bus.open_bus, 0x11, "écriture CPU sans effet open bus");
+        bus.dma_start_delay = false;
+        let _ = bus.process_pending_transfers();
+        assert_eq!(bus.ppu.cgram_latch, 0x7E);
+        assert_eq!(bus.open_bus, 0x7E);
+
+        // Lecture de table HDMA via ReadDma(forBusA=true) : met à jour
+        // l'open bus et respecte l'exclusion des registres Bus B.
+        let mut hdma = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        hdma.v_line = 5;
+        hdma.h_dot = 40;
+        hdma.refresh_done = true;
+        hdma.cart.rom[0x1000] = 0x03;
+        hdma.cpu_write(0x4300, 0x00);
+        hdma.cpu_write(0x4301, 0x00);
+        hdma.cpu_write(0x4302, 0x00);
+        hdma.cpu_write(0x4303, 0x90);
+        hdma.cpu_write(0x4304, 0x00);
+        hdma.cpu_write(0x420C, 0x01);
+        hdma.open_bus = 0x11;
+        let _ = hdma.init_hdma_channels();
+        assert_eq!(hdma.open_bus, 0x03);
+
+        // Table HDMA pointant sur $2138 via Bus A : aucun accès OAM, open bus
+        // inchangé (la lecture renvoie l'open bus courant).
+        let mut hdma = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        hdma.v_line = 5;
+        hdma.h_dot = 40;
+        hdma.refresh_done = true;
+        hdma.ppu.inidisp = 0x80;
+        hdma.ppu.oam_internal = 0;
+        hdma.cpu_write(0x4300, 0x00);
+        hdma.cpu_write(0x4301, 0x00);
+        hdma.cpu_write(0x4302, 0x38);
+        hdma.cpu_write(0x4303, 0x21);
+        hdma.cpu_write(0x4304, 0x00);
+        hdma.cpu_write(0x420C, 0x01);
+        hdma.open_bus = 0x44;
+        let _ = hdma.init_hdma_channels();
+        assert_eq!(hdma.open_bus, 0x44);
+        assert_eq!(hdma.ppu.oam_internal, 0);
+    }
+
+    #[test]
+    fn open_bus_ppu_internal_mirrors_and_latch_registers() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.ppu.inidisp = 0x80;
+        bus.ppu.oam[0] = 0x9C;
+        bus.ppu.oam_internal = 0;
+        bus.open_bus = 0x55;
+        assert_eq!(bus.cpu_read(0x2138), 0x9C);
+        assert_eq!(bus.ppu.ppu1_open_bus, 0x9C);
+        assert_eq!(bus.open_bus, 0x9C);
+        // Lire la ROM change l'open bus externe, pas l'open bus PPU1.
+        assert_eq!(bus.cpu_read(0x008000), 0x11);
+        assert_eq!(bus.open_bus, 0x11);
+        assert_eq!(bus.ppu.ppu1_open_bus, 0x9C);
+        assert_eq!(bus.cpu_read(0x2104), 0x9C);
+        assert_eq!(bus.open_bus, 0x9C);
+        bus.open_bus = 0x55;
+        assert_eq!(bus.cpu_read(0x2100), 0x55);
+
+        // $2134-$2136 : produit Mode 7 signé calculé à la lecture + PPU1 OB.
+        bus.ppu.m7[0] = 0x4000;
+        bus.ppu.m7[1] = 0x4000; // (0x4000 * (0x4000 >> 8)) = 0x100000
+        assert_eq!(bus.cpu_read(0x2134), 0x00);
+        assert_eq!(bus.ppu.ppu1_open_bus, 0x00);
+        assert_eq!(bus.cpu_read(0x2135), 0x00);
+        assert_eq!(bus.cpu_read(0x2136), 0x10);
+        assert_eq!(bus.ppu.ppu1_open_bus, 0x10);
+        let _ = bus.cpu_read(0x008000);
+        assert_eq!(bus.cpu_read(0x2104), 0x10);
+
+        // STAT77 / STAT78 via le bus : mise à jour de l'open bus externe et
+        // des latches internes.
+        bus.ppu.time_over = false;
+        bus.ppu.range_over = true;
+        bus.ppu.ppu1_open_bus = 0x10;
+        assert_eq!(bus.cpu_read(0x213E), 0x51);
+        assert_eq!(bus.ppu.ppu1_open_bus, 0x51);
+        assert_eq!(bus.open_bus, 0x51);
+
+        bus.wrio = 0x00;
+        bus.ppu.field = true;
+        bus.ppu.slhv_latch = true;
+        bus.ppu.ppu2_open_bus = 0x20;
+        let v = bus.cpu_read(0x213F);
+        assert_eq!(v, 0x80 | 0x40 | 0x20 | 0x03);
+        assert_eq!(bus.ppu.ppu2_open_bus, v);
+        assert_eq!(bus.open_bus, v);
+        assert!(bus.ppu.slhv_latch, "latch conservé si WRIO.7=0");
+        bus.wrio = 0x80;
+        let v = bus.cpu_read(0x213F);
+        assert_eq!(v & 0x40, 0x40);
+        assert!(!bus.ppu.slhv_latch, "latch acquitté si WRIO.7=1");
+    }
+
+    #[test]
+    fn slhv_latch_only_when_wrio7_and_uses_get_cycle() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        // Valeur d'allumage WRIO = 0xFF (bit7=1) : SLHV peut verrouiller.
+        assert_eq!(bus.wrio, 0xFF);
+        assert_eq!(bus.io_read(0x4213), 0xFF);
+        bus.ppu.ophct = 0;
+        bus.ppu.opvct = 0;
+        bus.ppu.slhv_latch = false;
+        bus.open_bus = 0x99;
+        bus.v_line = 123;
+        bus.h_dot = 324;
+        bus.dot_phase = 0; // hClock=1296 -> GetCycle = (1296-2)>>2 = 323
+        bus.wrio = 0x00;
+        assert_eq!(bus.io_read(0x2137), 0x99);
+        assert!(!bus.ppu.slhv_latch);
+        assert_eq!(bus.ppu.ophct, 0);
+        assert_eq!(bus.ppu.opvct, 0);
+
+        bus.wrio = 0x80;
+        assert_eq!(bus.io_read(0x2137), 0x99);
+        assert!(bus.ppu.slhv_latch);
+        assert_eq!(bus.ppu.ophct, 323);
+        assert_eq!(bus.ppu.opvct, 123);
+        // Lecture des compteurs : bas puis haut (avec open bus PPU2 bits7-1).
+        bus.ppu.ppu2_open_bus = 0;
+        let h_lo = bus.io_read(0x213C);
+        let h_hi = bus.io_read(0x213C);
+        assert_eq!(h_lo, 0x43);
+        assert_eq!((u16::from(h_hi & 1) << 8) | u16::from(h_lo), 323);
+        let v_lo = bus.io_read(0x213D);
+        let v_hi = bus.io_read(0x213D);
+        assert_eq!(v_lo, 123);
+        assert_eq!((u16::from(v_hi & 1) << 8) | u16::from(v_lo), 123);
+
+        // Latch par retombée de WRIO.7 ($4201) avec GetCycle courant.
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.v_line = 77;
+        bus.h_dot = 50;
+        bus.dot_phase = 0; // hClock=200 -> cycle=50
+        bus.wrio = 0x80;
+        bus.io_write(0x4201, 0x7F);
+        assert!(bus.ppu.slhv_latch);
+        assert_eq!(bus.ppu.ophct, 50);
+        assert_eq!(bus.ppu.opvct, 77);
+        // Front montant : pas de latch.
+        bus.ppu.ophct = 0;
+        bus.ppu.opvct = 0;
+        bus.ppu.slhv_latch = false;
+        bus.v_line = 88;
+        bus.h_dot = 100;
+        bus.wrio = 0x00;
+        bus.io_write(0x4201, 0x80);
+        assert!(!bus.ppu.slhv_latch);
+        assert_eq!(bus.ppu.ophct, 0);
+        assert_eq!(bus.ppu.opvct, 0);
+    }
+
+    #[test]
+    fn cgram_oam_vram_ports_through_bus() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        bus.ppu.inidisp = 0x80;
+        // Écriture CGRAM via $2121/$2122 puis lecture via $213B (bas/haut).
+        bus.cpu_write(0x2121, 0x05);
+        bus.cpu_write(0x2122, 0x34);
+        bus.cpu_write(0x2122, 0x92);
+        assert_eq!(bus.ppu.cgram[5], 0x1234);
+        bus.cpu_write(0x2121, 0x05);
+        assert_eq!(bus.cpu_read(0x213B), 0x34);
+        assert_eq!(bus.cpu_read(0x213B), 0x12);
+        assert_eq!(bus.ppu.cgadd, 6);
+
+        // VRAM : écriture d'un mot via $2118/$2119 (VMAIN.7=1 : incrément
+        // sur le second octet) puis prélecture $2116/$2117 et lecture
+        // $2139/$213A.
+        bus.cpu_write(0x2115, 0x80);
+        bus.cpu_write(0x2116, 0x00);
+        bus.cpu_write(0x2117, 0x03);
+        bus.cpu_write(0x2118, 0xCD);
+        bus.cpu_write(0x2119, 0xAB);
+        assert_eq!(bus.ppu.vram[0x300], 0xABCD);
+        assert_eq!(bus.ppu.vmadd, 0x301);
+        bus.cpu_write(0x2116, 0x00);
+        bus.cpu_write(0x2117, 0x03);
+        assert_eq!(bus.cpu_read(0x2139), 0xCD);
+        assert_eq!(bus.cpu_read(0x213A), 0xAB);
     }
 }

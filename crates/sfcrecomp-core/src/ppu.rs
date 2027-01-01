@@ -145,6 +145,14 @@ pub struct Ppu {
     pub opvct_toggle: bool,
     pub time_over: bool,
     pub range_over: bool,
+    /// Dernière valeur lue sur les registres PPU1 ($2134-6, $2138-A, $213E).
+    /// Visible sur les lectures miroirs (masque `addr & $210F`) et dans
+    /// STAT77 bit 4, indépendamment de l'open bus CPU externe.
+    pub ppu1_open_bus: u8,
+    /// Dernière valeur lue sur les registres PPU2 ($213B-D, $213F).
+    /// Fournit le bit 7 de RDCGRAM haut et les bits inutilisés des compteurs
+    /// H/V et de STAT78 bit 5.
+    pub ppu2_open_bus: u8,
 
     // Pipeline de prélecture BG (modèle Mesen).
     layer_data: [[TileData; 33]; 4],
@@ -301,6 +309,8 @@ impl Ppu {
         w.bool(self.opvct_toggle);
         w.bool(self.time_over);
         w.bool(self.range_over);
+        w.u8(self.ppu1_open_bus);
+        w.u8(self.ppu2_open_bus);
 
         // Pipeline de prélecture BG.
         for layer in &self.layer_data {
@@ -453,6 +463,8 @@ impl Ppu {
         ppu.opvct_toggle = r.bool()?;
         ppu.time_over = r.bool()?;
         ppu.range_over = r.bool()?;
+        ppu.ppu1_open_bus = r.u8()?;
+        ppu.ppu2_open_bus = r.u8()?;
 
         for layer in &mut ppu.layer_data {
             for td in layer {
@@ -619,6 +631,8 @@ impl Ppu {
             opvct_toggle: false,
             time_over: false,
             range_over: false,
+            ppu1_open_bus: 0,
+            ppu2_open_bus: 0,
             layer_data: [[TileData::default(); 33]; 4],
             h_offset: 0,
             v_offset: 0,
@@ -773,6 +787,8 @@ impl Ppu {
         self.opvct_toggle = false;
         self.time_over = false;
         self.range_over = false;
+        self.ppu1_open_bus = 0;
+        self.ppu2_open_bus = 0;
         self.layer_data = [[TileData::default(); 33]; 4];
         self.h_offset = 0;
         self.v_offset = 0;
@@ -1042,19 +1058,42 @@ impl Ppu {
         }
     }
 
+    /// Première scanline de VBlank de la trame courante (225 ou 240 en
+    /// overscan), comme `_vblankStartScanline`/`_nmiScanline` de Mesen.
+    fn vblank_start_scanline(&self) -> u16 {
+        if self.overscan_frame { 240 } else { 225 }
+    }
+
+    fn in_vblank_window(&self) -> bool {
+        self.vblank || self.cur_scanline >= self.vblank_start_scanline()
+    }
+
+    /// Recharge le buffer de lecture VRAM depuis l'adresse courante (après
+    /// `$2116/$2117` ou avant incrément sur lecture `$2139/$213A`).
+    /// Hors période d'accès VRAM (rendu actif sans forced blank), le buffer
+    /// est vidé à 0 comme dans MesenCE.
+    fn update_vram_read_buffer(&mut self) {
+        self.vram_latch = if self.vram_accessible() {
+            let mapped = self.map_vram_addr(self.vmadd);
+            self.vram[mapped as usize]
+        } else {
+            0
+        };
+    }
+
+    /// Incrémente l'adresse VRAM sans toucher au buffer de prélecture
+    /// (les écritures `$2118/$2119` ne déclenchent aucun prefetch).
     fn vram_inc(&mut self) {
         let step = self.vram_step();
-        self.vmadd = self.vmadd.wrapping_add(step);
-        let mapped = self.map_vram_addr(self.vmadd);
-        self.vram_latch = self.vram[mapped as usize];
+        self.vmadd = self.vmadd.wrapping_add(step) & 0x7FFF;
     }
 
     fn vram_accessible(&self) -> bool {
-        self.inidisp & 0x80 != 0 || self.vblank
+        self.inidisp & 0x80 != 0 || self.in_vblank_window()
     }
 
     fn can_access_cgram(&self) -> bool {
-        self.vblank
+        self.in_vblank_window()
             || self.cur_scanline == 0
             || self.inidisp & 0x80 != 0
             || self.cur_h_clock < 88
@@ -1670,10 +1709,9 @@ impl Ppu {
     pub fn write_reg(&mut self, reg: u16, val: u8) {
         match reg {
             0x00 => {
-                if self.inidisp & 0x80 != 0
-                    && self.vblank
-                    && (self.cur_scanline == 225 || self.cur_scanline == 240)
-                {
+                if self.inidisp & 0x80 != 0 && self.cur_scanline == self.vblank_start_scanline() {
+                    // Forced blank écrit sur la première ligne de VBlank :
+                    // réinitialise l'adresse OAM interne (Mesen/hardware).
                     self.oam_internal = (self.oam_word_addr() & 0x1FF) << 1;
                 }
                 self.inidisp = val;
@@ -1714,12 +1752,12 @@ impl Ppu {
             0x0D..=0x14 => self.write_scroll(reg, val),
             0x15 => self.vmain = val,
             0x16 => {
-                self.vmadd = (self.vmadd & 0xFF00) | val as u16;
-                self.vram_latch = self.vram[self.map_vram_addr(self.vmadd) as usize];
+                self.vmadd = (self.vmadd & 0x7F00) | val as u16;
+                self.update_vram_read_buffer();
             }
             0x17 => {
-                self.vmadd = (self.vmadd & 0x00FF) | ((val as u16) << 8);
-                self.vram_latch = self.vram[self.map_vram_addr(self.vmadd) as usize];
+                self.vmadd = (self.vmadd & 0x00FF) | (((val & 0x7F) as u16) << 8);
+                self.update_vram_read_buffer();
             }
             0x18 => {
                 self.vram_write_latch = val;
@@ -1800,7 +1838,7 @@ impl Ppu {
     }
 
     fn get_oam_address(&self) -> u16 {
-        if self.inidisp & 0x80 != 0 || self.vblank {
+        if self.inidisp & 0x80 != 0 || self.cur_scanline >= self.vblank_start_scanline() {
             self.oam_internal
         } else if self.cur_h_clock <= 255 * 4 {
             (self.oam_evaluation_index as u16) << 2
@@ -1821,7 +1859,7 @@ impl Ppu {
                 self.oam_latch = val;
             }
         }
-        if self.inidisp & 0x80 == 0 && self.cur_scanline < 225 {
+        if self.inidisp & 0x80 == 0 && self.cur_scanline < self.vblank_start_scanline() {
             oam_addr = 0x200 | ((oam_addr & 0x1F0) >> 4);
         }
         if oam_addr >= 512 {
@@ -1885,22 +1923,47 @@ impl Ppu {
     }
 
     fn update_mpy(&mut self) {
-        self.mpy = (self.m7[0] as i32) * (self.m7b_factor as i32);
+        self.mpy = self.m7_multiply_result();
     }
 
-    /// Lecture registres $2134-$213F (reg = adresse - $2100).
-    pub fn read_reg(&mut self, reg: u16, open_bus: u8) -> u8 {
-        match reg {
-            0x34 => (self.mpy & 0xFF) as u8,
-            0x35 => ((self.mpy >> 8) & 0xFF) as u8,
-            0x36 => ((self.mpy >> 16) & 0xFF) as u8,
-            0x37 => {
-                // SLHV : verrouille les compteurs H/V (via Bus qui fournit
-                // les valeurs courantes avant lecture).
-                self.slhv_latch = true;
+    /// Produit Mode 7 signé lu par `$2134-$2136` :
+    /// `(int16)M7A * ((int16)M7B >> 8)`, calculé à la lecture comme MesenCE.
+    fn m7_multiply_result(&self) -> i32 {
+        (self.m7[0] as i32) * ((self.m7[1] as i32) >> 8)
+    }
+
+    /// Lecture d'un registre PPU routé par le bus B (`$2000-$2FFF`, hors
+    /// ports APU/WRAM). `addr` est l'adresse 16 bits complète ; `wrio_bit7`
+    /// indique si `$4201.7` est à 1 (condition de latch SLHV et de son
+    /// acquittement par STAT78).
+    ///
+    /// Reproduit le décodage partiel `addr & $210F` de MesenCE pour les
+    /// miroirs des registres en écriture seule (retour de l'open bus PPU1) et
+    /// les open bus internes PPU1/PPU2.
+    pub fn read_reg(&mut self, addr: u16, open_bus: u8, wrio_bit7: bool) -> u8 {
+        match addr {
+            0x2134 => {
+                let v = (self.m7_multiply_result() & 0xFF) as u8;
+                self.ppu1_open_bus = v;
+                v
+            }
+            0x2135 => {
+                let v = ((self.m7_multiply_result() >> 8) & 0xFF) as u8;
+                self.ppu1_open_bus = v;
+                v
+            }
+            0x2136 => {
+                let v = ((self.m7_multiply_result() >> 16) & 0xFF) as u8;
+                self.ppu1_open_bus = v;
+                v
+            }
+            0x2137 => {
+                // SLHV : le latch lui-même est déclenché par le Bus avant
+                // l'appel, uniquement si $4201.7 est à 1. La lecture renvoie
+                // l'open bus CPU externe sans toucher aux open bus PPU.
                 open_bus
             }
-            0x38 => {
+            0x2138 => {
                 let oam_addr = self.get_oam_address();
                 let v = if oam_addr < 512 {
                     self.oam[oam_addr as usize]
@@ -1908,89 +1971,116 @@ impl Ppu {
                     self.oam[(0x200 | (oam_addr & 0x1F)) as usize]
                 };
                 self.oam_internal = (self.oam_internal + 1) & 0x3FF;
+                self.ppu1_open_bus = v;
                 v
             }
-            0x39 => {
+            0x2139 => {
                 let v = self.vram_latch as u8;
                 if self.vmain & 0x80 == 0 {
-                    let mapped = self.map_vram_addr(self.vmadd) as usize;
-                    self.vram_latch = self.vram[mapped];
+                    // Prefetch AVANT incrément, depuis l'adresse courante
+                    // (puis l'adresse avance sans re-prefetch).
+                    self.update_vram_read_buffer();
                     self.vram_inc();
                 }
+                self.ppu1_open_bus = v;
                 v
             }
-            0x3A => {
+            0x213A => {
                 let v = (self.vram_latch >> 8) as u8;
                 if self.vmain & 0x80 != 0 {
-                    let mapped = self.map_vram_addr(self.vmadd) as usize;
-                    self.vram_latch = self.vram[mapped];
+                    self.update_vram_read_buffer();
                     self.vram_inc();
                 }
+                self.ppu1_open_bus = v;
                 v
             }
-            0x3B => {
+            0x213B => {
                 let cg_addr = if self.can_access_cgram() {
                     self.cgadd
                 } else {
                     self.internal_cgram_address
                 };
                 let w = self.cgram[(cg_addr & 0xFF) as usize];
-                if !self.cgram_byte {
+                let v = if !self.cgram_byte {
                     self.cgram_byte = true;
-                    (w & 0xFF) as u8 | (open_bus & 0x80)
+                    // Octet bas complet (pas d'injection d'open bus).
+                    (w & 0xFF) as u8
                 } else {
                     self.cgram_byte = false;
                     let hi = ((w >> 8) & 0x7F) as u8;
                     self.cgadd = (self.cgadd + 1) & 0xFF;
-                    hi | (open_bus & 0x80)
-                }
+                    hi | (self.ppu2_open_bus & 0x80)
+                };
+                self.ppu2_open_bus = v;
+                v
             }
-            0x3C => {
-                if !self.ophct_toggle {
+            0x213C => {
+                let v = if !self.ophct_toggle {
                     self.ophct_toggle = true;
-                    self.ophct as u8
+                    (self.ophct & 0xFF) as u8
                 } else {
                     self.ophct_toggle = false;
-                    ((self.ophct >> 8) & 0x01) as u8 | (open_bus & 0xFE)
-                }
+                    ((self.ophct >> 8) & 0x01) as u8 | (self.ppu2_open_bus & 0xFE)
+                };
+                self.ppu2_open_bus = v;
+                v
             }
-            0x3D => {
-                if !self.opvct_toggle {
+            0x213D => {
+                let v = if !self.opvct_toggle {
                     self.opvct_toggle = true;
-                    self.opvct as u8
+                    (self.opvct & 0xFF) as u8
                 } else {
                     self.opvct_toggle = false;
-                    ((self.opvct >> 8) & 0x01) as u8 | (open_bus & 0xFE)
-                }
+                    ((self.opvct >> 8) & 0x01) as u8 | (self.ppu2_open_bus & 0xFE)
+                };
+                self.ppu2_open_bus = v;
+                v
             }
-            0x3E => {
-                let mut v = 0x01u8; // version PPU1
+            0x213E => {
+                let mut v = 0x01u8; // version PPU1 (5c77)
                 if self.range_over {
                     v |= 0x40;
                 }
                 if self.time_over {
                     v |= 0x80;
                 }
-                v |= open_bus & 0x10;
+                v |= self.ppu1_open_bus & 0x10;
+                self.ppu1_open_bus = v;
                 v
             }
-            0x3F => {
-                let mut v = 0x03u8; // version PPU2
+            0x213F => {
+                let mut v = 0x03u8; // version PPU2 (5c78)
                 if self.field {
                     v |= 0x80;
                 }
                 if self.slhv_latch {
                     v |= 0x40;
                 }
+                v |= self.ppu2_open_bus & 0x20;
                 if matches!(self.region, Region::Pal) {
                     v |= 0x10;
                 }
-                self.slhv_latch = false;
+                // Le latch H/V n'est acquitté que si WRIO.7 est à 1.
+                if wrio_bit7 {
+                    self.slhv_latch = false;
+                }
+                // Les sélecteurs bas/haut sont toujours remis à zéro.
                 self.ophct_toggle = false;
                 self.opvct_toggle = false;
+                self.ppu2_open_bus = v;
                 v
             }
-            _ => open_bus,
+            _ => {
+                // MesenCE : $21x4-6 et $21x8-A (décodage partiel
+                // `addr & $210F`) renvoient l'open bus PPU1 complet ; les
+                // autres registres en écriture seule renvoient l'open bus CPU.
+                let reg = addr & 0x210F;
+                if matches!(reg, 0x2104..=0x2106 | 0x2108..=0x210A) {
+                    self.ppu1_open_bus
+                } else {
+                    open_bus
+                }
+            }
         }
     }
 
@@ -6326,5 +6416,291 @@ mod tests {
         let before = prov.calls();
         ppu.prepare_line(1, 0);
         assert_eq!(prov.calls(), before);
+    }
+
+    #[test]
+    fn ppu_cgram_read_shared_latch_and_openbus() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.inidisp = 0x80;
+        ppu.write_reg(0x21, 0x05);
+        ppu.write_reg(0x22, 0x34);
+        ppu.write_reg(0x22, 0x92); // bit7 masqué -> 0x12
+        assert_eq!(ppu.cgram[5], 0x1234);
+        assert_eq!(ppu.cgadd, 6);
+        assert!(!ppu.cgram_byte);
+
+        // Octet bas : 8 bits complets, sans open bus externe ni bit7 PPU2.
+        ppu.ppu2_open_bus = 0x80;
+        ppu.write_reg(0x21, 0x05);
+        assert_eq!(ppu.read_reg(0x213B, 0xFF, false), 0x34);
+        assert_eq!(ppu.ppu2_open_bus, 0x34);
+        assert!(ppu.cgram_byte);
+        assert_eq!(ppu.cgadd, 5);
+        // Octet haut : 7 bits + bit7 de l'open bus PPU2.
+        assert_eq!(ppu.read_reg(0x213B, 0xAA, false), 0x12);
+        assert_eq!(ppu.ppu2_open_bus, 0x12);
+        assert!(!ppu.cgram_byte);
+        assert_eq!(ppu.cgadd, 6);
+
+        // Le bit7 de l'octet bas alimente le bit7 PPU2 du prochain octet haut.
+        ppu.cgram[6] = 0x1280;
+        ppu.write_reg(0x21, 0x06);
+        assert_eq!(ppu.read_reg(0x213B, 0, false), 0x80);
+        assert_eq!(ppu.ppu2_open_bus, 0x80);
+        assert_eq!(ppu.read_reg(0x213B, 0, false), 0x92);
+        assert_eq!(ppu.ppu2_open_bus, 0x92);
+        assert_eq!(ppu.cgadd, 7);
+
+        // Le flip-flop est partagé entre écriture $2122 et lecture $213B :
+        // une écriture basse suivie d'une lecture devient une lecture haute.
+        ppu.cgram_byte = false;
+        ppu.ppu2_open_bus = 0;
+        ppu.write_reg(0x21, 0x0A);
+        ppu.cgram[0x0A] = 0x0042;
+        ppu.write_reg(0x22, 0x11); // bas en attente
+        assert_eq!(ppu.cgram_latch, 0x11);
+        assert!(ppu.cgram_byte);
+        assert_eq!(ppu.read_reg(0x213B, 0, false), 0x00);
+        assert_eq!(ppu.cgadd, 0x0B);
+        assert!(!ppu.cgram_byte);
+        assert_eq!(ppu.cgram[0x0A], 0x0042);
+
+        // Fenêtre d'accès CGRAM : pendant le rendu actif hors HBlank, la
+        // lecture utilise l'adresse CGRAM interne du PPU au lieu de CGADD.
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.inidisp = 0x0F;
+        ppu.cur_scanline = 10;
+        ppu.cur_h_clock = 500;
+        ppu.cgadd = 0x22;
+        ppu.internal_cgram_address = 0x33;
+        ppu.cgram[0x22] = 0x1111;
+        ppu.cgram[0x33] = 0x2222;
+        assert_eq!(ppu.read_reg(0x213B, 0, false), 0x22);
+        ppu.write_reg(0x21, 0x22);
+        ppu.cur_h_clock = 20; // < 88 : accès autorisé
+        assert_eq!(ppu.read_reg(0x213B, 0, false), 0x11);
+    }
+
+    #[test]
+    fn ppu_oam_read_ppu1_openbus_and_mirrors() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.inidisp = 0x80;
+        ppu.oam[0x12] = 0xA0;
+        ppu.oam_internal = 0x12;
+        assert_eq!(ppu.read_reg(0x2138, 0x55, false), 0xA0);
+        assert_eq!(ppu.oam_internal, 0x13);
+        assert_eq!(ppu.ppu1_open_bus, 0xA0);
+        // Table haute OAM (adresse >= 0x200) : index masqué sur 5 bits.
+        ppu.oam[0x205] = 0xB1;
+        ppu.oam_internal = 0x205;
+        assert_eq!(ppu.read_reg(0x2138, 0x55, false), 0xB1);
+        assert_eq!(ppu.oam_internal, 0x206);
+        assert_eq!(ppu.ppu1_open_bus, 0xB1);
+
+        // Miroirs `addr & $210F` des registres en écriture seule : open bus PPU1.
+        ppu.oam[0x00] = 0xA0;
+        ppu.oam_internal = 0;
+        assert_eq!(ppu.read_reg(0x2138, 0x55, false), 0xA0);
+        for addr in [
+            0x2104u16, 0x2105, 0x2106, 0x2108, 0x2109, 0x210A, 0x2114, 0x2115, 0x2116, 0x2118,
+            0x2119, 0x211A, 0x2124, 0x2125, 0x2126, 0x2128, 0x2129, 0x212A, 0x2184, 0x2304, 0x2F04,
+        ] {
+            assert_eq!(
+                ppu.read_reg(addr, 0x55, false),
+                0xA0,
+                "miroir PPU1 attendu à ${addr:04X}"
+            );
+        }
+        for addr in [
+            0x2100u16, 0x2101, 0x2117, 0x211B, 0x212F, 0x2130, 0x2137, 0x2204, 0x2404,
+        ] {
+            assert_eq!(
+                ppu.read_reg(addr, 0x55, false),
+                0x55,
+                "open bus CPU attendu à ${addr:04X}"
+            );
+        }
+
+        // STAT77 : version PPU1 = 1, bits 6/7 overflow, bit4 = PPU1 open bus.
+        ppu.time_over = false;
+        ppu.range_over = true;
+        ppu.ppu1_open_bus = 0x00;
+        assert_eq!(ppu.read_reg(0x213E, 0xFF, false), 0x41);
+        assert_eq!(ppu.ppu1_open_bus, 0x41);
+        ppu.time_over = true;
+        ppu.range_over = false;
+        ppu.ppu1_open_bus = 0x10;
+        assert_eq!(ppu.read_reg(0x213E, 0x00, false), 0x91);
+        assert_eq!(ppu.read_reg(0x2104, 0x00, false), 0x91);
+    }
+
+    #[test]
+    fn ppu_counters_stat78_latch_and_openbus() {
+        let mut ppu = Ppu::new(Region::Pal);
+        ppu.ophct = 0x0183;
+        ppu.opvct = 0x02AB;
+        ppu.ppu2_open_bus = 0;
+        assert_eq!(ppu.read_reg(0x213C, 0x55, false), 0x83);
+        assert_eq!(ppu.ppu2_open_bus, 0x83);
+        assert_eq!(ppu.read_reg(0x213C, 0x55, false), 0x83);
+        assert_eq!(ppu.ppu2_open_bus, 0x83);
+        assert_eq!(ppu.read_reg(0x213D, 0x55, false), 0xAB);
+        assert_eq!(ppu.ppu2_open_bus, 0xAB);
+        // bit0 = bit8 de OPVCT (0), bits7-1 = open bus PPU2 (0xAB & 0xFE).
+        assert_eq!(ppu.read_reg(0x213D, 0x55, false), 0xAA);
+        assert_eq!(ppu.ppu2_open_bus, 0xAA);
+
+        ppu.field = true;
+        ppu.slhv_latch = true;
+        ppu.ppu2_open_bus = 0x20;
+        let v = ppu.read_reg(0x213F, 0x00, false);
+        assert_eq!(v, 0x80 | 0x40 | 0x20 | 0x10 | 0x03);
+        assert_eq!(ppu.ppu2_open_bus, v);
+        assert!(ppu.slhv_latch, "latch non acquitté sans WRIO.7");
+        assert!(!ppu.ophct_toggle && !ppu.opvct_toggle);
+
+        let v2 = ppu.read_reg(0x213F, 0x00, true);
+        assert_eq!(v2 & 0x40, 0x40);
+        assert!(!ppu.slhv_latch);
+        let v3 = ppu.read_reg(0x213F, 0x00, true);
+        assert_eq!(v3 & 0x40, 0x00);
+
+        // STAT78 remet les sélecteurs bas/haut à zéro.
+        assert_eq!(ppu.read_reg(0x213C, 0, false), 0x83); // bas -> toggle true
+        let _ = ppu.read_reg(0x213F, 0, true);
+        assert_eq!(ppu.read_reg(0x213C, 0, false), 0x83); // bas à nouveau
+
+        // Le latch H/V ne remet pas le sélecteur à zéro.
+        ppu.ophct_toggle = true;
+        ppu.latch_counters(0x0123, 0x0045);
+        assert!(ppu.ophct_toggle);
+        assert_eq!(ppu.ophct, 0x0123);
+        assert_eq!(ppu.opvct, 0x0045);
+        assert!(ppu.slhv_latch);
+    }
+
+    #[test]
+    fn ppu_vram_prefetch_before_increment_and_no_prefetch_on_write() {
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.vram[0x100] = 0x1234;
+        ppu.vram[0x101] = 0x5678;
+        ppu.vram[0x102] = 0x9ABC;
+        ppu.vram[0x103] = 0xDEF0;
+
+        // Incrément sur $2139 (VMAIN.7=0), pas de prefetch sur hauts.
+        ppu.write_reg(0x15, 0x00);
+        ppu.write_reg(0x16, 0x00);
+        ppu.write_reg(0x17, 0x01); // VMADD=0x100, buffer=0x1234
+        assert_eq!(ppu.vmadd, 0x100);
+        assert_eq!(ppu.vram_latch, 0x1234);
+        assert_eq!(ppu.read_reg(0x2139, 0, false), 0x34);
+        assert_eq!(ppu.vmadd, 0x101);
+        assert_eq!(ppu.vram_latch, 0x1234);
+        assert_eq!(ppu.read_reg(0x213A, 0, false), 0x12);
+        assert_eq!(ppu.vmadd, 0x101);
+        // Low suivant : renvoie l'ancien buffer, prefetch de l'adresse
+        // courante (0x101) AVANT incrément -> buffer = 0x5678, addr=0x102.
+        assert_eq!(ppu.read_reg(0x2139, 0, false), 0x34);
+        assert_eq!(ppu.vram_latch, 0x5678);
+        assert_eq!(ppu.vmadd, 0x102);
+        assert_eq!(ppu.read_reg(0x213A, 0, false), 0x56);
+
+        // Les écritures $2118/19 incrémentent sans toucher au buffer.
+        ppu.write_reg(0x16, 0x02);
+        ppu.write_reg(0x17, 0x01); // VMADD=0x102, buffer=0x9ABC
+        assert_eq!(ppu.vram_latch, 0x9ABC);
+        ppu.write_reg(0x18, 0x11); // écrit 0x9A11 à 0x102, addr->0x103
+        assert_eq!(ppu.vram[0x102], 0x9A11);
+        assert_eq!(ppu.vmadd, 0x103);
+        assert_eq!(ppu.vram_latch, 0x9ABC);
+        ppu.write_reg(0x19, 0x22); // écrit 0x22 à 0x103 (VMAIN.7=0: pas d'inc)
+        assert_eq!(ppu.vram[0x103] >> 8, 0x22);
+        assert_eq!(ppu.vmadd, 0x103);
+        assert_eq!(ppu.vram_latch, 0x9ABC);
+
+        // Incrément sur $213A (VMAIN.7=1) : prefetch avant incrément sur haut.
+        ppu.write_reg(0x15, 0x80);
+        ppu.write_reg(0x16, 0x00);
+        ppu.write_reg(0x17, 0x01);
+        assert_eq!(ppu.vram_latch, 0x1234);
+        assert_eq!(ppu.read_reg(0x2139, 0, false), 0x34);
+        assert_eq!(ppu.vmadd, 0x100);
+        assert_eq!(ppu.read_reg(0x213A, 0, false), 0x12);
+        assert_eq!(ppu.vmadd, 0x101);
+        assert_eq!(ppu.vram_latch, 0x1234);
+        assert_eq!(ppu.read_reg(0x2139, 0, false), 0x34);
+        assert_eq!(ppu.vmadd, 0x101);
+        assert_eq!(ppu.read_reg(0x213A, 0, false), 0x12);
+        assert_eq!(ppu.vmadd, 0x102);
+        assert_eq!(ppu.vram_latch, 0x5678);
+
+        // Adresse VRAM sur 15 bits (bit15 masqué) et wrap 0x7FFF -> 0.
+        ppu.write_reg(0x15, 0x00);
+        ppu.write_reg(0x16, 0xFF);
+        ppu.write_reg(0x17, 0x80); // bit7 ignoré -> adresse 0x00FF
+        assert_eq!(ppu.vmadd, 0x00FF);
+        ppu.write_reg(0x16, 0xFF);
+        ppu.write_reg(0x17, 0xFF);
+        assert_eq!(ppu.vmadd, 0x7FFF);
+        ppu.write_reg(0x18, 0x00); // incrément faible : wrap 0x7FFF -> 0
+        assert_eq!(ppu.vmadd, 0x0000);
+
+        // Hors accès VRAM (rendu actif sans forced blank), le prefetch
+        // recharge 0 ; l'incrément reste effectué.
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.inidisp = 0x0F;
+        ppu.cur_scanline = 100;
+        ppu.vblank = false;
+        ppu.vram[0x200] = 0xDEAD;
+        ppu.write_reg(0x15, 0x00);
+        ppu.write_reg(0x16, 0x00);
+        ppu.write_reg(0x17, 0x02);
+        assert_eq!(ppu.vram_latch, 0);
+        assert_eq!(ppu.read_reg(0x2139, 0, false), 0x00);
+        assert_eq!(ppu.vmadd, 0x201);
+        ppu.cur_scanline = 225; // fenêtre VBlank : prefetch autorisé
+        ppu.write_reg(0x16, 0x00);
+        ppu.write_reg(0x17, 0x02);
+        assert_eq!(ppu.vmadd, 0x200);
+        assert_eq!(ppu.vram_latch, 0xDEAD);
+    }
+
+    #[test]
+    fn ppu_oam_threshold_uses_vblank_start_and_overscan() {
+        // $2100 en forced blank ne réinitialise l'adresse OAM que sur la
+        // première ligne de VBlank (225 sans overscan, pas 240).
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.inidisp = 0x80;
+        ppu.oamadd_l = 0x10;
+        ppu.oamadd_h = 0;
+        ppu.overscan_frame = false;
+        ppu.oam_internal = 0xAA;
+        ppu.cur_scanline = 240;
+        ppu.write_reg(0x00, 0x80);
+        assert_eq!(ppu.oam_internal, 0xAA);
+        ppu.cur_scanline = 225;
+        ppu.oam_internal = 0xAA;
+        ppu.write_reg(0x00, 0x80);
+        assert_eq!(ppu.oam_internal, 0x20);
+
+        // En overscan (VBlank à 240), la copie haute table OAMDATA pendant
+        // le rendu reste active jusqu'à la ligne 239 incluse.
+        let mut ppu = Ppu::new(Region::Ntsc);
+        ppu.inidisp = 0x0F;
+        ppu.overscan_frame = true;
+        ppu.cur_scanline = 230;
+        ppu.cur_h_clock = 1100; // > 255*4 : adresse = oam_time_index << 2
+        ppu.oam_time_index = 4; // adresse 16 -> copie haute 0x201
+        ppu.oam[0x201] = 0;
+        ppu.write_reg(0x04, 0x99);
+        assert_eq!(ppu.oam[0x201], 0x99);
+        assert_eq!(ppu.oam_internal, 1);
+
+        ppu.cur_scanline = 240; // VBlank overscan : plus de copie haute
+        ppu.oam_time_index = 4;
+        ppu.oam[0x201] = 0;
+        ppu.write_reg(0x04, 0x55);
+        assert_eq!(ppu.oam[0x201], 0x00);
+        assert_eq!(ppu.oam_internal, 2);
     }
 }
