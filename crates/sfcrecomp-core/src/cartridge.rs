@@ -5,6 +5,7 @@
 //! région NTSC/PAL et taille de SRAM. ExHiROM et la base de cartouches
 //! (identification SHA-256/CRC32) viendront en M5–M6.
 
+use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -573,7 +574,31 @@ fn detect_mapping(rom: &[u8]) -> (Mapping, usize) {
         i32::MIN / 2
     };
 
-    if hi > lo {
+    // Le code de démarrage départage avant le header : un vecteur de reset
+    // sous $8000 ou menant à BRK/COP/WDM/STP/SBC long ne peut pas démarrer, et
+    // presque tous les jeux commencent par SEI, CLC, SEC ou un saut. *Batman -
+    // Revenge of the Joker* est ainsi une LoROM titrée à l'emplacement HiROM.
+    let boot_rank = |header: usize| {
+        let vector = rom.get(header + 0x3C..header + 0x3E);
+        let Some(reset) = vector.map(|v| usize::from(u16::from_le_bytes([v[0], v[1]]))) else {
+            return 0;
+        };
+        // $00:8000-FFFF : début du fichier en LoROM, offset identique en HiROM.
+        let offset = reset.wrapping_sub(if header == LOROM { 0x8000 } else { 0 });
+        match rom.get(offset) {
+            _ if reset < 0x8000 => 0,
+            None | Some(0x00 | 0x02 | 0x42 | 0xDB | 0xFF) => 0,
+            Some(0x78 | 0x18 | 0x38 | 0x4C | 0x5C) => 2,
+            Some(_) => 1,
+        }
+    };
+    let hirom = match boot_rank(HIROM).cmp(&boot_rank(LOROM)) {
+        Ordering::Greater => true,
+        Ordering::Less => false,
+        Ordering::Equal => hi > lo,
+    };
+
+    if hirom {
         (Mapping::HiRom, HIROM)
     } else {
         (Mapping::LoRom, LOROM)
@@ -639,6 +664,27 @@ mod tests {
         assert_eq!(cart.checksum, 0x1234);
         assert_eq!(cart.region, Region::Ntsc);
         assert_eq!(cart.reset_vector(), 0xA000);
+    }
+
+    #[test]
+    fn unbootable_reset_vector_overrides_header_score() {
+        // Header complet à l'emplacement HiROM mais vecteur de reset $1801.
+        let mut rom = make_hirom();
+        rom[0xFFFC..0xFFFE].copy_from_slice(&0x1801u16.to_le_bytes());
+        rom[0x0000] = 0xA9; // LDA #imm
+        rom[0x7FFC..0x7FFE].copy_from_slice(&0x8000u16.to_le_bytes());
+        let cart = Cartridge::from_bytes(rom).unwrap();
+        assert_eq!(cart.mapping, Mapping::LoRom);
+        assert_eq!(cart.reset_vector(), 0x8000);
+
+        // Vecteurs plausibles des deux côtés : la première instruction tranche.
+        let mut rom = make_hirom();
+        rom[0xFFFC..0xFFFE].copy_from_slice(&0x8011u16.to_le_bytes());
+        rom[0x8011] = 0xCC; // CPY abs
+        rom[0x7FFC..0x7FFE].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom[0x0000] = 0x78; // SEI
+        let cart = Cartridge::from_bytes(rom).unwrap();
+        assert_eq!(cart.mapping, Mapping::LoRom);
     }
 
     #[test]

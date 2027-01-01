@@ -626,6 +626,11 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   `$FFC0` ou `$FFC9`, ou lire le vecteur `$FFFE`, pour recharger du code. Sans
   cela, *Suzuka 8 Hours* et *Super Bases Loaded 2* restaient sur un écran noir.
   Test `program_can_return_to_ipl_monitor`.
+- **Détection LoROM/HiROM par le code de démarrage (2027-01-02)** : le vecteur de
+  reset et la première instruction départagent avant le score du header. Sur
+  11 353 fichiers locaux, 50 changent de mapping (betas, hacks, démos et
+  *Batman - Revenge of the Joker*) : 39 sont identiques à MesenCE sur 240 frames,
+  contre 15 avant.
 - **Parité recompilé avec entrées manette (2027-01-01)** : un bloc recompilé
   rend la main en fin de frame comme l'interpréteur. Test CI
   `recompiled_inputs_match_interpreter_at_frame_boundaries` (ROM synthétique
