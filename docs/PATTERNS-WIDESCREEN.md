@@ -280,15 +280,18 @@ qualitatifs/comptés).
 ### Recette `.bso` (à placer à côté de la ROM ou via `--bso`)
 
 ```
-w2s0W48S0i1I128o0p0b2B2c2C2m0
+w2s0W1609S0i0I0o1p1b1B1c2C3m0
 ```
+
+Variante historique validée en 352×224 : `w2s0W48S0i1I128o0p0b2B2c2C2m0`
+(équivalente en géométrie ; `W1609 o1 p1` exprime le ratio 16:9).
 
 Forme canonique complète (`WidescreenConfig::to_bso_string`) ; la forme
 abrégée équivalente est `w2s0W48`. Choix :
 
 | Clé | Valeur | Raison |
 |---|---|---|
-| `w` | `2` (Mode 7) | F-Zero est Mode 7 en course ; menus/écrans non-Mode 7 restent en 4:3 (marges backdrop, sprites clippés) |
+| `w` | `2` (Mode 7) | F-Zero est une trame Mode 7 mixte en course (piste Mode 7 + bande HUD/ciel Mode 1 par HDMA) ; les lignes non-Mode 7 de la trame suivent `b/B/c/C` (BG1/BG2 étendus), tandis que les menus non-Mode 7 restent natifs (marges backdrop, sprites clippés) |
 | `s` | `0` (safe) | laisse les sprites à cheval sur la zone native déborder dans les marges sans exposer les sprites hors zone |
 | `W` | `48` | 352×224, référence 16:9 SnesLab/bsnes-hd |
 | `S` | `0` | pas de stretch des fenêtres (le jeu n'adapte pas ses coordonnées) |

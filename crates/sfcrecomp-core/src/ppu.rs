@@ -209,6 +209,15 @@ pub struct Ppu {
     widescreen_config: WidescreenConfig,
     /// Marge horizontale de la trame courante (0 en mode natif).
     frame_margin: usize,
+    /// Trame considérée comme « scène Mode 7 » pour la clé BSO `w=2` :
+    /// vraie si le mode BG courant est 7 ou si la trame précédente a vu au
+    /// moins une ligne Mode 7 (jeux qui changent de mode BG par HDMA pendant
+    /// la trame, ex. F-Zero : bande HUD/ciel non-Mode 7 + piste Mode 7).
+    /// Non sérialisé : reconstruit par `begin_frame`/`prepare_line`.
+    frame_mode7: bool,
+    /// Indique qu'une ligne Mode 7 a été vue dans la trame en cours (sert à
+    /// amorcer `frame_mode7` de la trame suivante).
+    frame_saw_mode7: bool,
 }
 
 impl Ppu {
@@ -532,6 +541,8 @@ impl Ppu {
         if ppu.line_drawn > FB_MAX_W {
             return Err(format!("état invalide : line_drawn {}", ppu.line_drawn));
         }
+        ppu.frame_mode7 = (ppu.bgmode & 7) == 7;
+        ppu.frame_saw_mode7 = ppu.frame_mode7;
         Ok(ppu)
     }
 
@@ -650,6 +661,8 @@ impl Ppu {
             widescreen_requested: false,
             widescreen_config: WidescreenConfig::default(),
             frame_margin: 0,
+            frame_mode7: false,
+            frame_saw_mode7: false,
         }
     }
 
@@ -779,6 +792,8 @@ impl Ppu {
         self.height = 239;
         self.crop_auto_black = [[false; 2]; 4];
         self.frame_margin = 0;
+        self.frame_mode7 = false;
+        self.frame_saw_mode7 = false;
         self.line_prepared = false;
         self.line_drawn = 0;
     }
@@ -873,6 +888,9 @@ impl Ppu {
     /// conserver l'autre champ. Le nettoyage des bandes noires est différé à
     /// `send_frame` (après le hash de trame), comme `SendFrame` de Mesen.
     pub fn begin_frame(&mut self, visible_lines: usize, overscan: bool) {
+        let start_mode7 = (self.bgmode & 7) == 7;
+        self.frame_mode7 = start_mode7 || self.frame_saw_mode7;
+        self.frame_saw_mode7 = start_mode7;
         std::mem::swap(&mut self.fb, &mut self.fb_backup);
         if self.interlaced_frame {
             self.fb[..FB_MAX_BYTES].copy_from_slice(&self.fb_backup[..FB_MAX_BYTES]);
@@ -1313,7 +1331,7 @@ impl Ppu {
         let margin = self.frame_margin.min(WIDESCREEN_MAX_MARGIN) as i32;
         let mode = match self.widescreen_config.mode {
             WsMode::None => return SpriteWindow::Native,
-            WsMode::Mode7 if (self.bgmode & 7) != 7 => WsObj::Clip,
+            WsMode::Mode7 if !(self.frame_mode7 || (self.bgmode & 7) == 7) => WsObj::Clip,
             _ => self.widescreen_config.sprites,
         };
         SpriteWindow::Wide { mode, margin }
@@ -2010,7 +2028,8 @@ impl Ppu {
     fn wide_marker_active(&self) -> bool {
         self.frame_margin > 0
             && self.widescreen_config.marker.kind != WsMarkerKind::Off
-            && !(self.widescreen_config.mode == WsMode::Mode7 && (self.bgmode & 7) != 7)
+            && !(self.widescreen_config.mode == WsMode::Mode7
+                && !(self.frame_mode7 || (self.bgmode & 7) == 7))
     }
 
     /// Applique le marqueur `m` à un pixel de sortie (ligne `row`, colonne
@@ -2053,6 +2072,9 @@ impl Ppu {
     }
 
     pub fn prepare_line(&mut self, v_line: u16, _row: usize) {
+        if (self.bgmode & 7) == 7 {
+            self.frame_saw_mode7 = true;
+        }
         self.line_prepared = true;
         self.line_v = v_line;
         self.line_drawn = 0;
@@ -2752,10 +2774,15 @@ impl Ppu {
         if self.frame_margin == 0 || (self.bgmode & 7) == 7 {
             return None;
         }
-        if self.widescreen_config.mode != WsMode::All {
-            return None;
+        match self.widescreen_config.mode {
+            WsMode::All => Some(self.widescreen_config.bg[layer]),
+            // Trame Mode 7 mixte (changement de mode par HDMA, ex. F-Zero) :
+            // les lignes non-Mode 7 de la bande HUD/ciel suivent les
+            // politiques bg[] de la scène Mode 7. Une trame non-Mode 7
+            // (menus) reste sans extension en mode `w2`.
+            WsMode::Mode7 if self.frame_mode7 => Some(self.widescreen_config.bg[layer]),
+            _ => None,
         }
-        Some(self.widescreen_config.bg[layer])
     }
 
     /// La couche `layer` est-elle étendue dans les marges pour la ligne
@@ -2843,6 +2870,14 @@ impl Ppu {
     /// dans la tilemap 64 tuiles (512 px) sans rebouclage de bord.
     fn wide_column_in_map(&self, layer: usize, column: i32) -> bool {
         if (self.bgmode & 7) == 7 {
+            return true;
+        }
+        // Trame Mode 7 mixte (ex. bande HUD/ciel de F-Zero en mode `w2`) :
+        // les lignes non-Mode 7 font partie d'une scène Mode 7 et leur
+        // tilemap 64 tuiles est statique ; le rebouclage matériel de la
+        // carte est autorisé comme pour une carte 32 tuiles. Les scènes 2D
+        // streamées (mode `w1`) restent fail-closed hors carte.
+        if self.widescreen_config.mode == WsMode::Mode7 && self.frame_mode7 {
             return true;
         }
         if self.bgsc[layer] & 1 == 0 {
@@ -5529,6 +5564,45 @@ mod tests {
         ppu32.begin_frame(224, false);
         assert!(ppu32.wide_bg_layer_enabled(0, 0));
         assert_eq!(ppu32.compute_wide_rgb(260, 0), RED);
+    }
+
+    #[test]
+    fn mode7_mixed_frame_extends_hud_band_and_static_map_wraps() {
+        let mut ppu = bg_scene(0x11, 0x0020, 0);
+        ppu.set_widescreen(true);
+        let mut cfg = all_bg1(BgWs::On);
+        cfg.mode = WsMode::Mode7;
+        ppu.set_widescreen_config(cfg);
+        // Trame Mode 7 (ex. F-Zero) : la trame commence en Mode 7 puis une
+        // bande HUD/ciel passe en Mode 1 par HDMA.
+        ppu.bgmode = 7;
+        ppu.begin_frame(224, false);
+        assert!(ppu.frame_mode7);
+        ppu.bgmode = 1;
+        ppu.bg_hofs[0] = 0x0020;
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), RED);
+        // Carte 64 tuiles statique de la bande non-Mode 7 : le rebouclage
+        // matériel est autorisé dans une trame Mode 7 mixte.
+        ppu.bg_hofs[0] = 0x00FC;
+        assert!(ppu.wide_column_in_map(0, 64));
+        // Trame de menu non-Mode 7 : en w2, pas d'extension (marges
+        // backdrop) une fois la trame précédente sans Mode 7.
+        ppu.bgmode = 1;
+        ppu.begin_frame(224, false); // trame de transition (1 frame de lag)
+        ppu.prepare_line(1, 0);
+        ppu.begin_frame(224, false);
+        assert!(!ppu.frame_mode7);
+        assert!(!ppu.wide_bg_layer_enabled(0, 0));
+        assert_eq!(ppu.compute_wide_rgb(260, 0), BLUE);
+        assert!(!ppu.wide_column_in_map(0, 64));
+        // Une ligne Mode 7 vue dans la trame arme la trame suivante.
+        ppu.bgmode = 7;
+        ppu.prepare_line(1, 0);
+        ppu.bgmode = 1;
+        ppu.begin_frame(224, false);
+        assert!(ppu.frame_mode7);
+        assert!(ppu.wide_bg_layer_enabled(0, 0));
     }
 
     #[test]

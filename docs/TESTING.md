@@ -566,6 +566,20 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   recompilé + profil local via `--input` (commentaires `#`), reprise d'un
   état 4:3 frame 2480 avec `--widescreen --bso` → 100/100 hashes identiques
   au run continu (aucun hash/asset commercial versionné).
+- **Correctif PPU — trames Mode 7 mixtes en `w2` (2027-01-01)** :
+  détection d'une trame Mode 7 mixte (changement de mode BG par HDMA, ex.
+  *F-Zero* : bande HUD/ciel Mode 1 + piste Mode 7) ; en `w2`, les lignes
+  non-Mode 7 de cette trame suivent les politiques `b/B/c/C` tandis que les
+  trames non-Mode 7 (menus) restent natives (marges backdrop, sprites
+  clipés) ; rebouclage matériel autorisé pour les cartes 64 tuiles statiques
+  des trames Mode 7 mixtes (les scènes 2D streamées `w1` restent
+  fail-closed). Test cœur
+  `mode7_mixed_frame_extends_hud_band_and_static_map_wraps` ; validation
+  locale *F-Zero (E) [b1]* : `w2s0W1609S0i0I0o1p1b1B1c2C3m0`, centre
+  256×224 = 4:3 natif (0 diff course/menu), aucune ligne de marge noire en
+  course/virage (`right`/`left`), menus 100 % natifs (marges noires).
+  Limite connue : une trame de transition après une scène Mode 7 peut être
+  classée Mode 7 (1 frame de latence).
 - **UI — éditeur BSO par jeu (2027-01-01)** : modale `Éditeur BSO`
   (`E`/clic sur la ligne BSO), édition des clés `w/W/s/b/B/c/C/i/I/S/o/p/m`,
   aperçu `.bso` canonique, écriture atomique près de la ROM (`<rom>.bso` ou

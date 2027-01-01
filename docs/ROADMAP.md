@@ -398,6 +398,13 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 
 ### M5-D — Reste des outils et confort (existant, ~4–6 sem.)
 
+> **Correctif PPU Mode 7 mixte (2027-01-01)** : en `w2`, une trame Mode 7
+> qui mélange des lignes non-Mode 7 (HDMA, ex. *F-Zero*) étend ces lignes
+> selon `b/B/c/C` ; les menus non-Mode 7 restent natifs. Rebouclage des
+> cartes 64 tuiles statiques en trame Mode 7 mixte. Recette F-Zero :
+> `w2s0W1609S0i0I0o1p1b1B1c2C3m0` (centre 0 diff, marges course/virages
+> remplies, menus natifs).
+>
 > **UI-2/UI-3 (2027-01-01, partiel)** : sélecteur de shaders GLSL dans
 > l'overlay F1 (onglet Vidéo, presets sous `<config>/shaders/`) et la page
 > Réglages, éditeur `.bso` par jeu dans la bibliothèque (touche `E`/clic

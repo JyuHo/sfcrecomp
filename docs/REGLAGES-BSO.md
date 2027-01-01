@@ -45,8 +45,10 @@ Le format canonique produit par l'éditeur est
 
 - `0` : désactive le widescreen (même si la ROM est lancée avec
   `--widescreen`).
-- `2` (défaut bsnes-hd) : seules les scènes **Mode 7** sont étendues ; une
-  scène 2D (modes 0–6) garde ses marges en backdrop et ses sprites clipés.
+- `2` (défaut bsnes-hd) : les scènes **Mode 7** sont étendues (y compris
+  les trames mixtes où le jeu change de mode BG par HDMA : les lignes non
+  Mode 7 de la trame suivent alors `b`/`B`/`c`/`C`) ; une trame 2D non-Mode 7
+  (menus, écrans fixes) garde ses marges en backdrop et ses sprites clipés.
 - `1` : toutes les scènes sont étendues ; les couches 0–6 suivent alors
   `b`/`B`/`c`/`C` et les sprites `s` (en Mode 7, `bg[]` est ignoré : toujours
   étendu).
@@ -64,25 +66,34 @@ Le format canonique produit par l'éditeur est
 
 Certains jeux changent de mode d'affichage pendant la trame (HDMA) : sur
 *F-Zero*, la piste en bas est en Mode 7 mais la bande « HUD / ciel / ville »
-en haut est rendue par des couches BG d'un autre mode. Avec `w2` (« Mode 7
-uniquement »), seules les zones Mode 7 sont étendues : les marges de la bande
-haute restent en **backdrop noir**, ce qui donne deux rectangles noirs dans
-les coins supérieurs gauche et droit. Avec `w1` (« toutes scènes ») et des
-politiques `b`/`B` non désactivées (`b1B1` ou `b2B2`), ces couches sont
-étendues et les marges sont remplies (ciel/ville) ; le centre 256×224 reste
-inchangé.
+en haut est rendue par des couches BG d'un autre mode (Mode 1). La trame est
+reconnue comme **trame Mode 7 mixte** : en `w2`, les lignes non-Mode 7 de
+cette trame suivent les politiques `b`/`B`/`c`/`C` (avec `BG1`/`BG2` non
+désactivés, par ex. `b1B1`), donc la bande haute est étendue elle aussi. Les
+trames 2D non-Mode 7 (menus de sélection, écrans fixes) ne sont **pas**
+étendues en `w2` : elles restent au centre 256×224 avec marges backdrop et
+sprites clipés. En `w1`, les menus seraient étendus eux aussi (cadre SELECT
+et véhicules dupliqués dans les marges).
 
-![w2 laisse les coins hauts noirs, w1 les remplit](img/bso/w-scenes-mixtes.svg)
+![w2 + b1B1 : course étendue et menus natifs ; w1 étend aussi les menus](img/bso/w-scenes-mixtes.svg)
 
-| Désactivé (`w2`) | Activé (`w1`, corrigé) |
+| Recommandé (`w2` + `b1B1`) | `w1` (toutes scènes) |
 |---|---|
-| `w2s0W1609S0i0I0o1p1b1B1c2C3m0` — piste large, mais coins hauts noirs (marges non-Mode 7). | `w1s0W1609S0i0I0o1p1b1B1c2C3m0` — toute la largeur est remplie, coins hauts compris. |
+| `w2s0W1609S0i0I0o1p1b1B1c2C3m0` — course/titre en 16:9, coins hauts remplis ; menus natifs (marges backdrop). | `w1s0W1609S0i0I0o1p1b1B1c2C3m0` — course remplie, mais menus aussi étendus (cadre/véhicules dupliqués). |
 
-Sur ce type de scène, `i`/`I`/`S`/`m`/`s`/`o`/`p` ne changent pas ces coins
-noirs : seul le mode `w1` (avec `b`/`B` non `0`) étend la bande haute.
-Conséquence : les écrans non-Mode 7 du jeu (titre, menus, sélection) sont
-eux aussi étendus au lieu de rester en 4:3/backdrop. Le centre 256×224
-n'est jamais modifié.
+Pour *F-Zero* (Europe `[b1]`), la recette testée en course, en virage, sur
+l'écran titre et les menus est donc simplement :
+
+```text
+w2s0W1609S0i0I0o1p1b1B1c2C3m0
+```
+
+Le centre 256×224 reste identique au 4:3 (0 pixel de différence) et aucune
+ligne de marge entièrement noire n'apparaît en course ou en virage. En mode
+`w2`, les cartes 64 tuiles **statiques** des lignes non-Mode 7 d'une trame
+Mode 7 mixte rebouclent comme le matériel (évite un rectangle noir quand le
+défilement dépasse la carte) ; les scènes 2D streamées en `w1` restent
+fail-closed hors carte (voir [PATTERNS-WIDESCREEN.md](PATTERNS-WIDESCREEN.md)).
 
 ---
 
