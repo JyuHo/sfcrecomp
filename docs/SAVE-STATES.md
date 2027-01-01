@@ -24,7 +24,7 @@ frontend »).
 | Offset | Taille | Contenu |
 |---|---|---|
 | 0 | 8 | Magie ASCII `SFCSTATE` |
-| 8 | 2 | Version du format (`u16` LE), actuellement `STATE_VERSION = 2` |
+| 8 | 2 | Version du format (`u16` LE), actuellement `STATE_VERSION = 3` |
 | 10 | 4 | Longueur du payload en octets (`u32` LE) |
 | 14 | 8 | Checksum FNV-1a 64 du payload (`u64` LE) |
 | 22 | N | Payload (little-endian, ordre canonique) |
@@ -54,6 +54,8 @@ L'ordre des sections est fixe pour une version donnée :
      des bornes et de la cohérence phase/faute.
    - **SRAM** : longueur (`u32`) + octets. La longueur doit correspondre à
      `cart.sram_size()`.
+   - **Open bus PPU (v3)** : latches internes PPU1/PPU2, sérialisés avec la
+     section PPU (voir `docs/QUIRKS.md`).
    - **PPU** : région, VRAM 64 Kio (`32768 × u16`), CGRAM (256 × `u16`), OAM
      (544 octets), tous les registres `$2100-$2133` et latches, compteurs et
      statuts (`vblank`, `field`, `slhv`, `ophct/opvct`, overflows), pipeline
@@ -106,8 +108,8 @@ en attente et l'éventuel historique `frame_hashes`.
 
 `load_state` refuse explicitement, avec un message en français :
 
-- magie incorrecte, version inconnue (les snapshots v1 sont refusés
-  explicitement depuis `STATE_VERSION = 2`), en-tête tronqué ;
+- magie incorrecte, version inconnue (les snapshots v1 et v2 sont
+  refusés explicitement depuis `STATE_VERSION = 3`), en-tête tronqué ;
 - taille de payload incohérente (troncature ou octets excédentaires) ;
 - checksum FNV-1a 64 invalide ;
 - région machine, région PPU ou région bus différente de la machine cible ;
@@ -200,10 +202,11 @@ sfcrecomp run --headless --frames 60 --load-state avant_boss.state --hash-frames
 - Pas de compression ni de déduplication : chaque slot occupe ~3,2 Mo.
   Compatibilité stricte par version : toute modification du layout doit
   incrémenter `STATE_VERSION` ; aucun migrateur de versions n'existe.
-- La validation avec un vrai backend recompilé attaché en CLI/frontend
-  (`run --recompiled`) reste à faire au-delà du backend factice testé dans
-  `state::tests` ; le câblage snapshot/backend est identique (backend conservé
-  après `load_state`).
+- Un vrai backend recompilé (`run --recompiled`) produit en fin de frame un
+  état octet pour octet identique à l'interpréteur, vérifié en CI par
+  `recompiled_inputs_match_interpreter_at_frame_boundaries` (`--save-state`).
+  La reprise (`--load-state`) avec un vrai backend n'est pas encore testée en
+  CI (backend factice dans `state::tests`).
 - La SRAM reste également gérée séparément par l'API existante
   (`load_sram`/`sram`/`take_sram_dirty`) ; le snapshot en contient une copie
   complète et restaure le drapeau `sram_dirty`.
@@ -216,7 +219,7 @@ sfcrecomp run --headless --frames 60 --load-state avant_boss.state --hash-frames
 
 Les tests unitaires de `crates/sfcrecomp-core/src/state.rs` couvrent :
 
-- rejet des en-têtes invalides (magie, version — v1 refusée —, taille,
+- rejet des en-têtes invalides (magie, version — v1/v2 refusées —, taille,
   checksum, troncature, octet excédentaire) ;
 - erreurs sémantiques avec checksum recalculé valide et vérification que
   l'état courant reste inchangé ;
@@ -231,9 +234,11 @@ Les tests unitaires de `crates/sfcrecomp-core/src/state.rs` couvrent :
 - backend recompilé factice toujours attaché et appelé après `load_state`,
   avec hashes/audio identiques à l'interpréteur seul ;
 - aller-retour des états `WAI` (halt) et des périphériques souris/Super Scope ;
-- **v2 / DSP-1** : `state_version_2_rejects_v1_and_roundtrips_dsp1_protocol`
-  (version 2, refus v1, round-trip `save → load → save` canonique au milieu
+- **v3 / DSP-1** : `state_version_3_rejects_v2_and_roundtrips_dsp1_protocol`
+  (version 3, refus v1/v2, round-trip `save → load → save` canonique au milieu
   d'une collecte DSP-1, sorties identiques après reprise, refus d'un état
-  DSP-1 sur cartouche sans coprocesseur sans mutation).
+  DSP-1 sur cartouche sans coprocesseur sans mutation) ;
+- **v3 / open bus PPU** :
+  `state_roundtrip_preserves_ppu_open_bus_latches_and_cgram_flipflop`.
 
 Voir `docs/TESTING.md` pour les gates générales du dépôt.

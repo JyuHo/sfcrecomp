@@ -608,6 +608,15 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **Parité recompilé avec entrées manette (2027-01-01)** : un bloc recompilé
+  rend la main en fin de frame comme l'interpréteur. Test CI
+  `recompiled_inputs_match_interpreter_at_frame_boundaries` (ROM synthétique
+  sans NMI, bloc de plus de 200 instructions, direction différente à chaque
+  frame ; hashes et état final identiques ; échoue sans le correctif).
+  Validation locale : 16/16 ROMs, 700 frames avec entrées, et 29/29
+  `snes-test-roms`, 120 frames, vidéo + audio identiques. Les campagnes
+  antérieures sans entrées ne pouvaient pas détecter ce défaut : toute campagne
+  interpréteur/recompilé doit désormais utiliser `--input`.
 - **M6-A1 DSP-1 HLE et save states v2 (2027-01-01, commit `0f2d755`)** :
   détection cartouche header `$03..=$05` + surcharge explicite, mappings
   LoROM/HiROM DR/SR, protocole hôte et commandes mathématiques entières sans

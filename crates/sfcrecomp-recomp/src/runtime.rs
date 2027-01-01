@@ -88,7 +88,8 @@ unsafe extern "C" fn cb_boundary(ctx: *mut c_void, state_ptr: *mut CpuState) -> 
         None
     };
     let Some((vn, ve)) = vectors else {
-        return 0;
+        // Fin de frame : rendre la main à la même instruction que l'interpréteur.
+        return bus.recomp_frame_end() as u8;
     };
     let mut tmp = Cpu::new();
     tmp.state = *state;

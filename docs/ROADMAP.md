@@ -39,11 +39,11 @@ Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèl
 support au cas par cas.
 
 **Statut (2027-01-01) :** M0–M4 livrés ; **M5 livré** (widescreen/BSO,
-pipeline patches/DAT, overrides, profils 2D/C5, save states v2, UI-2/UI-3,
+pipeline patches/DAT, overrides, profils 2D/C5, save states v3, UI-2/UI-3,
 replays, cheats, viewers debug, désassembleur/breakpoints, packaging
-Linux/Windows) — restent les quirks de précision, la performance et les
+Linux/Windows, quirks de précision) — restent la performance et les
 finitions UI-4/macOS ; **M6 ouvert** avec **M6-A1 DSP-1 HLE livré**
-(`0f2d755`, format save state v2), prochains coprocesseurs à planifier.
+(`0f2d755`), prochains coprocesseurs à planifier.
 M3 apporte un S-DSP **audio PCM identique échantillon par échantillon à
 MesenCE sur les 16 ROMs locales (1 200 frames) et 17 ROMs synthétiques**,
 SRAM `.srm` persistante, horloge master/SPC, timers, ports et auto-joypad
@@ -83,12 +83,19 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
   `sfcrecomp bench` (`--frames/--warmup/--recompiled/--widescreen/--bso/
   --patch/--json`) : fps, ratio temps réel NTSC/PAL, moyenne/p50/p95/min/max
   par frame, sortie JSON ; tests CLI `bench_cli` ; docs `PERFORMANCE.md`.
-- **En cours / prochain** : quirks de précision côté cœur (session 2) ;
-  finitions UI-4 (HiDPI/icônes/dialogues natifs/macOS) et optimisations
+- **Quirks de précision livrés (2027-01-01, `c821fef`)** : open bus CPU/PPU1/
+  PPU2, latches H/V, prélecture VRAM, CGRAM/OAM, DMA/HDMA ; **save states v3**
+  (v1/v2 refusées) — voir `docs/QUIRKS.md`.
+- **Correctif de parité recompilé (2027-01-01)** : un bloc recompilé rend
+  désormais la main en fin de frame, à la même instruction que l'interpréteur.
+  Auparavant, hors NMI/IRQ, il débordait et les entrées de la frame suivante
+  pouvaient rater l'auto-lecture des joypads (*Tales of Phantasia* : 42 frames
+  divergentes sur 700 avec entrées). ABI v3 et C généré inchangés ; 16/16 ROMs
+  locales identiques **avec entrées manette**.
+- **En cours / prochain** : finitions UI-4 (HiDPI/icônes/dialogues natifs/macOS) et optimisations
   avancées côté session principale ; prochains coprocesseurs M6 (DSP-2/3/4,
   CX4/ST010, S-DD1/SPC7110, SuperFX, SA-1).
-- **Reste M5** : quirks de précision (open bus, latches, révisions PPU),
-  performance/profiling, finitions UI-4 et paquet macOS/SDL3 embarqué.
+- **Reste M5** : performance, finitions UI-4 et paquet macOS/SDL3 embarqué.
 
 ---
 
@@ -517,9 +524,10 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > `scripts/package-release.sh` (tar.gz + sha256), `scripts/package-release.ps1`
 > (zip + sha256), workflow `.github/workflows/release.yml` (artefacts manuels
 > et release sur tag `v*`) — voir [PACKAGING.md](PACKAGING.md). Restent :
-> quirks, performance et finitions UI-4/macOS.
+> performance et finitions UI-4/macOS.
 
-- Quirks de précision : open bus, latches, révisions PPU1/PPU2 (en cours).
+- Quirks de précision : livrés (`c821fef`), limites connues dans
+  [QUIRKS.md](QUIRKS.md).
 - Performance : outil de profiling `bench` et métriques livrés ; restent les
   optimisations avancées (regroupement de blocs, options de compilation) et
   le budget de rendu 16:9 à documenter au cas par cas.

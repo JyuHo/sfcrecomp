@@ -3,7 +3,7 @@
 Ce document décrit le support **cœur uniquement** du coprocesseur DSP-1 dans
 `sfcrecomp` : détection cartouche, mapping mémoire, protocole hôte à deux
 registres, commandes mathématiques couvertes, limites et intégration aux save
-states (format v2).
+states (introduit au format v2, format courant : v3).
 
 Aucun firmware, aucune ROM commerciale et aucune table de données propriétaire
 (par exemple `SinTable`/`DataRom` du uPD77C25) ne sont embarqués ni reproduits.

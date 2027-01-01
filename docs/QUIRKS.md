@@ -174,8 +174,7 @@ section PPU des save states.
   du latch H/V, des sélecteurs de compteurs, du flip-flop CGRAM et du buffer
   VRAM, y compris au milieu d'une transaction (`save -> load -> save`
   canonique).
-- La session principale doit reporter ce bump dans `docs/SAVE-STATES.md`
-  (hors périmètre de cette tranche).
+- Format détaillé : `docs/SAVE-STATES.md`.
 
 ## 4. Points hors périmètre / limites connues
 

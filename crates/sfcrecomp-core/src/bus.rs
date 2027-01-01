@@ -409,6 +409,12 @@ pub struct Bus {
     pub region: Region,
     pub master_cycles: u64,
     pub frames: u64,
+    /// Fin de frame atteinte pendant un bloc recompilé (non sérialisé : remis
+    /// à zéro à chaque entrée de bloc).
+    recomp_frame_end: bool,
+    /// Drapeau lu par le code recompilé à chaque frontière d'instruction :
+    /// `need_nmi || recomp_frame_end` (non sérialisé, dérivé).
+    recomp_attention: bool,
     pub v_line: u16,
     pub h_dot: u16,
     dot_phase: u8,
@@ -980,6 +986,8 @@ impl Bus {
             region,
             master_cycles: 0,
             frames: 0,
+            recomp_frame_end: false,
+            recomp_attention: false,
             v_line: 0,
             h_dot: 0,
             dot_phase: 0,
@@ -1121,15 +1129,25 @@ impl Bus {
     pub fn take_need_nmi(&mut self) -> bool {
         let p = self.need_nmi;
         self.need_nmi = false;
+        self.recomp_attention = self.recomp_frame_end;
         p
     }
 
-    /// Pointeurs bruts (octets 0/1) vers les drapeaux NMI/IRQ lus par le code
-    /// recompilé à chaque frontière d'instruction. Aucun coût quand le backend
-    /// recompilé n'est pas utilisé.
+    /// Vrai si une frame s'est terminée depuis l'entrée dans le bloc recompilé
+    /// courant : le bloc doit rendre la main comme l'interpréteur, sinon les
+    /// entrées de la frame suivante arrivent après l'auto-lecture des joypads.
+    pub fn recomp_frame_end(&self) -> bool {
+        self.recomp_frame_end
+    }
+
+    /// Pointeurs bruts (octets 0/1) vers les drapeaux NMI ou fin de frame / IRQ
+    /// lus par le code recompilé à chaque frontière d'instruction. À appeler à
+    /// chaque entrée de bloc (réarme la détection de fin de frame).
     pub fn recomp_interrupt_pointers(&mut self) -> (*mut u8, *mut u8) {
+        self.recomp_frame_end = false;
+        self.recomp_attention = self.need_nmi;
         (
-            (&mut self.need_nmi as *mut bool) as *mut u8,
+            (&mut self.recomp_attention as *mut bool) as *mut u8,
             (&mut self.prev_irq as *mut bool) as *mut u8,
         )
     }
@@ -1159,10 +1177,12 @@ impl Bus {
             if self.nmi_flag_counter == 0 {
                 if !self.irq_lock {
                     self.need_nmi = true;
+                    self.recomp_attention = true;
                     self.wai_over = true;
                 } else {
                     self.nmi_flag_counter = 1;
                     self.need_nmi = false;
+                    self.recomp_attention = self.recomp_frame_end;
                 }
             }
         }
@@ -1472,6 +1492,8 @@ impl Bus {
         self.ppu.vblank = true;
         self.ppu.on_vblank_start();
         self.frames = self.frames.wrapping_add(1);
+        self.recomp_frame_end = true;
+        self.recomp_attention = true;
         if self.record_hashes {
             let h = self.ppu.frame_hash();
             self.frame_hashes.push(h);

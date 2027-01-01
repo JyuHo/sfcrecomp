@@ -54,6 +54,35 @@ fn make_rom() -> Vec<u8> {
     rom
 }
 
+/// ROM sans NMI dont la boucle est un long bloc linéaire : elle affiche les
+/// directions lues par l'auto-joypad (`$4219`) comme luminosité. Si un bloc
+/// recompilé déborde de la fin de frame, l'entrée suivante rate l'auto-lecture.
+fn make_joypad_rom() -> Vec<u8> {
+    let mut code = vec![
+        0xA9, 0x80, // LDA #$80 (forced blank)
+        0x8D, 0x00, 0x21, // STA $2100
+        0x9C, 0x21, 0x21, // STZ $2121 (CGRAM addr 0)
+        0xA9, 0x1F, // LDA #$1F
+        0x8D, 0x22, 0x21, // STA $2122 (rouge 5 bits)
+        0x9C, 0x22, 0x21, // STZ $2122
+        0xA9, 0x01, // LDA #$01
+        0x8D, 0x00, 0x42, // STA $4200 (auto-joypad seul, NMI coupée)
+    ];
+    let loop_addr = 0x8000u16 + code.len() as u16;
+    code.extend_from_slice(&[
+        0xAD, 0x19, 0x42, // LDA $4219 (directions dans les bits 0-3)
+        0x29, 0x0F, // AND #$0F
+        0x8D, 0x00, 0x21, // STA $2100
+    ]);
+    code.extend_from_slice(&[0xEA; 200]); // NOP : bloc plus long que l'auto-lecture
+    code.push(0x4C); // JMP loop
+    code.extend_from_slice(&loop_addr.to_le_bytes());
+
+    let mut rom = make_rom();
+    rom[..code.len()].copy_from_slice(&code);
+    rom
+}
+
 fn run_cli(args: &[&str], stats: bool) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_sfcrecomp"));
     cmd.args(args);
@@ -202,6 +231,73 @@ fn recompile_synthetic_matches_interpreter_and_rejects_other_rom() {
     assert!(
         bad_err.contains("ROM incompatible"),
         "message de rejet inattendu : {bad_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Non-régression : un bloc recompilé rend la main en fin de frame, à la même
+/// instruction que l'interpréteur, pour que les entrées changent au même cycle.
+#[test]
+fn recompiled_inputs_match_interpreter_at_frame_boundaries() {
+    let dir = setup_dir("joypad");
+    let rom_path = dir.join("joypad.sfc");
+    let project = dir.join("project");
+    fs::write(&rom_path, make_joypad_rom()).expect("écriture ROM synthétique");
+    let rom_str = rom_path.to_str().expect("chemin UTF-8");
+    let proj_str = project.to_str().expect("chemin UTF-8");
+
+    let recompile = run_cli(&["recompile", rom_str, "-o", proj_str], false);
+    assert!(
+        recompile.status.success(),
+        "recompile en échec : {}",
+        String::from_utf8_lossy(&recompile.stderr)
+    );
+
+    // Une direction différente à chaque frame : tout retard change l'image.
+    let script = ["right:1", "left:1", "down:1", "up:1"].repeat(15).join(" ");
+    let run = |state: &str, backend: &[&str]| {
+        let state_path = dir.join(state);
+        let mut args = vec![
+            "run",
+            "--headless",
+            "--frames",
+            "60",
+            "--hash-frames",
+            "--input",
+            &script,
+            "--save-state",
+            state_path.to_str().expect("chemin UTF-8"),
+        ];
+        args.extend_from_slice(backend);
+        args.push(rom_str);
+        let out = run_cli(&args, false);
+        assert!(
+            out.status.success(),
+            "exécution en échec : {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (
+            hash_lines(&out),
+            fs::read(&state_path).expect("lecture état"),
+        )
+    };
+    let (expected, expected_state) = run("interp.state", &[]);
+    let (actual, actual_state) = run("recomp.state", &["--recompiled", proj_str]);
+
+    assert_eq!(expected.len(), 60, "60 hashes attendus");
+    let distinct: std::collections::HashSet<_> = expected
+        .iter()
+        .filter_map(|l| l.split_whitespace().nth(2))
+        .collect();
+    assert!(
+        distinct.len() >= 4,
+        "les entrées doivent modifier l'image : {distinct:?}"
+    );
+    assert_eq!(actual, expected, "hashes recompilé != interpréteur");
+    assert!(
+        actual_state == expected_state,
+        "état final recompilé != interpréteur"
     );
 
     let _ = fs::remove_dir_all(&dir);
