@@ -15,6 +15,7 @@ pub mod cartridge;
 pub mod cheats;
 pub mod cpu;
 pub mod disasm;
+pub mod dsp1;
 pub mod hash_db;
 pub mod ppu;
 pub mod replay;

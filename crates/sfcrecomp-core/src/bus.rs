@@ -7,12 +7,14 @@
 
 use crate::Region;
 use crate::apu::Apu;
-use crate::cartridge::Cartridge;
+use crate::cartridge::{Cartridge, Coprocessor, Dsp1Port};
 use crate::cheats::CheatSet;
 use crate::cpu::CpuBus;
+use crate::dsp1::Dsp1;
 use crate::ppu::Ppu;
 use crate::state::{
-    StateReader, StateWriter, fnv1a64, mapping_from_u8, mapping_to_u8, region_from_u8, region_to_u8,
+    StateReader, StateWriter, coprocessor_from_u8, coprocessor_to_u8, fnv1a64, mapping_from_u8,
+    mapping_to_u8, region_from_u8, region_to_u8,
 };
 
 const WRAM_SIZE: usize = 0x20000;
@@ -243,6 +245,7 @@ fn read_scope_state(r: &mut StateReader) -> Result<SuperScopeState, String> {
 pub(crate) struct BusState {
     ppu: Ppu,
     apu: Apu,
+    dsp1: Option<Dsp1>,
     wram: Box<[u8; WRAM_SIZE]>,
     sram: Vec<u8>,
     sram_dirty: bool,
@@ -331,6 +334,8 @@ pub(crate) struct BusState {
 pub struct Bus {
     pub cart: Cartridge,
     pub ppu: Ppu,
+    /// DSP-1 HLE optionnel (présent si `cart.coprocessor == Dsp1`).
+    pub dsp1: Option<Dsp1>,
     pub wram: Box<[u8; WRAM_SIZE]>,
     pub sram: Vec<u8>,
     pub sram_dirty: bool,
@@ -454,6 +459,10 @@ impl Bus {
         w.u16(self.cart.checksum);
         w.u8(self.cart.version);
         w.u8(region_to_u8(self.cart.region));
+        w.u8(coprocessor_to_u8(self.cart.coprocessor));
+        if let Some(dsp1) = &self.dsp1 {
+            dsp1.write_state(w);
+        }
 
         w.bytes_prefixed(&self.sram);
         self.ppu.write_state(w);
@@ -588,6 +597,18 @@ impl Bus {
                     .to_string(),
             );
         }
+        let coprocessor = coprocessor_from_u8(r.u8()?)?;
+        if coprocessor != cart.coprocessor {
+            return Err(format!(
+                "état incompatible : coprocesseur {coprocessor:?} != {:?}",
+                cart.coprocessor
+            ));
+        }
+        let dsp1 = if coprocessor == Coprocessor::Dsp1 {
+            Some(Dsp1::read_state(r)?)
+        } else {
+            None
+        };
         let sram = r.vec_u8()?;
         if sram.len() != cart.sram_size() {
             return Err(format!(
@@ -715,6 +736,7 @@ impl Bus {
         Ok(BusState {
             ppu,
             apu,
+            dsp1,
             wram,
             sram,
             sram_dirty,
@@ -805,6 +827,7 @@ impl Bus {
     pub(crate) fn apply_state(&mut self, st: BusState) {
         self.ppu = st.ppu;
         self.apu = st.apu;
+        self.dsp1 = st.dsp1;
         self.wram = st.wram;
         self.sram = st.sram;
         self.sram_dirty = st.sram_dirty;
@@ -891,11 +914,13 @@ impl Bus {
 
     pub fn new(cart: Cartridge, region: Region) -> Self {
         let sram_size = cart.sram_size();
+        let dsp1 = (cart.coprocessor == Coprocessor::Dsp1).then(Dsp1::new);
         let ppu = Ppu::new(region);
         let (visible, vbstart, total) = geometry(region, false);
         let mut bus = Self {
             cart,
             ppu,
+            dsp1,
             wram: Box::new([0u8; WRAM_SIZE]),
             sram: vec![0u8; sram_size],
             sram_dirty: false,
@@ -1014,6 +1039,9 @@ impl Bus {
     /// Réinitialise l'état matériel (reset machine), hors carte/SRAM.
     pub fn reset_machine(&mut self) {
         self.ppu.reset();
+        if let Some(dsp1) = &mut self.dsp1 {
+            dsp1.reset();
+        }
         self.v_line = 0;
         self.h_dot = 0;
         self.dot_phase = 0;
@@ -2391,6 +2419,15 @@ impl Bus {
         }
         let bank = (addr >> 16) as u8;
         let off = addr as u16;
+        if let Some(port) = self.cart.dsp1_port(bank, off) {
+            return match (self.dsp1.as_mut(), port) {
+                (Some(dsp1), Dsp1Port::Data) => dsp1.read_data(),
+                (Some(dsp1), Dsp1Port::Status) => dsp1.read_status(),
+                // Incohérence cartouche/bus : fail-closed (jamais de ROM/SRAM
+                // détournée à la place du port DSP).
+                (None, _) => 0x80,
+            };
+        }
         match bank {
             0x7E => self.wram[off as usize],
             0x7F => self.wram[0x10000 + off as usize],
@@ -2426,6 +2463,15 @@ impl Bus {
         let addr = addr & 0x00FF_FFFF;
         let bank = (addr >> 16) as u8;
         let off = addr as u16;
+        if let Some(port) = self.cart.dsp1_port(bank, off) {
+            // SR est en lecture seule ; seul DR accepte les octets hôte.
+            if port == Dsp1Port::Data {
+                if let Some(dsp1) = &mut self.dsp1 {
+                    dsp1.write_data(value);
+                }
+            }
+            return;
+        }
         match bank {
             0x7E => self.wram[off as usize] = value,
             0x7F => self.wram[0x10000 + off as usize] = value,
@@ -3068,5 +3114,180 @@ mod tests {
         snes.load_state(&state).unwrap();
         assert_eq!(snes.bus.wram[0x10], 0x63);
         assert_eq!(snes.bus.cpu_read(0x80_8000), 0x42);
+    }
+
+    #[derive(Clone, Copy)]
+    enum DspTestBoard {
+        LoRomSmall,
+        LoRomLarge,
+        HiRom,
+    }
+
+    fn dsp1_cart(board: DspTestBoard) -> Cartridge {
+        match board {
+            DspTestBoard::LoRomSmall | DspTestBoard::LoRomLarge => {
+                let size = if matches!(board, DspTestBoard::LoRomLarge) {
+                    0x20_0000
+                } else {
+                    0x10000
+                };
+                let mut rom = vec![0u8; size];
+                rom[0] = 0x11;
+                let h = &mut rom[0x7FC0..0x8000];
+                h[..12].copy_from_slice(b"DSP1 BUS    ");
+                h[0x15] = 0x20;
+                h[0x16] = 0x03; // ROM + DSP
+                h[0x17] = 0x05;
+                h[0x19] = 0x01;
+                let checksum: u16 = 0x1234;
+                h[0x1C..0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+                h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
+                h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+                Cartridge::from_bytes(rom).unwrap()
+            }
+            DspTestBoard::HiRom => {
+                let mut rom = vec![0u8; 0x10000];
+                rom[0x8000] = 0x22;
+                let h = &mut rom[0xFFC0..0x10000];
+                h[..12].copy_from_slice(b"DSP1 HIBUS  ");
+                h[0x15] = 0x21;
+                h[0x16] = 0x03;
+                h[0x17] = 0x05;
+                h[0x19] = 0x01;
+                let checksum: u16 = 0x4321;
+                h[0x1C..0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+                h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
+                h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+                Cartridge::from_bytes(rom).unwrap()
+            }
+        }
+    }
+
+    fn dsp1_write_words(bus: &mut Bus, base: u32, bytes: &[u8]) {
+        for (i, &b) in bytes.iter().enumerate() {
+            bus.cpu_write(base + i as u32, b);
+        }
+    }
+
+    fn dsp1_read_bytes(bus: &mut Bus, base: u32, count: usize) -> Vec<u8> {
+        (0..count).map(|i| bus.cpu_read(base + i as u32)).collect()
+    }
+
+    #[test]
+    fn dsp1_lorom_small_ports_protocol_and_status() {
+        let mut bus = Bus::new(dsp1_cart(DspTestBoard::LoRomSmall), Region::Ntsc);
+        assert!(bus.dsp1.is_some());
+        // Statut prêt (bit7) dans la fenêtre SR et son miroir $A0.
+        assert_eq!(bus.cpu_read(0x20_C000), 0x80);
+        assert_eq!(bus.cpu_read(0x20_FFFF), 0x80);
+        assert_eq!(bus.cpu_read(0xA0_C123), 0x80);
+        // SR en lecture seule : une écriture n'altère pas le statut.
+        bus.cpu_write(0x20_C000, 0x00);
+        assert_eq!(bus.cpu_read(0x20_C000), 0x80);
+
+        // Commande 0x00 (multiply) : 0x4000 * 0x4000 = 0x2000.
+        dsp1_write_words(&mut bus, 0x20_8000, &[0x00, 0x00, 0x40, 0x00, 0x40]);
+        // Écritures/lectures à des offsets différents dans DR : même port.
+        assert_eq!(dsp1_read_bytes(&mut bus, 0x20_8123, 2), vec![0x00, 0x20]);
+        assert_eq!(bus.cpu_read(0x20_BFFF), 0x80, "sentinelle de fin");
+        assert_eq!(
+            bus.dsp1.as_ref().unwrap().phase(),
+            crate::dsp1::Dsp1Phase::WaitingCommand
+        );
+        assert_eq!(
+            bus.dsp1.as_ref().unwrap().fault(),
+            crate::dsp1::Dsp1Fault::None
+        );
+
+        // Commande 0x04 (triangle) via le miroir $B0 : 0x0000, 0x7FFF.
+        // Sortie sin=0, cos=0x7FFE -> octets 00 00 FE 7F.
+        dsp1_write_words(&mut bus, 0xB0_9000, &[0x04, 0x00, 0x00, 0xFF, 0x7F]);
+        assert_eq!(
+            dsp1_read_bytes(&mut bus, 0xB0_9000, 4),
+            vec![0x00, 0x00, 0xFE, 0x7F]
+        );
+        assert_eq!(bus.cpu_read(0xB0_9000), 0x80);
+        // La ROM hors fenêtre DSP (banque $00) reste lisible normalement.
+        assert_eq!(bus.cpu_read(0x00_8000), 0x11);
+        assert_eq!(bus.cpu_read(0x00_C000), 0x00);
+    }
+
+    #[test]
+    fn dsp1_hirom_and_lorom_large_windows() {
+        // HiROM : DR $00-$1F:$6000-$6FFF, SR $7000-$7FFF (miroirs $80-$9F).
+        let mut hi = Bus::new(dsp1_cart(DspTestBoard::HiRom), Region::Ntsc);
+        assert_eq!(hi.cpu_read(0x00_7000), 0x80);
+        assert_eq!(hi.cpu_read(0x80_7FFF), 0x80);
+        dsp1_write_words(&mut hi, 0x00_6000, &[0x00, 0x00, 0x40, 0x00, 0x40]);
+        assert_eq!(dsp1_read_bytes(&mut hi, 0x00_6000, 2), vec![0x00, 0x20]);
+        assert_eq!(hi.cpu_read(0x80_6000), 0x80);
+        // ROM HiROM hors fenêtre intacte.
+        assert_eq!(hi.cpu_read(0x40_8000), 0x22);
+        assert_eq!(hi.cpu_read(0x00_8000), 0x22);
+
+        // LoROM 2 Mio : DR $60-$6F:$0000-$3FFF, SR $4000-$7FFF.
+        let mut large = Bus::new(dsp1_cart(DspTestBoard::LoRomLarge), Region::Ntsc);
+        assert_eq!(large.cpu_read(0x60_4000), 0x80);
+        assert_eq!(large.cpu_read(0xE0_7FFF), 0x80);
+        dsp1_write_words(&mut large, 0x60_0000, &[0x00, 0x00, 0x40, 0x00, 0x40]);
+        assert_eq!(dsp1_read_bytes(&mut large, 0x60_0000, 2), vec![0x00, 0x20]);
+        assert_eq!(large.cpu_read(0xE0_0000), 0x80);
+        // ROM LoROM 2 Mio hors fenêtre : banque $00:$8000 -> offset 0.
+        assert_eq!(large.cpu_read(0x00_8000), 0x11);
+    }
+
+    #[test]
+    fn dsp1_reset_and_fail_closed_port_behaviour() {
+        let mut bus = Bus::new(dsp1_cart(DspTestBoard::LoRomSmall), Region::Ntsc);
+        // Commande non couverte -> erreur, sortie $80, pas de commande inventée.
+        bus.cpu_write(0x20_8000, 0x06);
+        assert_eq!(
+            bus.dsp1.as_ref().unwrap().fault(),
+            crate::dsp1::Dsp1Fault::UnsupportedCommand(0x06)
+        );
+        assert_eq!(bus.cpu_read(0x20_8000), 0x80);
+        // Reset matériel : remet le protocole DSP à zéro.
+        bus.reset_machine();
+        assert_eq!(
+            bus.dsp1.as_ref().unwrap().fault(),
+            crate::dsp1::Dsp1Fault::None
+        );
+        assert_eq!(
+            bus.dsp1.as_ref().unwrap().phase(),
+            crate::dsp1::Dsp1Phase::WaitingCommand
+        );
+        // Transaction partielle puis reset : pas de fuite d'état.
+        dsp1_write_words(&mut bus, 0x20_8000, &[0x00, 0x12]);
+        assert_eq!(
+            bus.dsp1.as_ref().unwrap().phase(),
+            crate::dsp1::Dsp1Phase::Collecting
+        );
+        bus.reset_machine();
+        assert_eq!(
+            bus.dsp1.as_ref().unwrap().phase(),
+            crate::dsp1::Dsp1Phase::WaitingCommand
+        );
+        // Nouvelle transaction complète après reset.
+        dsp1_write_words(&mut bus, 0x20_8000, &[0x00, 0x00, 0x40, 0x00, 0x40]);
+        assert_eq!(dsp1_read_bytes(&mut bus, 0x20_8000, 2), vec![0x00, 0x20]);
+        // Une écriture DR pendant OutputReady est fail-closed (faute).
+        dsp1_write_words(&mut bus, 0x20_8000, &[0x00, 0x00, 0x40, 0x00, 0x40, 0x00]);
+        assert_eq!(
+            bus.dsp1.as_ref().unwrap().phase(),
+            crate::dsp1::Dsp1Phase::Error
+        );
+        assert_eq!(bus.cpu_read(0x20_8000), 0x80);
+    }
+
+    #[test]
+    fn non_dsp_cartridge_has_no_dsp1_and_keeps_lorom_mirrors() {
+        let mut bus = Bus::new(test_cart(Mapping::LoRom, 0), Region::Ntsc);
+        assert!(bus.dsp1.is_none());
+        // Banque $20 hors DSP reste un miroir ROM LoROM normal (offset 0).
+        assert_eq!(bus.cpu_read(0x20_8000), 0x11);
+        assert_eq!(bus.cpu_read(0x20_C000), 0x00);
+        // Reset/lectures inchangés, aucun port DSP créé.
+        bus.reset_machine();
+        assert!(bus.dsp1.is_none());
     }
 }

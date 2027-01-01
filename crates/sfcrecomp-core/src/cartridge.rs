@@ -65,6 +65,153 @@ impl From<std::io::Error> for CartridgeError {
     }
 }
 
+/// Coprocesseur cartouche détecté (M6-A1 : DSP-1 uniquement pour l'instant).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Coprocessor {
+    #[default]
+    None,
+    /// Famille DSP (DSP-1/1A/1B et, par extension HLE, cartouches DSP-n dont
+    /// le header ne permet pas de distinguer la révision sans base externe).
+    Dsp1,
+}
+
+impl Coprocessor {
+    /// Détection par en-tête : le header SNES indique la famille DSP via
+    /// `rom_type` (`$03..=$05`) sans distinguer DSP-1/2/3/4. On l'accepte
+    /// uniquement pour les mappings LoROM/HiROM classiques (`map_mode`
+    /// `$20`/`$21`, bit FastROM ignoré).
+    pub fn from_header(rom_type: u8, map_mode: u8) -> Self {
+        let map = map_mode & !0x10;
+        if matches!(rom_type, 0x03..=0x05) && matches!(map, 0x20 | 0x21) {
+            Self::Dsp1
+        } else {
+            Self::None
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::None => "aucun",
+            Self::Dsp1 => "DSP-1",
+        }
+    }
+}
+
+impl fmt::Display for Coprocessor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
+/// Variante de carte DSP-1 exposée par le mapping mémoire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dsp1Board {
+    /// LoROM ≤ 1 Mio : banques $20-$3F (miroir $A0-$BF), DR $8000-$BFFF,
+    /// SR $C000-$FFFF.
+    LoRomSmall,
+    /// LoROM 2 Mio : banques $60-$6F (miroir $E0-$EF), DR $0000-$3FFF,
+    /// SR $4000-$7FFF.
+    LoRomLarge,
+    /// HiROM : banques $00-$1F (miroir $80-$9F), DR $6000-$6FFF,
+    /// SR $7000-$7FFF.
+    HiRom,
+}
+
+/// Fenêtre de ports DSP-1 dans une banque (bornes inclusives). Le miroir
+/// `$80+` est systématiquement accepté par [`Self::contains`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dsp1PortRange {
+    pub bank_start: u8,
+    pub bank_end: u8,
+    pub addr_start: u16,
+    pub addr_end: u16,
+}
+
+impl Dsp1PortRange {
+    pub fn contains(&self, bank: u8, addr: u16) -> bool {
+        let low_bank = bank & 0x7F;
+        (self.bank_start..=self.bank_end).contains(&low_bank)
+            && (self.addr_start..=self.addr_end).contains(&addr)
+    }
+}
+
+impl Dsp1Board {
+    /// Fenêtre du registre de données (DR), lectures/écritures.
+    pub const fn data_window(self) -> Dsp1PortRange {
+        match self {
+            Self::LoRomSmall => Dsp1PortRange {
+                bank_start: 0x20,
+                bank_end: 0x3F,
+                addr_start: 0x8000,
+                addr_end: 0xBFFF,
+            },
+            Self::LoRomLarge => Dsp1PortRange {
+                bank_start: 0x60,
+                bank_end: 0x6F,
+                addr_start: 0x0000,
+                addr_end: 0x3FFF,
+            },
+            Self::HiRom => Dsp1PortRange {
+                bank_start: 0x00,
+                bank_end: 0x1F,
+                addr_start: 0x6000,
+                addr_end: 0x6FFF,
+            },
+        }
+    }
+
+    /// Fenêtre du registre de statut (SR), lecture seule.
+    pub const fn status_window(self) -> Dsp1PortRange {
+        match self {
+            Self::LoRomSmall => Dsp1PortRange {
+                bank_start: 0x20,
+                bank_end: 0x3F,
+                addr_start: 0xC000,
+                addr_end: 0xFFFF,
+            },
+            Self::LoRomLarge => Dsp1PortRange {
+                bank_start: 0x60,
+                bank_end: 0x6F,
+                addr_start: 0x4000,
+                addr_end: 0x7FFF,
+            },
+            Self::HiRom => Dsp1PortRange {
+                bank_start: 0x00,
+                bank_end: 0x1F,
+                addr_start: 0x7000,
+                addr_end: 0x7FFF,
+            },
+        }
+    }
+}
+
+/// Mapping mémoire exposé pour une cartouche DSP-1.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dsp1Mapping {
+    pub board: Dsp1Board,
+    pub data: Dsp1PortRange,
+    pub status: Dsp1PortRange,
+}
+
+impl Dsp1Mapping {
+    pub fn port_at(&self, bank: u8, addr: u16) -> Option<Dsp1Port> {
+        if self.data.contains(bank, addr) {
+            Some(Dsp1Port::Data)
+        } else if self.status.contains(bank, addr) {
+            Some(Dsp1Port::Status)
+        } else {
+            None
+        }
+    }
+}
+
+/// Port DSP-1 adressé par le CPU.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dsp1Port {
+    Data,
+    Status,
+}
+
 /// Cartouche SNES chargée (ROM sans header copier + métadonnées).
 #[derive(Debug, Clone)]
 pub struct Cartridge {
@@ -86,6 +233,8 @@ pub struct Cartridge {
     pub checksum_complement: u16,
     pub checksum_valid: bool,
     pub region: Region,
+    /// Coprocesseur détecté par header (ou forcé par API explicite).
+    pub coprocessor: Coprocessor,
 }
 
 impl Cartridge {
@@ -126,6 +275,7 @@ impl Cartridge {
             Mapping::LoRom if map_mode_slow == 0x22 => mapping = Mapping::ExLoRom,
             _ => {}
         }
+        let coprocessor = Coprocessor::from_header(rom_type, map_mode);
 
         Ok(Self {
             rom: data,
@@ -143,7 +293,57 @@ impl Cartridge {
             checksum_complement,
             checksum_valid,
             region,
+            coprocessor,
         })
+    }
+
+    /// Force ou retire explicitement le coprocesseur (utile pour les ROMs
+    /// synthétiques ou les révisions DSP-n non distinguables par header).
+    /// À appeler avant de créer le `Bus`/`Snes`.
+    pub fn set_coprocessor(&mut self, coprocessor: Coprocessor) {
+        self.coprocessor = coprocessor;
+    }
+
+    /// Variante consommante de [`Self::set_coprocessor`].
+    pub fn with_coprocessor(mut self, coprocessor: Coprocessor) -> Self {
+        self.set_coprocessor(coprocessor);
+        self
+    }
+
+    /// Vrai si la cartouche utilise le DSP-1 HLE.
+    pub fn is_dsp1(&self) -> bool {
+        self.coprocessor == Coprocessor::Dsp1
+    }
+
+    /// Mapping DSP-1 spécifique (DR/SR), ou `None` sans DSP-1.
+    ///
+    /// La SRAM de bord (2/8/32 Ko selon le header) reste exposée par
+    /// [`Self::sram_size`]/[`Self::sram_offset`] ; la DRAM interne du
+    /// coprocesseur (256 mots) n'est pas mappée côté CPU.
+    pub fn dsp1_mapping(&self) -> Option<Dsp1Mapping> {
+        if !self.is_dsp1() {
+            return None;
+        }
+        let board = match self.mapping {
+            Mapping::HiRom | Mapping::ExHiRom => Dsp1Board::HiRom,
+            Mapping::LoRom | Mapping::ExLoRom => {
+                if self.rom.len() > 0x10_0000 {
+                    Dsp1Board::LoRomLarge
+                } else {
+                    Dsp1Board::LoRomSmall
+                }
+            }
+        };
+        Some(Dsp1Mapping {
+            board,
+            data: board.data_window(),
+            status: board.status_window(),
+        })
+    }
+
+    /// Port DSP-1 adressé par `(bank, addr)`, ou `None` si hors fenêtre.
+    pub fn dsp1_port(&self, bank: u8, addr: u16) -> Option<Dsp1Port> {
+        self.dsp1_mapping()?.port_at(bank, addr)
     }
 
     /// Taille de la SRAM en octets (0 si aucune).
@@ -520,5 +720,177 @@ mod tests {
             Cartridge::from_bytes(vec![0; 1024]),
             Err(CartridgeError::TooSmall(1024))
         ));
+    }
+
+    fn dsp_lorom(rom_size: usize, rom_type: u8) -> Vec<u8> {
+        let mut rom = vec![0u8; rom_size];
+        let h = &mut rom[0x7FC0..0x8000];
+        h[..12].copy_from_slice(b"DSP1 SYNTH  ");
+        h[0x15] = 0x20; // LoROM slow
+        h[0x16] = rom_type;
+        h[0x17] = 0x05;
+        h[0x18] = 0x00;
+        h[0x19] = 0x01;
+        let checksum: u16 = 0x2222;
+        h[0x1C..0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
+        h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom
+    }
+
+    fn dsp_hirom(rom_type: u8) -> Vec<u8> {
+        let mut rom = vec![0u8; 0x10000];
+        let h = &mut rom[0xFFC0..0x10000];
+        h[..12].copy_from_slice(b"DSP1 HIROM  ");
+        h[0x15] = 0x21;
+        h[0x16] = rom_type;
+        h[0x17] = 0x05;
+        h[0x18] = 0x00;
+        h[0x19] = 0x01;
+        let checksum: u16 = 0x3344;
+        h[0x1C..0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
+        h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        rom
+    }
+
+    #[test]
+    fn dsp1_detection_header_matrix_and_explicit_override() {
+        assert_eq!(Coprocessor::from_header(0x03, 0x20), Coprocessor::Dsp1);
+        assert_eq!(Coprocessor::from_header(0x04, 0x21), Coprocessor::Dsp1);
+        assert_eq!(Coprocessor::from_header(0x05, 0x31), Coprocessor::Dsp1); // FastROM
+        assert_eq!(Coprocessor::from_header(0x02, 0x20), Coprocessor::None);
+        assert_eq!(Coprocessor::from_header(0x06, 0x20), Coprocessor::None);
+        assert_eq!(Coprocessor::from_header(0x03, 0x22), Coprocessor::None);
+        assert_eq!(Coprocessor::from_header(0x03, 0x25), Coprocessor::None);
+
+        let cart = Cartridge::from_bytes(dsp_lorom(0x10000, 0x03)).unwrap();
+        assert_eq!(cart.mapping, Mapping::LoRom);
+        assert_eq!(cart.coprocessor, Coprocessor::Dsp1);
+        assert_eq!(cart.coprocessor.label(), "DSP-1");
+        assert!(cart.is_dsp1());
+        assert!(cart.dsp1_mapping().is_some());
+
+        // ROM sans DSP : aucun mapping DSP, API explicite disponible.
+        let mut plain = Cartridge::from_bytes(dsp_lorom(0x10000, 0x02)).unwrap();
+        assert_eq!(plain.coprocessor, Coprocessor::None);
+        assert!(!plain.is_dsp1());
+        assert!(plain.dsp1_mapping().is_none());
+        assert_eq!(plain.dsp1_port(0x20, 0x8000), None);
+        plain.set_coprocessor(Coprocessor::Dsp1);
+        assert_eq!(plain.dsp1_port(0x20, 0x8000), Some(Dsp1Port::Data));
+        let cleared = plain.with_coprocessor(Coprocessor::None);
+        assert_eq!(cleared.dsp1_port(0x20, 0x8000), None);
+    }
+
+    #[test]
+    fn dsp1_lorom_small_mapping_and_mirrors() {
+        let cart = Cartridge::from_bytes(dsp_lorom(0x10000, 0x03)).unwrap();
+        let map = cart.dsp1_mapping().expect("mapping DSP-1");
+        assert_eq!(map.board, Dsp1Board::LoRomSmall);
+        assert_eq!(
+            map.data,
+            Dsp1PortRange {
+                bank_start: 0x20,
+                bank_end: 0x3F,
+                addr_start: 0x8000,
+                addr_end: 0xBFFF,
+            }
+        );
+        assert_eq!(
+            map.status,
+            Dsp1PortRange {
+                bank_start: 0x20,
+                bank_end: 0x3F,
+                addr_start: 0xC000,
+                addr_end: 0xFFFF,
+            }
+        );
+        for bank in [0x20u8, 0x2F, 0x3F, 0xA0, 0xAF, 0xBF] {
+            assert_eq!(cart.dsp1_port(bank, 0x8000), Some(Dsp1Port::Data));
+            assert_eq!(cart.dsp1_port(bank, 0xBFFF), Some(Dsp1Port::Data));
+            assert_eq!(cart.dsp1_port(bank, 0xC000), Some(Dsp1Port::Status));
+            assert_eq!(cart.dsp1_port(bank, 0xFFFF), Some(Dsp1Port::Status));
+            assert_eq!(cart.dsp1_port(bank, 0x7FFF), None);
+        }
+        assert_eq!(cart.dsp1_port(0x1F, 0x8000), None);
+        assert_eq!(cart.dsp1_port(0x40, 0x8000), None);
+        // Le mapping ROM/SRAM existant reste inchangé.
+        assert_eq!(cart.rom_offset(0x00, 0x8000), Some(0));
+        assert_eq!(cart.rom_offset(0x01, 0x8000), Some(0x8000));
+    }
+
+    #[test]
+    fn dsp1_lorom_large_mapping() {
+        let cart = Cartridge::from_bytes(dsp_lorom(0x20_0000, 0x05)).unwrap();
+        assert_eq!(cart.mapping, Mapping::LoRom);
+        assert_eq!(cart.coprocessor, Coprocessor::Dsp1);
+        let map = cart.dsp1_mapping().expect("mapping DSP-1");
+        assert_eq!(map.board, Dsp1Board::LoRomLarge);
+        assert_eq!(map.data.bank_start, 0x60);
+        assert_eq!(map.data.bank_end, 0x6F);
+        assert_eq!(map.data.addr_start, 0x0000);
+        assert_eq!(map.data.addr_end, 0x3FFF);
+        assert_eq!(map.status.bank_start, 0x60);
+        assert_eq!(map.status.bank_end, 0x6F);
+        assert_eq!(map.status.addr_start, 0x4000);
+        assert_eq!(map.status.addr_end, 0x7FFF);
+        for bank in [0x60u8, 0x6F, 0xE0, 0xEF] {
+            assert_eq!(cart.dsp1_port(bank, 0x0000), Some(Dsp1Port::Data));
+            assert_eq!(cart.dsp1_port(bank, 0x3FFF), Some(Dsp1Port::Data));
+            assert_eq!(cart.dsp1_port(bank, 0x4000), Some(Dsp1Port::Status));
+            assert_eq!(cart.dsp1_port(bank, 0x7FFF), Some(Dsp1Port::Status));
+            assert_eq!(cart.dsp1_port(bank, 0x8000), None);
+        }
+        assert_eq!(cart.dsp1_port(0x5F, 0x0000), None);
+        assert_eq!(cart.dsp1_port(0x70, 0x0000), None);
+    }
+
+    #[test]
+    fn dsp1_hirom_mapping_and_mirrors() {
+        let cart = Cartridge::from_bytes(dsp_hirom(0x04)).unwrap();
+        assert_eq!(cart.mapping, Mapping::HiRom);
+        assert_eq!(cart.coprocessor, Coprocessor::Dsp1);
+        let map = cart.dsp1_mapping().expect("mapping DSP-1");
+        assert_eq!(map.board, Dsp1Board::HiRom);
+        assert_eq!(map.data.bank_start, 0x00);
+        assert_eq!(map.data.bank_end, 0x1F);
+        assert_eq!(map.data.addr_start, 0x6000);
+        assert_eq!(map.data.addr_end, 0x6FFF);
+        assert_eq!(map.status.addr_start, 0x7000);
+        assert_eq!(map.status.addr_end, 0x7FFF);
+        for bank in [0x00u8, 0x1F, 0x80, 0x9F] {
+            assert_eq!(cart.dsp1_port(bank, 0x6000), Some(Dsp1Port::Data));
+            assert_eq!(cart.dsp1_port(bank, 0x6FFF), Some(Dsp1Port::Data));
+            assert_eq!(cart.dsp1_port(bank, 0x7000), Some(Dsp1Port::Status));
+            assert_eq!(cart.dsp1_port(bank, 0x7FFF), Some(Dsp1Port::Status));
+            assert_eq!(cart.dsp1_port(bank, 0x5FFF), None);
+            assert_eq!(cart.dsp1_port(bank, 0x8000), None);
+        }
+        assert_eq!(cart.dsp1_port(0x20, 0x6000), None);
+        // HiROM ROM mapping ailleurs reste inchangé.
+        assert_eq!(cart.rom_offset(0x00, 0x8000), Some(0x8000));
+    }
+
+    #[test]
+    fn dsp1_explicit_override_on_exrom_mappings() {
+        let mut rom = vec![0u8; 0x60_0000];
+        let h = &mut rom[0xFFC0..0x10000];
+        h[0x15] = 0x35; // ExHiROM
+        h[0x16] = 0x02;
+        h[0x17] = 0x0D;
+        h[0x19] = 0x01;
+        h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        let cart = Cartridge::from_bytes(rom)
+            .unwrap()
+            .with_coprocessor(Coprocessor::Dsp1);
+        assert_eq!(cart.mapping, Mapping::ExHiRom);
+        let map = cart.dsp1_mapping().expect("override explicite DSP-1");
+        assert_eq!(map.board, Dsp1Board::HiRom);
+        // ExLoRom explicite utilise aussi le profil LoROM (petit/grand selon taille).
+        let cart_lo = Cartridge::from_bytes(dsp_lorom(0x10000, 0x02))
+            .unwrap()
+            .with_coprocessor(Coprocessor::Dsp1);
+        assert_eq!(cart_lo.dsp1_mapping().unwrap().board, Dsp1Board::LoRomSmall);
     }
 }

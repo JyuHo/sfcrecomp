@@ -15,9 +15,9 @@
 //! région, CPU 65816 (état + halt + cycles), identité de cartouche
 //! (empreinte FNV-1a 64 + longueur + métadonnées, la ROM n'est pas dupliquée),
 //! SRAM, bus/registres I/O, DMA/HDMA, contrôleurs, horloge/trame/synchro, PPU
-//! (mémoires, registres, pipelines, framebuffers, configuration widescreen) et
+//! (mémoires, registres, pipelines, framebuffers, configuration widescreen),
 //! APU/SPC700/S-DSP (ARAM, registres, timers, moniteur IPL, voix, écho,
-//! échantillons en attente).
+//! échantillons en attente) et, en version 2, état protocole du DSP-1 HLE.
 //!
 //! Le backend recompilé (`Snes::recompiled`) n'est pas sérialisé : après
 //! restauration, il reste rattaché à la machine et continue de s'exécuter sur
@@ -29,14 +29,14 @@
 //! de modifier la machine ; en cas d'erreur, l'état courant est intact.
 
 use crate::Region;
-use crate::cartridge::Mapping;
+use crate::cartridge::{Coprocessor, Mapping};
 use crate::cpu::HaltState;
 use crate::system::Snes;
 
 /// Magie d'en-tête d'un save state.
 pub const STATE_MAGIC: &[u8; 8] = b"SFCSTATE";
 /// Version courante du format de save state.
-pub const STATE_VERSION: u16 = 1;
+pub const STATE_VERSION: u16 = 2;
 /// Taille de l'en-tête binaire.
 pub const STATE_HEADER_LEN: usize = 8 + 2 + 4 + 8;
 
@@ -54,6 +54,23 @@ pub(crate) fn region_from_u8(v: u8) -> Result<Region, String> {
         0 => Ok(Region::Ntsc),
         1 => Ok(Region::Pal),
         _ => Err(format!("état invalide : région inconnue ({v})")),
+    }
+}
+
+/// Encode le coprocesseur cartouche en discriminant stable.
+pub(crate) fn coprocessor_to_u8(coprocessor: Coprocessor) -> u8 {
+    match coprocessor {
+        Coprocessor::None => 0,
+        Coprocessor::Dsp1 => 1,
+    }
+}
+
+/// Décode un coprocesseur cartouche depuis son discriminant stable.
+pub(crate) fn coprocessor_from_u8(v: u8) -> Result<Coprocessor, String> {
+    match v {
+        0 => Ok(Coprocessor::None),
+        1 => Ok(Coprocessor::Dsp1),
+        other => Err(format!("état invalide : coprocesseur inconnu ({other})")),
     }
 }
 
@@ -1083,5 +1100,87 @@ mod tests {
             reads_b.push(b.bus.cpu_read(0x4017));
         }
         assert_eq!(reads_a, reads_b);
+    }
+
+    fn dsp1_state_cart() -> Cartridge {
+        let mut rom = vec![0u8; 0x10000];
+        rom[0] = 0xEA; // NOP
+        let h = &mut rom[0x7FC0..0x8000];
+        h[..12].copy_from_slice(b"DSP1 STATE  ");
+        h[0x15] = 0x20;
+        h[0x16] = 0x03; // ROM + DSP
+        h[0x17] = 0x05;
+        h[0x19] = 0x01;
+        let checksum: u16 = 0x1234;
+        h[0x1C..0x1E].copy_from_slice(&(!checksum).to_le_bytes());
+        h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
+        h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
+        Cartridge::from_bytes(rom).unwrap()
+    }
+
+    #[test]
+    fn state_version_2_rejects_v1_and_roundtrips_dsp1_protocol() {
+        assert_eq!(STATE_VERSION, 2);
+        let mut base = Snes::new(rich_lorom(), None);
+        base.reset();
+        let base_state = base.save_state().unwrap();
+        assert_eq!(u16::from_le_bytes([base_state[8], base_state[9]]), 2);
+        let mut old = base_state.clone();
+        old[8] = 1;
+        old[9] = 0;
+        let err = base.load_state(&old).unwrap_err();
+        assert!(err.contains("version"), "{err}");
+
+        let mut a = Snes::new(dsp1_state_cart(), None);
+        a.reset();
+        assert!(a.bus.dsp1.is_some());
+        // Commande multiply 0x00 + premier mot 0x4000 + octet bas du second
+        // mot : transaction volontairement laissée en cours de collecte.
+        for byte in [0x00, 0x00, 0x40, 0x00] {
+            a.bus.cpu_write(0x20_8000, byte);
+        }
+        assert_eq!(
+            a.bus.dsp1.as_ref().unwrap().phase(),
+            crate::dsp1::Dsp1Phase::Collecting
+        );
+        let saved = a.save_state().unwrap();
+
+        let mut b = Snes::new(dsp1_state_cart(), None);
+        b.reset();
+        b.load_state(&saved).unwrap();
+        assert_eq!(b.save_state().unwrap(), saved, "save->load->save canonique");
+        assert_eq!(
+            b.bus.dsp1.as_ref().unwrap().phase(),
+            crate::dsp1::Dsp1Phase::Collecting
+        );
+
+        // Termine la transaction sur les deux machines et compare les sorties.
+        for machine in [&mut a, &mut b] {
+            machine.bus.cpu_write(0x20_8000, 0x40);
+        }
+        let out_a = [
+            a.bus.cpu_read(0x20_8000),
+            a.bus.cpu_read(0x20_8000),
+            a.bus.cpu_read(0x20_8000),
+        ];
+        let out_b = [
+            b.bus.cpu_read(0x20_8000),
+            b.bus.cpu_read(0x20_8000),
+            b.bus.cpu_read(0x20_8000),
+        ];
+        assert_eq!(out_a, [0x00, 0x20, 0x80]);
+        assert_eq!(out_b, out_a);
+        assert_eq!(a.save_state().unwrap(), b.save_state().unwrap());
+
+        // Même ROM mais coprocesseur désactivé : état refusé sans mutation.
+        let mut plain = Snes::new(
+            dsp1_state_cart().with_coprocessor(crate::cartridge::Coprocessor::None),
+            None,
+        );
+        plain.reset();
+        let before = plain.save_state().unwrap();
+        let err = plain.load_state(&saved).unwrap_err();
+        assert!(err.contains("coprocesseur"), "{err}");
+        assert_eq!(plain.save_state().unwrap(), before);
     }
 }
