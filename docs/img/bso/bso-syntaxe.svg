@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="380" viewBox="0 0 1000 380"><rect width="1000" height="380" fill="#0d131f"/><rect x="0.0" y="0.0" width="1000.0" height="380.0" rx="0" fill="#0d131f" opacity="1"/>
+<text x="24.0" y="34.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="19" fill="#eef3ff" text-anchor="start" font-weight="bold">Format canonique d'un fichier .bso (13 clés)</text>
+<text x="24.0" y="56.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#9eb0ca" text-anchor="start" font-weight="normal">paires lettre+nombre, ordre libre — exemple : w1s0W1609S0i1I128o1p1b3B3c0C0m0</text>
+<rect x="24.0" y="78.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="36.0" y="107.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">w1</text>
+<text x="36.0" y="130.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">mode d'extension</text>
+<rect x="214.0" y="78.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="226.0" y="107.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">s0</text>
+<text x="226.0" y="130.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">sprites marges</text>
+<rect x="404.0" y="78.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="416.0" y="107.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">W1609</text>
+<text x="416.0" y="130.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">largeur / ratio</text>
+<rect x="594.0" y="78.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="606.0" y="107.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">S0</text>
+<text x="606.0" y="130.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">stretch fenêtres</text>
+<rect x="784.0" y="78.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="796.0" y="107.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">i1</text>
+<text x="796.0" y="130.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">fenêtres marges</text>
+<rect x="24.0" y="166.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="36.0" y="195.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">I128</text>
+<text x="36.0" y="218.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">x de repli</text>
+<rect x="214.0" y="166.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="226.0" y="195.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">o1</text>
+<text x="226.0" y="218.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">overscan</text>
+<rect x="404.0" y="166.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="416.0" y="195.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">p1</text>
+<text x="416.0" y="218.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">PAR 8:7</text>
+<rect x="594.0" y="166.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="606.0" y="195.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">b3</text>
+<text x="606.0" y="218.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">BG1</text>
+<rect x="784.0" y="166.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="796.0" y="195.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">B3</text>
+<text x="796.0" y="218.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">BG2</text>
+<rect x="24.0" y="254.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="36.0" y="283.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">c0</text>
+<text x="36.0" y="306.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">BG3</text>
+<rect x="214.0" y="254.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="226.0" y="283.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">C0</text>
+<text x="226.0" y="306.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">BG4</text>
+<rect x="404.0" y="254.0" width="176.0" height="70.0" rx="10" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<text x="416.0" y="283.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="20" fill="#6f8dff" text-anchor="start" font-weight="bold">m0</text>
+<text x="416.0" y="306.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">marqueur</text>
+<text x="24.0" y="362.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#9eb0ca" text-anchor="start" font-weight="normal">% commentaire % : tout texte entre deux % est ignoré ; une clé inconnue est ignorée avec avertissement.</text></svg>

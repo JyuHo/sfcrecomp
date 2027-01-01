@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1000" height="350" viewBox="0 0 1000 350"><rect width="1000" height="350" fill="#0d131f"/><rect x="20.0" y="20.0" width="473.0" height="310.0" rx="12" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.3"/>
+<text x="34.0" y="48.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="17" fill="#eef3ff" text-anchor="start" font-weight="bold">AfterLine(N) — 1000+N</text>
+<text x="34.0" y="67.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#9eb0ca" text-anchor="start" font-weight="normal">exemple 1040 : étendue seulement pour y ≥ 40</text>
+<rect x="437.0" y="32.0" width="46.0" height="22.0" rx="11" fill="#f0a35e" opacity="0.22"/>
+<text x="460.0" y="47.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#e8f1ff" text-anchor="middle" font-weight="bold">bas</text>
+<rect x="34.0" y="86.0" width="445.0" height="230.0" rx="6" fill="#070a10" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<rect x="34.0" y="86.0" width="60.7" height="41.1" rx="0" fill="#101724" opacity="1"/>
+<rect x="418.3" y="86.0" width="60.7" height="41.1" rx="0" fill="#101724" opacity="1"/>
+<rect x="34.0" y="127.1" width="60.7" height="188.9" rx="0" fill="#2f4f82" opacity="1"/>
+<rect x="34.0" y="231.0" width="60.7" height="85.0" rx="0" fill="#3f6f53" opacity="1"/>
+<rect x="418.3" y="127.1" width="60.7" height="188.9" rx="0" fill="#2f4f82" opacity="1"/>
+<rect x="418.3" y="231.0" width="60.7" height="85.0" rx="0" fill="#3f6f53" opacity="1"/>
+<rect x="94.7" y="86.0" width="323.6" height="41.1" rx="0" fill="#2f4f82" opacity="1"/>
+<rect x="94.7" y="110.6" width="323.6" height="16.4" rx="0" fill="#3f6f53" opacity="1"/>
+<rect x="94.7" y="127.1" width="323.6" height="188.9" rx="0" fill="#2f4f82" opacity="1"/>
+<rect x="94.7" y="231.0" width="323.6" height="85.0" rx="0" fill="#3f6f53" opacity="1"/>
+<rect x="94.7" y="86.0" width="323.6" height="230.0" rx="0" fill="none" opacity="0.8" stroke="#6f8dff" stroke-width="1.0"/>
+<line x1="34.0" y1="127.1" x2="479.0" y2="127.1" stroke="#ffd66e" stroke-width="1.5" opacity="1" stroke-dasharray="5 3"/>
+<text x="473.0" y="122.1" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" fill="#ffd66e" text-anchor="end" font-weight="bold">y = N (40)</text>
+<text x="64.3" y="102.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#9eb0ca" text-anchor="middle" font-weight="normal">backdrop</text>
+<text x="64.3" y="308.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#59d29a" text-anchor="middle" font-weight="normal">marges étendues</text>
+<rect x="507.0" y="20.0" width="473.0" height="310.0" rx="12" fill="#151d2c" opacity="1" stroke="#2a3852" stroke-width="1.3"/>
+<text x="521.0" y="48.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="17" fill="#eef3ff" text-anchor="start" font-weight="bold">BeforeLine(N) — 2000+N</text>
+<text x="521.0" y="67.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="12" fill="#9eb0ca" text-anchor="start" font-weight="normal">exemple 2040 : étendue seulement pour y &lt; 40</text>
+<rect x="922.0" y="32.0" width="48.0" height="22.0" rx="11" fill="#6f8dff" opacity="0.22"/>
+<text x="946.0" y="47.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="11" fill="#e8f1ff" text-anchor="middle" font-weight="bold">haut</text>
+<rect x="521.0" y="86.0" width="445.0" height="230.0" rx="6" fill="#070a10" opacity="1" stroke="#2a3852" stroke-width="1.2"/>
+<rect x="521.0" y="86.0" width="60.7" height="41.1" rx="0" fill="#2f4f82" opacity="1"/>
+<rect x="521.0" y="110.6" width="60.7" height="16.4" rx="0" fill="#3f6f53" opacity="1"/>
+<rect x="905.3" y="86.0" width="60.7" height="41.1" rx="0" fill="#2f4f82" opacity="1"/>
+<rect x="905.3" y="110.6" width="60.7" height="16.4" rx="0" fill="#3f6f53" opacity="1"/>
+<rect x="521.0" y="127.1" width="60.7" height="188.9" rx="0" fill="#101724" opacity="1"/>
+<rect x="905.3" y="127.1" width="60.7" height="188.9" rx="0" fill="#101724" opacity="1"/>
+<rect x="581.7" y="86.0" width="323.6" height="41.1" rx="0" fill="#2f4f82" opacity="1"/>
+<rect x="581.7" y="110.6" width="323.6" height="16.4" rx="0" fill="#3f6f53" opacity="1"/>
+<rect x="581.7" y="127.1" width="323.6" height="188.9" rx="0" fill="#2f4f82" opacity="1"/>
+<rect x="581.7" y="231.0" width="323.6" height="85.0" rx="0" fill="#3f6f53" opacity="1"/>
+<rect x="581.7" y="86.0" width="323.6" height="230.0" rx="0" fill="none" opacity="0.8" stroke="#6f8dff" stroke-width="1.0"/>
+<line x1="521.0" y1="127.1" x2="966.0" y2="127.1" stroke="#ffd66e" stroke-width="1.5" opacity="1" stroke-dasharray="5 3"/>
+<text x="960.0" y="122.1" font-family="DejaVu Sans, Arial, sans-serif" font-size="10" fill="#ffd66e" text-anchor="end" font-weight="bold">y = N (40)</text>
+<text x="551.3" y="102.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#59d29a" text-anchor="middle" font-weight="normal">marges étendues</text>
+<text x="551.3" y="308.0" font-family="DejaVu Sans, Arial, sans-serif" font-size="8" fill="#9eb0ca" text-anchor="middle" font-weight="normal">backdrop</text></svg>

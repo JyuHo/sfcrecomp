@@ -39,6 +39,8 @@ Le format canonique produit par l'éditeur est
 `w s W S i I o p b B c C m`, par exemple le profil *Aladdin* :
 `w1s0W48S0i1I128o0p0b3B3c0C0m0`.
 
+![Les 13 clés du format canonique .bso](img/bso/bso-syntaxe.svg)
+
 ---
 
 ## `w` — mode d'extension
@@ -169,9 +171,19 @@ les modes 0–6 (en Mode 7, `bg[]` est ignoré : toujours étendu).
 | Bords noirs d'une couche | `b1` : la couche étendue inclut ses 8 px de bord. | `b10` : couche non étendue + 8 px extrêmes retirés ; `b11` : seuls les pixels noirs de ces zones sont retirés. |
 | Split vertical | `b1` : extension sur toute la hauteur. | `b1200` : extension seulement à partir de la ligne 200 ; `b2200` : seulement avant la ligne 200. |
 
+![Valeurs BG : Off, On, Auto H+V, Crop, CropAuto, Disable](img/bso/bg-valeurs.svg)
+
+![AfterLine(N) et BeforeLine(N) : extension limitée en bas ou en haut](img/bso/bg-lignes.svg)
+
 **Exemple profil 2D BG 64 tuiles** :
 `w1s0W48S0i1I128o0p0b3B3c0C0m0` → BG1/BG2 en `auto H` (étendues quand la
 caméra défile), BG3 (HUD) et BG4 laissées natives (`0`).
+
+**Exemple de seuils par ligne** : `b1040` (AfterLine 40) étend BG1 seulement
+pour `y ≥ 40`, `b2040` (BeforeLine 40) seulement pour `y < 40` ; ces valeurs
+numériques `1000+N`/`2000+N` se saisissent dans le fichier `.bso` (l'éditeur
+graphique ne cycle que les sept politiques standard, mais conserve une
+valeur par ligne existante tant qu'on ne modifie pas la ligne).
 
 ---
 
@@ -286,6 +298,8 @@ laisser actif pour un rendu final.
   `w2` hors scène Mode 7.
 
 ![m0 off / m5 lignes / m15 assombri](img/bso/m-marqueur.svg)
+
+![Variation de l'alpha du marqueur : m1, m10, m11, m20](img/bso/marqueur-alphas.svg)
 
 | Désactivé (`m0`) | Activé (`m5` lignes) | Activé (`m15` assombri) |
 |---|---|---|
