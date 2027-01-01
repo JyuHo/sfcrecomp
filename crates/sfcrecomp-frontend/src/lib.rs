@@ -25,6 +25,7 @@ mod shader;
 
 use libloading::Library;
 use sfcrecomp_core::cpu::HaltState;
+use sfcrecomp_core::replay::Replay;
 use sfcrecomp_core::widescreen::WsObj;
 use sfcrecomp_core::{InputDevice, Region, Snes, SuperScopeInput};
 
@@ -79,6 +80,8 @@ const SC_F5: c_int = 62;
 const SC_F7: c_int = 64;
 const SC_F8: c_int = 65;
 const SC_F9: c_int = 66;
+const SC_F10: c_int = 67;
+const SC_F12: c_int = 69;
 const SC_F6: c_int = 63;
 const SC_PAGEUP: c_int = 75;
 const SC_PAGEDOWN: c_int = 78;
@@ -260,6 +263,11 @@ impl DebugSnapshot {
             frame: 0,
         }
     }
+}
+
+struct ReplayPlayback {
+    inputs: Vec<(u16, u16)>,
+    pos: usize,
 }
 
 type FnInit = unsafe extern "C" fn(u32) -> u8;
@@ -1104,6 +1112,15 @@ pub struct Frontend {
     game_toast: Option<(String, Instant)>,
     state_dir: Option<PathBuf>,
     state_slot: usize,
+    /// Replay déterministe en GUI (F10 enregistrer, F12 lire) : répertoire
+    /// `<config>/replays/<stem>-<hash>/`, enregistrement en cours, lecture en
+    /// cours et dernier replay enregistré.
+    replay_dir: Option<PathBuf>,
+    replay_recording: Option<Replay>,
+    replay_record_start: u64,
+    replay_playback: Option<ReplayPlayback>,
+    last_replay: Option<Replay>,
+    replay_auto_save: Option<PathBuf>,
 }
 
 impl Frontend {
@@ -1296,6 +1313,12 @@ impl Frontend {
             game_toast: None,
             state_dir: None,
             state_slot: 0,
+            replay_dir: None,
+            replay_recording: None,
+            replay_record_start: 0,
+            replay_playback: None,
+            last_replay: None,
+            replay_auto_save: None,
         };
         frontend.try_open_gamepads();
         frontend.try_open_audio();
@@ -1405,11 +1428,9 @@ impl Frontend {
             h ^= u64::from(*b);
             h = h.wrapping_mul(0x0000_0100_0000_01b3);
         }
-        self.state_dir = Some(
-            parent
-                .join("states")
-                .join(format!("{stem}-{:08x}", h as u32)),
-        );
+        let dir_name = format!("{stem}-{:08x}", h as u32);
+        self.state_dir = Some(parent.join("states").join(&dir_name));
+        self.replay_dir = Some(parent.join("replays").join(dir_name));
     }
 
     fn state_slot_path(&self, slot: usize) -> Option<PathBuf> {
@@ -2525,6 +2546,64 @@ impl Frontend {
                 .ppu
                 .set_widescreen(self.settings.aspect == AspectMode::Widescreen16x9);
         }
+        if let Ok(path) = std::env::var("SFCRECOMP_UI_REPLAY_LOAD") {
+            let path = PathBuf::from(path);
+            match Replay::read_from(&path) {
+                Ok(replay) => match replay.validate_for(&snes.bus.cart.rom) {
+                    Ok(()) => {
+                        let loaded = if let Some(state) = replay.initial_state.as_ref() {
+                            let ws_config = snes.bus.ppu.widescreen_config().clone();
+                            match snes.load_state(state) {
+                                Ok(()) => {
+                                    snes.bus.ppu.set_widescreen_config(ws_config);
+                                    snes.bus.ppu.set_widescreen(
+                                        self.settings.aspect == AspectMode::Widescreen16x9,
+                                    );
+                                    true
+                                }
+                                Err(e) => {
+                                    eprintln!(
+                                        "sfcrecomp: replay {} non chargé : {e}",
+                                        path.display()
+                                    );
+                                    false
+                                }
+                            }
+                        } else {
+                            true
+                        };
+                        if loaded {
+                            eprintln!(
+                                "sfcrecomp: replay chargé : {} ({} frames)",
+                                path.display(),
+                                replay.frame_count()
+                            );
+                            self.replay_playback = Some(ReplayPlayback {
+                                inputs: replay.inputs.clone(),
+                                pos: 0,
+                            });
+                            self.last_replay = Some(replay);
+                        }
+                    }
+                    Err(e) => eprintln!("sfcrecomp: replay {} ignoré : {e}", path.display()),
+                },
+                Err(e) => eprintln!("sfcrecomp: replay {} illisible : {e}", path.display()),
+            }
+        }
+        if let Ok(path) = std::env::var("SFCRECOMP_UI_REPLAY_SAVE") {
+            match snes.save_state() {
+                Ok(state) => {
+                    self.replay_record_start = snes.frames();
+                    self.replay_recording = Some(Replay::new(&snes.bus.cart.rom, Some(state)));
+                    self.replay_auto_save = Some(PathBuf::from(path));
+                    eprintln!(
+                        "sfcrecomp: enregistrement replay automatique (frame {})",
+                        snes.frames()
+                    );
+                }
+                Err(e) => eprintln!("sfcrecomp: enregistrement replay impossible : {e}"),
+            }
+        }
         let start_frame = snes.frames();
         let mut done = 0u64;
         // Période moyenne d'une frame : NTSC 60,0988 Hz (357 366 clocks
@@ -2625,6 +2704,8 @@ impl Frontend {
             const SB_F8: u16 = 1 << 3;
             const SB_F9: u16 = 1 << 4;
             const SB_D1: u16 = 1 << 5;
+            const SB_F10: u16 = 1 << 10;
+            const SB_F12: u16 = 1 << 11;
             let mut state_mask = 0u16;
             if !self.menu_open && self.debug_view.is_none() {
                 for (sc, bit) in [
@@ -2638,6 +2719,8 @@ impl Frontend {
                     (SC_3, SB_D1 << 2),
                     (SC_4, SB_D1 << 3),
                     (SC_5, SB_D1 << 4),
+                    (SC_F10, SB_F10),
+                    (SC_F12, SB_F12),
                 ] {
                     if self.key_down(sc) {
                         state_mask |= bit;
@@ -2706,6 +2789,8 @@ impl Frontend {
                                 rewind_buf.clear();
                                 last_snap_frame = snes.frames();
                                 loaded_state = true;
+                                self.replay_playback = None;
+                                self.replay_recording = None;
                                 self.show_game_toast(format!(
                                     "État chargé : slot {} (frame {})",
                                     slot + 1,
@@ -2719,6 +2804,92 @@ impl Frontend {
                         .show_game_toast(format!("Aucun état lisible (slot {}) : {e}", slot + 1)),
                     None => self
                         .show_game_toast("Chargement impossible : répertoire d'états indisponible"),
+                }
+            }
+            if state_edges & SB_F10 != 0 {
+                if let Some(replay) = self.replay_recording.take() {
+                    match self.replay_dir.clone() {
+                        Some(dir) => {
+                            let path =
+                                dir.join(format!("replay_{:06}.replay", self.replay_record_start));
+                            match replay.write_to(&path) {
+                                Ok(()) => {
+                                    self.show_game_toast(format!(
+                                        "Replay enregistré : {} ({} frames)",
+                                        path.display(),
+                                        replay.frame_count()
+                                    ));
+                                    self.last_replay = Some(replay);
+                                }
+                                Err(e) => self.show_game_toast(format!("Replay non écrit : {e}")),
+                            }
+                        }
+                        None => self
+                            .show_game_toast("Replay impossible : répertoire config indisponible"),
+                    }
+                } else if self.replay_playback.is_some() {
+                    self.show_game_toast("Replay : lecture en cours (F12 pour arrêter)");
+                } else if self.port_devices != [InputDevice::Standard; 2] {
+                    self.show_game_toast("Replay : manettes standard requises");
+                } else {
+                    match snes.save_state() {
+                        Ok(state) => {
+                            self.replay_record_start = snes.frames();
+                            self.replay_recording =
+                                Some(Replay::new(&snes.bus.cart.rom, Some(state)));
+                            self.show_game_toast(format!(
+                                "Replay : enregistrement (frame {})",
+                                snes.frames()
+                            ));
+                        }
+                        Err(e) => self.show_game_toast(format!("Replay impossible : {e}")),
+                    }
+                }
+            }
+            if state_edges & SB_F12 != 0 {
+                if let Some(pb) = self.replay_playback.take() {
+                    self.show_game_toast(format!(
+                        "Replay arrêté (frame {}/{})",
+                        pb.pos,
+                        pb.inputs.len()
+                    ));
+                } else if self.replay_recording.is_some() {
+                    self.show_game_toast("Replay : enregistrement en cours");
+                } else if self.port_devices != [InputDevice::Standard; 2] {
+                    self.show_game_toast("Replay : manettes standard requises");
+                } else if let Some(replay) = self.last_replay.clone() {
+                    if let Some(state) = replay.initial_state.as_ref() {
+                        let ws_config = snes.bus.ppu.widescreen_config().clone();
+                        match snes.load_state(state) {
+                            Ok(()) => {
+                                snes.bus.ppu.set_widescreen_config(ws_config);
+                                snes.bus.ppu.set_widescreen(
+                                    self.settings.aspect == AspectMode::Widescreen16x9,
+                                );
+                                self.audio_pending.clear();
+                                rewind_buf.clear();
+                                last_snap_frame = snes.frames();
+                                loaded_state = true;
+                                paused = false;
+                                self.paused = false;
+                                let total = replay.frame_count();
+                                self.replay_playback = Some(ReplayPlayback {
+                                    inputs: replay.inputs.clone(),
+                                    pos: 0,
+                                });
+                                self.show_game_toast(format!(
+                                    "Replay : lecture ({} frames)",
+                                    total
+                                ));
+                            }
+                            Err(e) => self
+                                .show_game_toast(format!("Replay : chargement impossible : {e}")),
+                        }
+                    } else {
+                        self.show_game_toast("Replay sans état initial : lecture GUI indisponible");
+                    }
+                } else {
+                    self.show_game_toast("Aucun replay enregistré (F10 pour enregistrer)");
                 }
             }
             if state_edges & SB_F8 != 0 {
@@ -2748,6 +2919,8 @@ impl Frontend {
                                 );
                                 self.audio_pending.clear();
                                 last_snap_frame = snes.frames();
+                                self.replay_playback = None;
+                                self.replay_recording = None;
                                 self.show_game_toast(format!("Rembobinage : frame {frame}"));
                             }
                             Err(e) => self.show_game_toast(format!("Rembobinage impossible : {e}")),
@@ -2778,98 +2951,119 @@ impl Frontend {
                 continue;
             }
 
-            let kb = if self.menu_open || self.debug_view.is_some() {
+            let replay_playing = self.replay_playback.is_some();
+            let kb = if self.menu_open || self.debug_view.is_some() || replay_playing {
                 0
             } else {
                 self.read_keys()
             };
-            let pads = self.poll_gamepads();
+            let pads = if replay_playing {
+                [0u16; 8]
+            } else {
+                self.poll_gamepads()
+            };
             let mut mouse_rel: Option<(i16, i16, u32)> = None;
-            for port in 0..2 {
-                match self.port_devices[port] {
-                    InputDevice::Standard => {
-                        let input = if port == 0 {
-                            normalize_joypad(kb | pads[0])
-                        } else {
-                            normalize_joypad(pads[1])
-                        };
-                        if port == 0 {
-                            snes.bus.joypad1 = input;
-                        } else {
-                            snes.bus.joypad2 = input;
-                        }
-                        if self.input_debug && port == 0 && input != self.debug_last_input {
-                            eprintln!(
-                                "sfcrecomp: joypad=0x{input:04x} B={} Y={} Select={} Start={} Up={} Down={} Left={} Right={} A={} X={} L={} R={}",
-                                input & 1,
-                                (input >> 1) & 1,
-                                (input >> 2) & 1,
-                                (input >> 3) & 1,
-                                (input >> 4) & 1,
-                                (input >> 5) & 1,
-                                (input >> 6) & 1,
-                                (input >> 7) & 1,
-                                (input >> 8) & 1,
-                                (input >> 9) & 1,
-                                (input >> 10) & 1,
-                                (input >> 11) & 1,
-                            );
-                            self.debug_last_input = input;
-                        }
+            let mut playback_finished: Option<usize> = None;
+            if replay_playing {
+                if let Some(pb) = self.replay_playback.as_mut() {
+                    let (j1, j2) = pb.inputs.get(pb.pos).copied().unwrap_or((0, 0));
+                    snes.bus.joypad1 = normalize_joypad(j1);
+                    snes.bus.joypad2 = normalize_joypad(j2);
+                    pb.pos += 1;
+                    if pb.pos >= pb.inputs.len() {
+                        playback_finished = Some(pb.inputs.len());
                     }
-                    InputDevice::Multitap => {
-                        let base = if port == 0 { 0 } else { 4 };
-                        for slot in 0..4 {
-                            let mut m = pads[base + slot];
-                            if port == 0 && slot == 0 {
-                                m |= kb;
+                }
+            } else {
+                for port in 0..2 {
+                    match self.port_devices[port] {
+                        InputDevice::Standard => {
+                            let input = if port == 0 {
+                                normalize_joypad(kb | pads[0])
+                            } else {
+                                normalize_joypad(pads[1])
+                            };
+                            if port == 0 {
+                                snes.bus.joypad1 = input;
+                            } else {
+                                snes.bus.joypad2 = input;
                             }
-                            snes.set_multitap_joypad(port, slot, normalize_joypad(m));
+                            if self.input_debug && port == 0 && input != self.debug_last_input {
+                                eprintln!(
+                                    "sfcrecomp: joypad=0x{input:04x} B={} Y={} Select={} Start={} Up={} Down={} Left={} Right={} A={} X={} L={} R={}",
+                                    input & 1,
+                                    (input >> 1) & 1,
+                                    (input >> 2) & 1,
+                                    (input >> 3) & 1,
+                                    (input >> 4) & 1,
+                                    (input >> 5) & 1,
+                                    (input >> 6) & 1,
+                                    (input >> 7) & 1,
+                                    (input >> 8) & 1,
+                                    (input >> 9) & 1,
+                                    (input >> 10) & 1,
+                                    (input >> 11) & 1,
+                                );
+                                self.debug_last_input = input;
+                            }
                         }
-                    }
-                    InputDevice::Mouse => {
-                        let rel = *mouse_rel.get_or_insert_with(|| self.read_mouse_relative());
-                        let left = rel.2 & SDL_BUTTON_LMASK != 0;
-                        let right = rel.2 & SDL_BUTTON_RMASK != 0;
-                        snes.set_mouse_state(port, left, right, rel.0, rel.1);
-                    }
-                    InputDevice::SuperScope => {
-                        let (mx, my, flags) = self.read_mouse_absolute();
-                        let (px, py) = pointer_to_framebuffer_rect(
-                            mx,
-                            my,
-                            self.width,
-                            self.height,
-                            &self.content_rect,
-                        );
-                        let (x, y) = if px >= 0 && py >= 0 {
-                            (
-                                px.saturating_add(self.src_x as i16),
-                                py.saturating_add(self.src_y as i16),
-                            )
-                        } else {
-                            (-1, -1)
-                        };
-                        snes.set_superscope_state(
-                            port,
-                            SuperScopeInput {
-                                x,
-                                y,
-                                fire: flags & SDL_BUTTON_LMASK != 0,
-                                cursor: flags & SDL_BUTTON_RMASK != 0,
-                                turbo: flags & SDL_BUTTON_MMASK != 0,
-                                pause: self.key_down(SC_P),
-                            },
-                        );
-                    }
-                    InputDevice::None => {
-                        if port == 0 {
-                            snes.bus.joypad1 = 0;
-                        } else {
-                            snes.bus.joypad2 = 0;
+                        InputDevice::Multitap => {
+                            let base = if port == 0 { 0 } else { 4 };
+                            for slot in 0..4 {
+                                let mut m = pads[base + slot];
+                                if port == 0 && slot == 0 {
+                                    m |= kb;
+                                }
+                                snes.set_multitap_joypad(port, slot, normalize_joypad(m));
+                            }
+                        }
+                        InputDevice::Mouse => {
+                            let rel = *mouse_rel.get_or_insert_with(|| self.read_mouse_relative());
+                            let left = rel.2 & SDL_BUTTON_LMASK != 0;
+                            let right = rel.2 & SDL_BUTTON_RMASK != 0;
+                            snes.set_mouse_state(port, left, right, rel.0, rel.1);
+                        }
+                        InputDevice::SuperScope => {
+                            let (mx, my, flags) = self.read_mouse_absolute();
+                            let (px, py) = pointer_to_framebuffer_rect(
+                                mx,
+                                my,
+                                self.width,
+                                self.height,
+                                &self.content_rect,
+                            );
+                            let (x, y) = if px >= 0 && py >= 0 {
+                                (
+                                    px.saturating_add(self.src_x as i16),
+                                    py.saturating_add(self.src_y as i16),
+                                )
+                            } else {
+                                (-1, -1)
+                            };
+                            snes.set_superscope_state(
+                                port,
+                                SuperScopeInput {
+                                    x,
+                                    y,
+                                    fire: flags & SDL_BUTTON_LMASK != 0,
+                                    cursor: flags & SDL_BUTTON_RMASK != 0,
+                                    turbo: flags & SDL_BUTTON_MMASK != 0,
+                                    pause: self.key_down(SC_P),
+                                },
+                            );
+                        }
+                        InputDevice::None => {
+                            if port == 0 {
+                                snes.bus.joypad1 = 0;
+                            } else {
+                                snes.bus.joypad2 = 0;
+                            }
                         }
                     }
                 }
+            }
+            if let Some(rec) = self.replay_recording.as_mut() {
+                rec.push_input(snes.bus.joypad1, snes.bus.joypad2);
             }
             // Avance d'une frame (ou s'arrête si STP).
             let before = snes.frames();
@@ -2883,6 +3077,10 @@ impl Frontend {
             }
             if paused && frame_advance {
                 self.show_game_toast(format!("Frame avancée : {}", snes.frames()));
+            }
+            if let Some(total) = playback_finished {
+                self.replay_playback = None;
+                self.show_game_toast(format!("Replay terminé ({} frames)", total));
             }
             self.present(snes);
             self.pump_audio(snes);
@@ -2927,6 +3125,18 @@ impl Frontend {
             next_frame += frame_period;
         }
         self.paused = false;
+        if let Some(path) = self.replay_auto_save.take() {
+            if let Some(replay) = self.replay_recording.take() {
+                match replay.write_to(&path) {
+                    Ok(()) => eprintln!(
+                        "sfcrecomp: replay écrit : {} ({} frames)",
+                        path.display(),
+                        replay.frame_count()
+                    ),
+                    Err(e) => eprintln!("sfcrecomp: replay non écrit : {e}"),
+                }
+            }
+        }
         Ok(())
     }
 }

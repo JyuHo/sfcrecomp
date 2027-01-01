@@ -114,7 +114,7 @@ panneau centré avec en-tête `Réglages (F1)`, fermeture `X` et 5 onglets :
 | **Entrées** | Entrée Port 1 et Port 2 : Manette Standard (XInput), Souris SNES, Multitap (4 manettes), SuperScope, Aucun — appliqué immédiatement en jeu (`set_port_device`) |
 | **Audio** | Sortie audio (interrupteur, mute immédiat), fréquence S-DSP 32 040 Hz, tampon audio ~64 ms (SDL3) |
 | **Recompilateur** | Backend (Interpréteur + C11), ABI cible v3, optimisation C11 -O2 |
-| **Raccourcis** | F1, F2/F3, F4 (rewind), F5/F9 (sauver/charger slot 1-5), F7/F8 (frame suivante/pause), F11/Échap, boutons SNES |
+| **Raccourcis** | F1/F6 (réglages / viewers debug), F2/F3, F4 (rewind), F5/F9 (sauver/charger slot 1-5), F7/F8 (frame suivante/pause), F10/F12 (replay), F11/Échap, boutons SNES |
 
 Navigation : `Tab` change d'onglet, `↑/↓` choisit une ligne, `←/→` modifie la
 valeur, `Entrée` applique et ferme, `Échap`/`F1` ferme ; souris : clic sur les
@@ -165,6 +165,22 @@ Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
   ROM (même dossier `<config>/recompiled/<stem>-<hash>/`), avec repli
   interpréteur et avertissement si le manifeste/la ROM ne correspond pas.
 
+## Replays déterministes (F10 / F12)
+
+- **F10** démarre/arrête l'enregistrement des entrées (deux manettes standard)
+  au frame courant, avec capture d'un état initial `save_state` ; le fichier
+  est écrit dans `<config>/replays/<stem>-<hash>/replay_<frame>.replay`
+  (toast avec le chemin et le nombre de frames).
+- **F12** rejoue le dernier replay enregistré dans la session : état initial
+  restauré, `.bso`/aspect réappliqués, audio/rewind vidés, entrées
+  clavier/manettes ignorées, arrêt automatique en fin de replay (ou `F12` pour
+  interrompre). `F9`/rembobinage `F4`/chargement d'état arrêtent lecture et
+  enregistrement.
+- CLI headless : `run --headless --input … --replay-save PARTIE.replay` puis
+  `run --headless --hash-frames --replay-load PARTIE.replay` (frames déduites
+  du replay, `--load-state` embarqué dans le replay s'il est fourni à
+  l'enregistrement). Format, règles et limites : [REPLAY.md](REPLAY.md).
+
 ## Fenêtre 4 — Viewers debug VRAM / OAM / CGRAM (F6)
 
 La touche **F6** ouvre (ou ferme) un panneau de debug indépendant de l'overlay
@@ -200,7 +216,10 @@ ouvert — aucune modification du PPU ni des hashes.
 
 Limites : viewer en lecture seule (pas d'édition VRAM/OAM/CGRAM), aperçu
 sprite limité au 4bpp OBJ standard, pas encore de vue tilemap/scroll ni de
-désassembleur autour du PC.
+désassembleur autour du PC. Pour les replays, limites : manettes standard
+uniquement, dernier replay GUI en mémoire (pas de sélecteur de fichier
+`.replay` dans la bibliothèque), pas de vérification de hashes intégrée au
+fichier — voir [REPLAY.md](REPLAY.md).
 
 ## Backend graphique et shaders (GLSL multi-passes)
 
@@ -309,6 +328,10 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   - `SFCRECOMP_DAT=/chemin/base.dat` : DAT local No-Intro/Redump XML ou TSV
     pour la ligne `DAT` de l'inspecteur (jamais embarqué dans le dépôt ;
     chargé une fois au démarrage de la bibliothèque, ROM lue à la sélection) ;
+  - `SFCRECOMP_UI_REPLAY_LOAD=/chemin.replay` : démarre la session en
+    lecture du replay (état initial restauré, entrées rejouées) ;
+  - `SFCRECOMP_UI_REPLAY_SAVE=/chemin.replay` : démarre un enregistrement de
+    replay automatique au lancement et l'écrit à la sortie de la session ;
   - `SFCRECOMP_UI_MENU_TAB=0`, `SFCRECOMP_UI_MENU_ROW=5` : capture de
     l'overlay Vidéo avec la ligne `Shader GLSL` sélectionnée ;
   - `SFCRECOMP_UI_FRAMES=N` : arrêt après N rafraîchissements (smoke SDL

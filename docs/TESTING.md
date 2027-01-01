@@ -608,6 +608,22 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **Replays déterministes (2027-01-01)** : format binaire `.replay`
+  (`crates/sfcrecomp-core/src/replay.rs`, magie `SFCRPLY1`, FNV-1a 64/taille
+  ROM, état initial optionnel, entrées `(joypad1, joypad2)` par frame,
+  parsing strict/plafonds/écriture atomique). CLI headless `--replay-save` /
+  `--replay-load` (frames déduites si `--frames` absent, état initial via
+  `--load-state` à l'enregistrement, réapplication `.bso`/widescreen à la
+  lecture, conflits refusés). GUI : `F10` enregistrer/arrêter dans
+  `<config>/replays/<stem>-<hash>/replay_<frame>.replay`, `F12` lire/arrêter
+  le dernier replay (état initial restauré, entrées ignorées, toast de fin),
+  raccourcis ajoutés à l'overlay F1 ; F9/rewind stoppent replay et
+  enregistrement. Tests : cœur `replay_roundtrip_with_and_without_state`,
+  `replay_rejects_incompatible_roms_and_corruptions`,
+  `replay_file_roundtrip_atomic` ; CLI `replay_cli` (hashes identiques
+  enregistrement/lecture, troncature `--frames`, replay avec état initial
+  repris d'un run `--load-state`, ROM incompatible, fichier corrompu,
+  conflits d'options). Docs : `docs/REPLAY.md`, UI/ROADMAP/README.
 - **Viewers debug VRAM/OAM/CGRAM (2027-01-01)** : panneau F6 (onglets
   VRAM/OAM/CGRAM, snapshot PPU recopié seulement panneau ouvert, entrées jeu
   suspendues), décodeur VRAM 2bpp/4bpp/8bpp planaire + 8bpp linéaire Mode 7,

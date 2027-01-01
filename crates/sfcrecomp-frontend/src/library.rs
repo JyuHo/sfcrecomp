@@ -5949,7 +5949,7 @@ impl Frontend {
             1 => 2,
             2 => 3,
             3 => 3,
-            4 => 7,
+            4 => 8,
             _ => 0,
         }
     }
@@ -6807,17 +6807,18 @@ impl Frontend {
                 2 => vec!["Sortie audio", "Fréquence S-DSP", "Tampon audio"],
                 3 => vec!["Backend", "ABI cible", "Optimisation"],
                 _ => vec![
-                    "F1",
+                    "F1 / F6",
                     "F2 / F3",
                     "F4",
                     "F5 / F9",
                     "F7 / F8",
+                    "F10 / F12",
                     "F11 / Echap",
                     "Z/X/A/S/C/Espace",
                 ],
             };
             let rows_top = py + 112.0;
-            let row_h = if menu_tab == 4 { 34.0 } else { 42.0 };
+            let row_h = if menu_tab == 4 { 30.0 } else { 42.0 };
             let left = px + 26.0;
             let right = px + panel_w - 26.0;
             for (row, label) in labels.iter().enumerate() {
@@ -6982,12 +6983,13 @@ impl Frontend {
                     }
                     (4, _) => {
                         let desc = match row {
-                            0 => "Ouvrir / fermer ce menu",
+                            0 => "Réglages / viewers debug VRAM-OAM-CGRAM",
                             1 => "Télémétrie IPS / filtre image",
                             2 => "Rembobiner (maintenir)",
                             3 => "Sauver / charger le slot (1-5)",
                             4 => "Frame suivante / pause",
-                            5 => "Plein écran / quitter",
+                            5 => "Replay : enregistrer / lire",
+                            6 => "Plein écran / quitter",
                             _ => "Boutons SNES (AZERTY/QWERTY)",
                         };
                         ui.text_right(right - 8.0, text_y, desc, STYLE_SMALL, (150, 164, 186));

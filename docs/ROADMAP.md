@@ -443,8 +443,11 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > hashes+audio), CLI (`state_cli`) et smoke fenêtré. Scripts d'entrées
 > outillés (`run --headless --input/--input-file`, commentaires `#`),
 > validation locale recompiled+save state sur *Aladdin* (reprise 4:3 → wide
-> 100/100 hashes identiques). Restent : replay déterministe enregistré en
-> GUI, quirks, performance, packaging/GPU. **Viewers debug VRAM/OAM/CGRAM
+> 100/100 hashes identiques). **Replays déterministes livrés (2027-01-01)** :
+> format `.replay` (état initial optionnel + entrées frame par frame), CLI
+> `--replay-save`/`--replay-load` (hashes identiques validés en CI),
+> enregistrement/lecture GUI `F10`/`F12` — voir [REPLAY.md](REPLAY.md).
+> Restent : quirks, performance, packaging/GPU. **Viewers debug VRAM/OAM/CGRAM
 > livrés (2027-01-01)** : panneau F6 (snapshot PPU en lecture seule, tuiles
 > 2/4/8bpp/Mode 7, OAM 128 entrées + aperçu sprite, CGRAM 256 couleurs),
 > test unitaire et captures locales — voir [UI.md](UI.md). **Cheats Game
@@ -453,9 +456,7 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > CLI `--cheat`/`--cheat-file` et découverte `<rom>.cheats` (CLI + bibliothèque),
 > tests unitaires/bus/CLI — voir [CHEATS.md](CHEATS.md).
 
-- Save states, rewind, frame advance, replay déterministe.
-- Debug : viewers VRAM/OAM/CGRAM, désassemblage autour du PC, breakpoints
-  (mutualisés avec C1).
+- Debug : désassemblage autour du PC, breakpoints (mutualisés avec C1).
 - Quirks de précision : open bus, latches, révisions PPU1/PPU2.
 - Performance : profiling, regroupement de blocs, options de compilation
   (dont budget du rendu 16:9).

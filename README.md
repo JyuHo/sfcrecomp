@@ -62,12 +62,16 @@ Interface graphique (option A, UI maison SDL3 en Rust) :
   (`P`) ; codes de triche Game Genie / Pro Action Replay (`--cheat`,
   `--cheat-file`, `<rom>.cheats`, voir [docs/CHEATS.md](docs/CHEATS.md)) ; éditeur `.bso` par jeu (`E` ou clic sur `BSO Widescreen`), clés
   `o`/`p`/ratio appliquées à l'affichage (recadrage 216/224 lignes, PAR 8:7,
-  bandes centrées hors 16:9) ;
+  bandes centrées hors 16:9) ; replays déterministes (`F10`/`F12` en GUI,
+  `--replay-save`/`--replay-load` en headless, voir
+  [docs/REPLAY.md](docs/REPLAY.md)) ;
 - **overlay F1 en jeu** translucide à 5 onglets (Vidéo, Entrées, Audio,
   Recompilateur, Raccourcis) : résolution/filtre/aspect, mode sprites BSO,
   ports manette/souris/multitap/SuperScope, audio, télémétrie IPS ;
 - **viewers debug en jeu (F6)** : VRAM (tuiles 2/4/8bpp et Mode 7), OAM
   (128 sprites + aperçu), CGRAM (256 couleurs), en lecture seule ;
+- **replays déterministes** : enregistrement/lecture en jeu (`F10`/`F12`,
+  état initial inclus) et en headless (`--replay-save`/`--replay-load`) ;
 - **pipeline de recompilation AOT** : modale de suivi avec progression réelle
   par étape/fichier, télémétrie, logs, annulation coopérative, exécution en
   arrière-plan avec file d'attente (`R` sur une autre ROM, badge `AOT` dans

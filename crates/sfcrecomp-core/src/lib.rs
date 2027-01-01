@@ -16,6 +16,7 @@ pub mod cheats;
 pub mod cpu;
 pub mod hash_db;
 pub mod ppu;
+pub mod replay;
 pub mod rom_patch;
 pub mod state;
 pub mod system;

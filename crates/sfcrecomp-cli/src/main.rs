@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use sfcrecomp_core::cartridge::Cartridge;
 use sfcrecomp_core::cheats::{CheatSet, discover_cheat_file, load_cheat_file};
 use sfcrecomp_core::hash_db::{RomDatabase, RomIdentity};
+use sfcrecomp_core::replay::Replay;
 use sfcrecomp_core::rom_patch::{PatchFormat, apply_patch, discover_patch};
 use sfcrecomp_core::widescreen::{WidescreenConfig, WsMode, discover_bso, parse_bso};
 use sfcrecomp_core::{InputDevice, Snes};
@@ -113,6 +114,14 @@ enum Command {
         /// `--cheat` n'est fourni.
         #[arg(long = "cheat-file", value_name = "FILE")]
         cheat_file: Option<PathBuf>,
+        /// Enregistre les entrées des manettes standard dans un replay
+        /// déterministe (`--headless`).
+        #[arg(long = "replay-save", value_name = "FILE")]
+        replay_save: Option<PathBuf>,
+        /// Rejoue un replay déterministe (`--headless`) ; incompatible avec
+        /// `--input`/`--input-file` et `--load-state`.
+        #[arg(long = "replay-load", value_name = "FILE")]
+        replay_load: Option<PathBuf>,
     },
     /// Recompile une ROM 65816 en C11 (M4).
     Recompile {
@@ -260,6 +269,8 @@ fn main() -> ExitCode {
             input_file,
             cheat,
             cheat_file,
+            replay_save,
+            replay_load,
         } => {
             if headless && shader.is_some() {
                 eprintln!("sfcrecomp: --shader ignoré en mode headless");
@@ -281,7 +292,7 @@ fn main() -> ExitCode {
             let result = if headless {
                 run_headless(
                     &rom,
-                    frames.unwrap_or(60),
+                    frames,
                     hash_frames,
                     dump_frame.as_deref(),
                     dump_audio.as_deref(),
@@ -299,6 +310,8 @@ fn main() -> ExitCode {
                     save_state.as_deref(),
                     &cheats,
                     cheat_source.as_deref(),
+                    replay_save.as_deref(),
+                    replay_load.as_deref(),
                 )
             } else if hash_frames
                 || dump_frame.is_some()
@@ -306,9 +319,11 @@ fn main() -> ExitCode {
                 || trace_ppu.is_some()
                 || dump_frames.is_some()
                 || input_text.is_some()
+                || replay_save.is_some()
+                || replay_load.is_some()
             {
                 Err(
-                    "--hash-frames, --dump-frame, --dump-audio, --trace-ppu, --dump-frames et --input/--input-file nécessitent --headless"
+                    "--hash-frames, --dump-frame, --dump-audio, --trace-ppu, --dump-frames, --input/--input-file et --replay-save/--replay-load nécessitent --headless"
                         .to_string(),
                 )
             } else {
@@ -931,7 +946,7 @@ fn run_gui(
 #[allow(clippy::too_many_arguments)]
 fn run_headless(
     rom: &std::path::Path,
-    frames: u32,
+    frames: Option<u32>,
     hash_frames: bool,
     dump_frame: Option<&std::path::Path>,
     dump_audio: Option<&std::path::Path>,
@@ -949,6 +964,8 @@ fn run_headless(
     save_state: Option<&std::path::Path>,
     cheats: &CheatSet,
     cheat_source: Option<&std::path::Path>,
+    replay_save: Option<&std::path::Path>,
+    replay_load: Option<&std::path::Path>,
 ) -> Result<(), String> {
     let (cart, patch_info) = load_cartridge_with_patch(rom, patch, no_patch)?;
     println!("ROM : {}", rom.display());
@@ -1012,14 +1029,52 @@ fn run_headless(
         sfcrecomp_recomp::attach_recompiled(&mut snes, dir)?;
         println!("Backend : recompilé ({})", dir.display());
     }
-    let script = match input {
-        Some(text) => camera::parse_input_script(text, frames)?,
-        None => vec![0u16; frames as usize],
+    let replay_loaded = match replay_load {
+        Some(path) => {
+            let replay = Replay::read_from(path)?;
+            replay.validate_for(&snes.bus.cart.rom)?;
+            if input.is_some() {
+                return Err("--replay-load est incompatible avec --input/--input-file".to_string());
+            }
+            if load_state.is_some() {
+                return Err("--replay-load est incompatible avec --load-state".to_string());
+            }
+            if replay_save.is_some() {
+                return Err("--replay-save et --replay-load sont incompatibles".to_string());
+            }
+            println!(
+                "Replay : {} ({} frame(s){})",
+                path.display(),
+                replay.frame_count(),
+                if replay.initial_state.is_some() {
+                    ", état initial inclus"
+                } else {
+                    ""
+                }
+            );
+            Some(replay)
+        }
+        None => None,
+    };
+    let frames = frames.unwrap_or_else(|| {
+        replay_loaded
+            .as_ref()
+            .map(|r| r.frame_count() as u32)
+            .unwrap_or(60)
+    });
+    let script = if replay_loaded.is_some() {
+        None
+    } else {
+        match input {
+            Some(text) => Some(camera::parse_input_script(text, frames)?),
+            None => None,
+        }
     };
     // Active le widescreen avant le reset : `reset_machine` appelle
     // `begin_frame`, la frame 1 doit déjà avoir la géométrie étendue.
     snes.bus.ppu.set_widescreen(widescreen);
     snes.reset();
+    let mut loaded_state_data: Option<Vec<u8>> = None;
     if let Some(path) = load_state {
         let data =
             std::fs::read(path).map_err(|e| format!("lecture état {}: {e}", path.display()))?;
@@ -1032,6 +1087,18 @@ fn run_headless(
             .set_widescreen_config(widescreen_config.clone());
         snes.bus.ppu.set_widescreen(widescreen);
         println!("État chargé : {} (frame {})", path.display(), snes.frames());
+        loaded_state_data = Some(data);
+    } else if let Some(state) = replay_loaded
+        .as_ref()
+        .and_then(|replay| replay.initial_state.as_ref())
+    {
+        snes.load_state(state)
+            .map_err(|e| format!("chargement état initial du replay: {e}"))?;
+        snes.bus
+            .ppu
+            .set_widescreen_config(widescreen_config.clone());
+        snes.bus.ppu.set_widescreen(widescreen);
+        println!("Replay : état initial restauré (frame {})", snes.frames());
     } else {
         load_sram_file(&mut snes, rom);
     }
@@ -1043,7 +1110,14 @@ fn run_headless(
     let mut audio_samples: Vec<i16> = Vec::new();
     let mut last_frame = snes.bus.frames;
     let mut input_index = 0usize;
-    snes.bus.joypad1 = script.first().copied().unwrap_or(0);
+    let mut recorded_inputs: Vec<(u16, u16)> = Vec::new();
+    if let Some(replay) = &replay_loaded {
+        let (j1, j2) = replay.inputs.first().copied().unwrap_or((0, 0));
+        snes.bus.joypad1 = j1;
+        snes.bus.joypad2 = j2;
+    } else if let Some(script) = &script {
+        snes.bus.joypad1 = script.first().copied().unwrap_or(0);
+    }
     let mut trace_out = match trace_ppu {
         Some(path) => {
             let file = std::fs::File::create(path)
@@ -1055,13 +1129,25 @@ fn run_headless(
     if let Some(dir) = dump_frames {
         std::fs::create_dir_all(dir).map_err(|e| format!("création {}: {e}", dir.display()))?;
     }
+    if replay_save.is_some() {
+        recorded_inputs.push((snes.bus.joypad1, snes.bus.joypad2));
+    }
     let mut dumped_frames = 0u64;
     while snes.bus.frames < target {
         snes.step();
         if snes.bus.frames != last_frame {
             last_frame = snes.bus.frames;
             input_index += 1;
-            snes.bus.joypad1 = script.get(input_index).copied().unwrap_or(0);
+            if let Some(replay) = &replay_loaded {
+                let (j1, j2) = replay.inputs.get(input_index).copied().unwrap_or((0, 0));
+                snes.bus.joypad1 = j1;
+                snes.bus.joypad2 = j2;
+            } else if let Some(script) = &script {
+                snes.bus.joypad1 = script.get(input_index).copied().unwrap_or(0);
+            }
+            if replay_save.is_some() && snes.bus.frames < target {
+                recorded_inputs.push((snes.bus.joypad1, snes.bus.joypad2));
+            }
             if capture_audio {
                 snes.drain_audio(&mut audio_samples);
             }
@@ -1102,6 +1188,23 @@ fn run_headless(
         std::fs::write(path, &data)
             .map_err(|e| format!("écriture état {}: {e}", path.display()))?;
         println!("État écrit : {} ({} octets)", path.display(), data.len());
+    }
+    if let Some(path) = replay_save {
+        let completed = snes.frames().saturating_sub(start_frames) as usize;
+        recorded_inputs.truncate(completed);
+        let mut replay = Replay::new(&snes.bus.cart.rom, loaded_state_data.take());
+        replay.inputs = recorded_inputs;
+        replay.write_to(path)?;
+        println!(
+            "Replay écrit : {} ({} frame(s){})",
+            path.display(),
+            replay.frame_count(),
+            if replay.initial_state.is_some() {
+                ", état initial inclus"
+            } else {
+                ""
+            }
+        );
     }
     if capture_audio {
         snes.drain_audio(&mut audio_samples);
@@ -1308,8 +1411,12 @@ mod tests {
                 input_file,
                 cheat,
                 cheat_file,
+                replay_save,
+                replay_load,
             } => {
                 assert_eq!(rom, PathBuf::from("rom.sfc"));
+                assert!(replay_save.is_none());
+                assert!(replay_load.is_none());
                 assert!(shader.is_none());
                 assert!(input.is_none());
                 assert!(input_file.is_none());
