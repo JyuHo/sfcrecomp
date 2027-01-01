@@ -608,6 +608,17 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **UI — recompilation en arrière-plan et file d'attente (2027-01-01)** :
+  fermer la modale pipeline (`X`/`Échap`) masque le job sans l'annuler
+  (badge d'en-tête cliquable `AOT xx%` / `AOT xx% (+N)`, `R` sur la ROM en
+  cours pour rouvrir) ; `R` sur une autre ROM pendant un job l'ajoute à la
+  file (dédoublonnage, toast), enchaînement automatique à la fin du job
+  courant avec écriture du journal par job ; `Annuler` reste coopératif et
+  vide la file, `Fermer` sur job terminé enchaîne la file ; sous-titre de
+  modale avec nom de ROM + file/prochain. Tests unitaires
+  `recompile_queue_dedupes_and_formats_badge` et capture de contrôle
+  `SFCRECOMP_UI_START=pipeline` sur ROMs synthétiques LoROM (2 ROMs, job
+  terminé en 0,1 s, sous-titre et badge visibles).
 - **UI — journal consultable (2027-01-01)** : modale `JOURNAL DE
   RECOMPILATION` ouverte par `J` ou clic sur `Statut AOT` quand le projet
   compilé de la ROM possède un `recompile.log` (titre/chemin, lignes

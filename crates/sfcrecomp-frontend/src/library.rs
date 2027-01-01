@@ -8,7 +8,7 @@
 //! vectoriel par rectangles ; les jaquettes sont des illustrations SNES
 //! procédurales (aucune image copyrightée dans le dépôt).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -588,6 +588,24 @@ fn read_log_lines(path: &Path) -> Result<Vec<String>, String> {
     Ok(lines)
 }
 
+/// Ajoute une ROM à la file de recompilation si elle n'y est pas déjà.
+fn queue_recompile_entry(queue: &mut VecDeque<(PathBuf, String)>, rom: &Path, name: &str) -> bool {
+    if queue.iter().any(|(p, _)| p == rom) {
+        return false;
+    }
+    queue.push_back((rom.to_path_buf(), name.to_string()));
+    true
+}
+
+/// Libellé compact du badge d'état de recompilation dans l'en-tête.
+fn recompile_badge_label(percent: u8, queued: usize) -> String {
+    if queued > 0 {
+        format!("AOT {}% (+{queued})", percent.min(100))
+    } else {
+        format!("AOT {}%", percent.min(100))
+    }
+}
+
 struct LogViewerState {
     title: String,
     path: PathBuf,
@@ -642,9 +660,7 @@ struct RecompileJob {
     rx: Receiver<RecompileMsg>,
     cancel: Arc<AtomicBool>,
     started: Instant,
-    #[allow(dead_code)]
     rom: PathBuf,
-    #[allow(dead_code)]
     name: String,
     progress: sfcrecomp_recomp::RecompileProgress,
     logs: Vec<String>,
@@ -695,11 +711,13 @@ struct LibraryState {
     prev_keys: u32,
     prev_pad: u16,
     recompile_job: Option<RecompileJob>,
+    recompile_queue: VecDeque<(PathBuf, String)>,
     pipeline_open: bool,
     pipeline_show_logs: bool,
     hit_pipeline_close: Option<Hit>,
     hit_pipeline_cancel: Option<Hit>,
     hit_pipeline_logs: Option<Hit>,
+    hit_pipeline_badge: Option<Hit>,
     bso_editor: Option<BsoEditorState>,
     hit_bso: Option<Hit>,
     hit_aot: Option<Hit>,
@@ -982,11 +1000,13 @@ impl LibraryState {
             prev_keys: 0,
             prev_pad: 0,
             recompile_job: None,
+            recompile_queue: VecDeque::new(),
             pipeline_open: false,
             pipeline_show_logs: false,
             hit_pipeline_close: None,
             hit_pipeline_cancel: None,
             hit_pipeline_logs: None,
+            hit_pipeline_badge: None,
             bso_editor: None,
             hit_bso: None,
             hit_aot: None,
@@ -2086,26 +2106,21 @@ impl Frontend {
         }
     }
 
-    fn start_recompile_job(&mut self, state: &mut LibraryState) {
-        if state
-            .recompile_job
-            .as_ref()
-            .map(|j| j.is_running())
-            .unwrap_or(false)
-        {
-            state.pipeline_open = true;
-            return;
-        }
-        let Some(entry) = state.current_entry() else {
-            return;
-        };
-        let rom = entry.path.clone();
-        let display_name = entry.name_display.clone();
+    /// Démarre immédiatement une recompilation (thread + progression) pour
+    /// `rom`. Ouvre la modale si `open_modal`, sinon le job tourne en
+    /// arrière-plan (badge `AOT` dans l'en-tête).
+    fn start_job_now(
+        &self,
+        state: &mut LibraryState,
+        rom: PathBuf,
+        display_name: String,
+        open_modal: bool,
+    ) -> bool {
         let cart = match self.load_cartridge_for_rom(&rom) {
             Ok(c) => c,
             Err(e) => {
                 state.set_status(format!("Recompilation impossible : {e}"), true);
-                return;
+                return false;
             }
         };
         let Some(out_dir) = compiled_project_dir(&rom) else {
@@ -2113,13 +2128,12 @@ impl Frontend {
                 "Recompilation impossible : dossier config introuvable",
                 true,
             );
-            return;
+            return false;
         };
         let profile = sfcrecomp_recomp::discover_override_profile(&rom);
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_thread = Arc::clone(&cancel);
-        let rom_for_log = rom.clone();
         std::thread::spawn(move || {
             let res = sfcrecomp_recomp::recompile_cart_with_overrides_and_progress(
                 &cart,
@@ -2142,7 +2156,6 @@ impl Frontend {
             } else {
                 let _ = tx.send(RecompileMsg::Done(mapped));
             }
-            let _ = rom_for_log;
         });
         let progress = sfcrecomp_recomp::RecompileProgress {
             detail: "Préparation de la recompilation…".to_string(),
@@ -2159,13 +2172,69 @@ impl Frontend {
             finished: None,
             elapsed: None,
         });
-        state.pipeline_open = true;
-        state.pipeline_show_logs = false;
-        state.status.clear();
-        state.status_until = None;
+        if open_modal {
+            state.pipeline_open = true;
+            state.pipeline_show_logs = false;
+            state.status.clear();
+            state.status_until = None;
+        }
+        true
     }
 
-    fn poll_recompile_job(state: &mut LibraryState) {
+    /// Lance le prochain job de la file en arrière-plan (modale fermée si
+    /// elle ne l'était pas). Renvoie vrai si un job a démarré.
+    fn advance_recompile_queue(&self, state: &mut LibraryState) -> bool {
+        while let Some((rom, name)) = state.recompile_queue.pop_front() {
+            if self.start_job_now(state, rom, name.clone(), false) {
+                let n = state.recompile_queue.len();
+                let suffix = if n > 0 {
+                    format!(" ({n} en attente)")
+                } else {
+                    String::new()
+                };
+                state.set_status(format!("Recompilation en cours : {name}{suffix}"), false);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Bouton Recompiler / touche R : démarre un job, enfile une autre ROM
+    /// si une recompilation est déjà en cours, ou rouvre la modale pour la
+    /// ROM en cours.
+    fn start_recompile_job(&mut self, state: &mut LibraryState) {
+        if let Some(current_rom) = state.recompile_job.as_ref().map(|j| j.rom.clone()) {
+            let Some(entry) = state.current_entry() else {
+                state.pipeline_open = true;
+                return;
+            };
+            if entry.path == current_rom {
+                state.pipeline_open = true;
+                return;
+            }
+            let rom = entry.path.clone();
+            let name = entry.name_display.clone();
+            if queue_recompile_entry(&mut state.recompile_queue, &rom, &name) {
+                let n = state.recompile_queue.len();
+                state.set_status(format!("Ajouté à la file : {name} ({n} en attente)"), false);
+            } else {
+                state.set_status(format!("Déjà dans la file : {name}"), false);
+            }
+            return;
+        }
+        let Some(entry) = state.current_entry() else {
+            return;
+        };
+        let rom = entry.path.clone();
+        let name = entry.name_display.clone();
+        self.start_job_now(state, rom, name, true);
+    }
+
+    /// Traite les messages du job courant. En arrière-plan (modale fermée),
+    /// un job terminé est clôturé et le suivant de la file démarre aussitôt ;
+    /// modale ouverte, le résultat reste affiché jusqu'à sa fermeture.
+    fn poll_recompile_job(&self, state: &mut LibraryState) {
+        let modal_open = state.pipeline_open;
         let mut msgs = Vec::new();
         let mut disconnected = false;
         if let Some(job) = state.recompile_job.as_ref() {
@@ -2183,6 +2252,7 @@ impl Frontend {
         let mut status_update: Option<(String, bool)> = None;
         let mut close_pipeline = false;
         let mut cancel_done = false;
+        let mut background_done = false;
         if let Some(job) = state.recompile_job.as_mut() {
             for msg in msgs {
                 match msg {
@@ -2223,6 +2293,9 @@ impl Frontend {
                             }
                         }
                         job.finished = Some(res);
+                        if !modal_open {
+                            background_done = true;
+                        }
                     }
                 }
             }
@@ -2230,15 +2303,20 @@ impl Frontend {
                 job.finished = Some(Err("thread de recompilation interrompu".to_string()));
                 job.elapsed = Some(job.started.elapsed().as_secs_f32());
                 status_update = Some(("Échec recompilation : thread interrompu".to_string(), true));
+                if !modal_open {
+                    background_done = true;
+                }
             }
         }
         if cancel_done {
             close_pipeline = true;
             status_update = Some(("Recompilation annulée".to_string(), false));
         }
-        if close_pipeline {
+        if close_pipeline || background_done {
             state.recompile_job = None;
-            state.pipeline_open = false;
+            if close_pipeline {
+                state.pipeline_open = false;
+            }
         }
         if status_update.is_some() {
             state.detail_for = None;
@@ -2246,25 +2324,41 @@ impl Frontend {
         if let Some((msg, err)) = status_update {
             state.set_status(msg, err);
         }
+        if background_done {
+            self.advance_recompile_queue(state);
+        }
     }
 
-    fn close_or_cancel_pipeline(state: &mut LibraryState) {
+    /// Masque la modale sans interrompre le job ; si le job est terminé,
+    /// ferme le résultat et lance le suivant de la file.
+    fn hide_or_close_pipeline(&self, state: &mut LibraryState) {
         let running = state
             .recompile_job
             .as_ref()
             .map(|j| j.is_running())
             .unwrap_or(false);
         if running {
-            if let Some(job) = state.recompile_job.as_ref() {
-                job.cancel.store(true, Ordering::Relaxed);
-            }
-            state.recompile_job = None;
             state.pipeline_open = false;
-            state.set_status("Recompilation annulée", false);
-        } else {
-            state.recompile_job = None;
-            state.pipeline_open = false;
+            state.set_status(
+                "Recompilation en arrière-plan (R sur la ROM ou clic sur AOT pour rouvrir)",
+                false,
+            );
+            return;
         }
+        state.recompile_job = None;
+        state.pipeline_open = false;
+        self.advance_recompile_queue(state);
+    }
+
+    /// Bouton Annuler : interrompt le job courant, vide la file et ferme.
+    fn cancel_recompile_job(state: &mut LibraryState) {
+        if let Some(job) = state.recompile_job.as_ref() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+        state.recompile_queue.clear();
+        state.recompile_job = None;
+        state.pipeline_open = false;
+        state.set_status("Recompilation annulée", false);
     }
 
     // -----------------------------------------------------------------------
@@ -2375,10 +2469,27 @@ impl Frontend {
             STYLE_HEADING,
             (246, 249, 255),
         );
+        let mut subtitle = match state.recompile_job.as_ref() {
+            Some(job) => format!("{} — Code source SNES 65816 vers C11 natif", job.name),
+            None => "Code source SNES 65816 vers C11 natif".to_string(),
+        };
+        if !state.recompile_queue.is_empty() {
+            let next = state
+                .recompile_queue
+                .front()
+                .map(|(_, n)| n.as_str())
+                .unwrap_or("");
+            subtitle.push_str(&format!(
+                " — file : {} (prochain : {})",
+                state.recompile_queue.len(),
+                next
+            ));
+        }
+        let subtitle = Ui::fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
         ui.text(
             px + 28.0,
             py + 51.0,
-            "Code source SNES 65816 vers C11 natif",
+            &subtitle,
             STYLE_SMALL,
             (132, 146, 168),
         );
@@ -2753,6 +2864,7 @@ impl Frontend {
     }
 
     fn draw_header(&self, ui: &Ui, state: &mut LibraryState, lw: f32, header_h: f32) {
+        state.hit_pipeline_badge = None;
         ui.fill(0.0, 0.0, lw, header_h, C_HEADER);
         ui.fill(0.0, header_h - 1.0, lw, 1.0, C_BORDER);
         icon_logo(ui, 24.0, 23.0);
@@ -2760,6 +2872,34 @@ impl Frontend {
         ui.fill(194.0, 22.0, 1.0, 30.0, (45, 53, 70));
         if lw >= 1040.0 {
             ui.text(212.0, 25.0, "Bibliothèque", STYLE_HEADING, (238, 242, 250));
+        }
+
+        // Badge de recompilation en arrière-plan (cliquable pour rouvrir).
+        let mut badge_left = None;
+        if let Some(job) = state.recompile_job.as_ref() {
+            let percent = if job.is_running() {
+                job.progress.percent.min(99)
+            } else {
+                100
+            };
+            let label = recompile_badge_label(percent, state.recompile_queue.len());
+            let bw = text_width(&display_text(&label), STYLE_SMALL) + 24.0;
+            let bh = 30.0;
+            let count_text_probe = format!("{} ROMS", format_count(state.entries.len()));
+            let probe_w = text_width(&display_text(&count_text_probe), STYLE_BODY) + 32.0;
+            let probe_x = lw - 108.0 - probe_w;
+            let bx = probe_x - 12.0 - bw;
+            let by = (header_h - bh) * 0.5;
+            ui.rounded_border(bx, by, bw, bh, [15.0; 4], 1.2, (78, 104, 180), (24, 33, 54));
+            ui.text_center(
+                bx + bw * 0.5,
+                by + (bh - STYLE_SMALL.sy * 7.0) * 0.5,
+                &label,
+                STYLE_SMALL,
+                (206, 219, 255),
+            );
+            state.hit_pipeline_badge = Some(Hit::new(bx, by, bw, bh, 0));
+            badge_left = Some(bx);
         }
 
         let count_text = format!("{} ROMS", format_count(state.entries.len()));
@@ -2787,7 +2927,10 @@ impl Frontend {
         // Barre de recherche.
         let search_y = 16.0;
         let search_h = 43.0;
-        let search_right = pill_x - 30.0;
+        let search_right = match badge_left {
+            Some(bx) => bx - 16.0,
+            None => pill_x - 30.0,
+        };
         let search_w = (lw * 0.335)
             .clamp(240.0, 460.0)
             .min(search_right - 420.0)
@@ -4691,12 +4834,23 @@ impl Frontend {
                     .hit_pipeline_close
                     .map(|h| h.contains(vx, vy))
                     .unwrap_or(false)
-                    || state
-                        .hit_pipeline_cancel
-                        .map(|h| h.contains(vx, vy))
-                        .unwrap_or(false)
                 {
-                    Self::close_or_cancel_pipeline(state);
+                    self.hide_or_close_pipeline(state);
+                } else if state
+                    .hit_pipeline_cancel
+                    .map(|h| h.contains(vx, vy))
+                    .unwrap_or(false)
+                {
+                    let running = state
+                        .recompile_job
+                        .as_ref()
+                        .map(|j| j.is_running())
+                        .unwrap_or(false);
+                    if running {
+                        Self::cancel_recompile_job(state);
+                    } else {
+                        self.hide_or_close_pipeline(state);
+                    }
                 } else if state
                     .hit_pipeline_logs
                     .map(|h| h.contains(vx, vy))
@@ -4706,7 +4860,7 @@ impl Frontend {
                 }
             }
             if back {
-                Self::close_or_cancel_pipeline(state);
+                self.hide_or_close_pipeline(state);
             } else if confirm {
                 let finished = state
                     .recompile_job
@@ -4714,7 +4868,7 @@ impl Frontend {
                     .map(|j| !j.is_running())
                     .unwrap_or(true);
                 if finished {
-                    Self::close_or_cancel_pipeline(state);
+                    self.hide_or_close_pipeline(state);
                 }
             }
             return None;
@@ -4895,6 +5049,12 @@ impl Frontend {
                     state.view = LibView::Settings;
                     state.settings_selected = 0;
                     state.search_focused = false;
+                    return None;
+                }
+            }
+            if let Some(hit) = state.hit_pipeline_badge {
+                if hit.contains(vx, vy) {
+                    state.pipeline_open = true;
                     return None;
                 }
             }
@@ -5714,7 +5874,7 @@ impl Frontend {
                     state.status_until = None;
                 }
             }
-            Self::poll_recompile_job(&mut state);
+            self.poll_recompile_job(&mut state);
             self.poll_library_events(&mut state);
             if frame_no > 0 {
                 state.hover = self.ui_mouse_logical(state.ui_k);
@@ -6042,6 +6202,24 @@ mod tests {
         assert_eq!(wrapped.len(), 2);
         assert!(wrapped[0].starts_with("10 Yard"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recompile_queue_dedupes_and_formats_badge() {
+        let mut q = VecDeque::new();
+        assert!(queue_recompile_entry(&mut q, Path::new("/roms/a.sfc"), "A"));
+        assert!(queue_recompile_entry(&mut q, Path::new("/roms/b.sfc"), "B"));
+        assert!(!queue_recompile_entry(
+            &mut q,
+            Path::new("/roms/a.sfc"),
+            "A"
+        ));
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.pop_front().unwrap().1, "A");
+        assert_eq!(q.pop_front().unwrap().1, "B");
+        assert_eq!(recompile_badge_label(42, 0), "AOT 42%");
+        assert_eq!(recompile_badge_label(42, 2), "AOT 42% (+2)");
+        assert_eq!(recompile_badge_label(120, 1), "AOT 100% (+1)");
     }
 
     #[test]

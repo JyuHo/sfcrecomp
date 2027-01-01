@@ -65,7 +65,9 @@ Interface graphique (option A, UI maison SDL3 en Rust) :
   Recompilateur, Raccourcis) : résolution/filtre/aspect, mode sprites BSO,
   ports manette/souris/multitap/SuperScope, audio, télémétrie IPS ;
 - **pipeline de recompilation AOT** : modale de suivi avec progression réelle
-  par étape/fichier, télémétrie, logs et annulation coopérative ;
+  par étape/fichier, télémétrie, logs, annulation coopérative, exécution en
+  arrière-plan avec file d'attente (`R` sur une autre ROM, badge `AOT` dans
+  l'en-tête) et journal `recompile.log` consultable (`J`/Statut AOT) ;
 - **backend graphique OpenGL 3.3 core** chargé dynamiquement via `SDL_GL_*`
   (repli automatique `SDL_Renderer` si indisponible, forcé par
   `SFCRECOMP_BACKEND=sdl`) et **shaders multi-passes RetroArch `.glslp`**

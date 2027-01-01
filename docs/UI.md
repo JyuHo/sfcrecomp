@@ -127,10 +127,20 @@ Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
   `<config>/recompiled/<nom_rom>-<hash>/recompile.log` à la fin de chaque
   tentative (succès, échec ou annulation) ; le chemin est rappelé en fin de
   journal.
-- **Annulation coopérative** : `Annuler`, `X` ou `Échap` positionne un drapeau
-  `AtomicBool` ; le callback interrompt la compilation entre fichiers/étapes
-  et renvoie « recompilation annulée ». Après succès, boutons `Fermer` /
-  `Voir les logs` ; la fiche se met à jour (`Statut AOT` et badge `C11`).
+- **Arrière-plan, file d'attente et annulation** : fermer la modale
+  (`X`/`Échap`) pendant une compilation la masque **sans l'annuler** ; le job
+  continue et un badge `AOT xx%` (ou `AOT xx% (+N)` avec N jobs en attente)
+  apparaît dans l'en-tête, cliquable pour rouvrir la modale (ou `R` sur la ROM
+  en cours). Pendant qu'un job tourne, `R` sur une autre ROM l'ajoute à la
+  file (dédoublonnée, toast `Ajouté à la file : … (N en attente)`) ; à la fin
+  du job courant, le journal est écrit, la fiche se rafraîchit et le job
+  suivant démarre automatiquement en arrière-plan (`Recompilation en cours :
+  …`). Le bouton `Annuler` positionne le drapeau `AtomicBool` coopératif
+  (interruption entre fichiers/étapes), vide la file et ferme ; sur un job
+  terminé, `Fermer`/`Entrée`/`X`/`Échap` ferment le résultat et enchaînent la
+  file. La modale affiche le nom de la ROM compilée et, s'il y a lieu, la
+  taille de la file et le prochain jeu. Après succès, la fiche se met à jour
+  (`Statut AOT`, badge `C11`, journal consultable avec `J`).
 - **Sortie** : `<config>/recompiled/<nom_rom>-<hash>/` (profil
   `<rom>.overrides.json` découvert et appliqué comme en CLI). Le bouton
   `Jouer` attache automatiquement le projet C11 compilé s'il existe pour la
@@ -288,7 +298,7 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 | UI-1 | Bibliothèque virtualisée, scan/import dossier, recherche/filtres/tri/favoris, réglages globaux, lancement jeu, souris/clavier/manette | ✅ |
 | Refonte maquettes | Bibliothèque + inspecteur C11 (badges, BSO/Patch/AOT), overlay F1 5 onglets, modale Pipeline AOT | ✅ |
 | UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés | partiel (overlay vidéo/entrées/audio/sprites/shader + inspecteur + éditeur BSO complet + affichage `o`/`p`/ratio du `.bso`) |
-| UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | partiel (bouton + pipeline + progression/logs/annulation + lancement C11 automatique depuis `Jouer`) |
+| UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | partiel (bouton + pipeline + progression/logs/annulation + file/arrière-plan + lancement C11 automatique depuis `Jouer` + journal consultable + DAT local) |
 | UI-4 | Finitions HiDPI, icônes, retours visuels, packaging Linux/Windows/macOS (SDL3 embarqué), tests manuels | à faire |
 
 ## Limites actuelles
@@ -298,7 +308,7 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 - Le bouton `Jouer` utilise le backend C11 compilé s'il existe pour la ROM
   (sinon l'interpréteur) ; le chemin CLI `run --recompiled <dir>` reste
   disponible pour forcer un projet précis. Pas encore de sélection manuelle
-  d'un autre projet ou de file d'attente de recompilation dans l'UI.
+  d'un autre projet compilé dans l'UI.
 - Pas de jaquettes téléchargées, de tri par date ni de section « Récents » ;
   les visuels de cartouches sont générés procéduralement.
 - Les réglages par jeu restent portés par les fichiers `.bso`/`.overrides.json` :
