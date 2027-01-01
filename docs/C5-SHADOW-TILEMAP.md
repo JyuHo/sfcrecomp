@@ -220,6 +220,12 @@ Fin : `bg_hofs=[352,440]`, `bg_vofs=[256,256]`, scroll WRAM `$19E5=352`.
 - **Coût** : un appel fournisseur par pixel de marge et par couche
   (linéaire borné) ; un cache par ligne/tuile pourra réduire les appels
   sans changer le contrat.
+- **Recompilation avec découverte étendue** : le profil C5 local
+  (21 règles, 3 fonctionnalités) se réapplique sur le projet Aladdin à
+  8413 blocs / 26808 instructions issu de l'extension validée des tables
+  de waits ([CODEGEN-TABLES.md](CODEGEN-TABLES.md)) ; les 600 premières
+  trames de boot locales donnent 600/600 hashes identiques
+  interpréteur/recompilé.
 
 ## Étape 1 — capture de la shadow (historique)
 

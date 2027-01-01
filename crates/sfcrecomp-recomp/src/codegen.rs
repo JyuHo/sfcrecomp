@@ -313,6 +313,81 @@ fn scan_jump_table(
     out
 }
 
+/// Bornes explicites de la découverte étendue des tables indexées.
+///
+/// La découverte stricte conserve ses limites historiques (64 entrées,
+/// `MAX_DELTA = 0x1000`) pour la stabilité legacy. La découverte étendue
+/// n'accepte une entrée qu'après validation de l'opcode cible ; elle couvre
+/// les tables de waits de 128 mots et au-delà, avec des plafonds explicites
+/// (nombre d'entrées, suite de cases vides, écart maximal dans la banque).
+const EXTENDED_TABLE_MAX_ENTRIES: usize = 256;
+const EXTENDED_TABLE_MAX_HOLE_RUN: usize = 40;
+const EXTENDED_TABLE_MAX_DELTA: u16 = 0x8000;
+
+/// Valide qu'une cible de table `JSR/JMP (abs,X)` est une entrée de code
+/// plausible : adresse ROM directe (sans miroir) et première instruction
+/// compilable par le codegen. N'explore pas les successeurs pour éviter
+/// toute récursion/explosion pendant la validation.
+fn valid_jump_table_target(cart: &Cartridge, pbr: u8, target_pc: u16, mode: Mode) -> bool {
+    let target = ((pbr as u32) << 16) | target_pc as u32;
+    rom_byte_direct(cart, target).is_some()
+        && analyze_instr_impl(cart, target, mode, &[], false, false).is_some()
+}
+
+/// Scan étendu des tables `JMP/JSR (abs,X)` (découverte étendue seulement).
+///
+/// Complète le scan strict sans modifier ses résultats : entrées 16 bits
+/// contiguës dans la banque, cases `$FFFF` sautées, cibles validées par
+/// [`valid_jump_table_target`]. S'arrête sur cible invalide, dépassement de
+/// banque, suite de plus de `EXTENDED_TABLE_MAX_HOLE_RUN` cases vides ou
+/// plafond `EXTENDED_TABLE_MAX_ENTRIES`.
+fn scan_jump_table_extended(
+    cart: &Cartridge,
+    pbr: u8,
+    caller: u16,
+    base: u16,
+    mode: Mode,
+) -> Vec<(u32, Mode)> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let mut prev = caller;
+    let mut hole_run = 0usize;
+    for i in 0..EXTENDED_TABLE_MAX_ENTRIES {
+        let off = (i * 2) as u32;
+        if u32::from(base) + off + 1 > 0xFFFF {
+            break;
+        }
+        let addr = ((pbr as u32) << 16) | (base as u32 + off);
+        let Some(lo) = rom_byte_direct(cart, addr) else {
+            break;
+        };
+        let Some(hi) = rom_byte_direct(cart, addr + 1) else {
+            break;
+        };
+        let target_pc = (lo as u16) | ((hi as u16) << 8);
+        if target_pc == 0xFFFF {
+            hole_run += 1;
+            if hole_run > EXTENDED_TABLE_MAX_HOLE_RUN {
+                break;
+            }
+            continue;
+        }
+        hole_run = 0;
+        if target_pc.abs_diff(prev) > EXTENDED_TABLE_MAX_DELTA {
+            break;
+        }
+        if !valid_jump_table_target(cart, pbr, target_pc, mode) {
+            break;
+        }
+        prev = target_pc;
+        let target = ((pbr as u32) << 16) | target_pc as u32;
+        if seen.insert(target) {
+            out.push((target, mode));
+        }
+    }
+    out
+}
+
 /// Lecture ROM sans repli miroir : rejette les banques hors de la taille
 /// réelle de la cartouche (évite de valider des pointeurs aléatoires par le
 /// miroir LoROM/HiROM).
@@ -447,6 +522,17 @@ fn analyze_instr(
     p_stack: &[Option<Mode>],
     enhanced: bool,
 ) -> Option<Instr> {
+    analyze_instr_impl(cart, pc24, mode_state, p_stack, enhanced, true)
+}
+
+fn analyze_instr_impl(
+    cart: &Cartridge,
+    pc24: u32,
+    mode_state: Mode,
+    p_stack: &[Option<Mode>],
+    enhanced: bool,
+    allow_indirect_tables: bool,
+) -> Option<Instr> {
     let pbr = (pc24 >> 16) as u8;
     let pc = (pc24 & 0xFFFF) as u16;
     let opcode = rom_byte(cart, pc24)?;
@@ -552,9 +638,19 @@ fn analyze_instr(
                 successors.push((((pbr as u32) << 16) | target_pc as u32, mode_state));
             } else if opcode == 0x7C {
                 let base = u16::from_le_bytes([bytes[1], bytes[2]]);
-                successors.extend(scan_jump_table(
-                    cart, pbr, pc, base, mode_state, 64, enhanced,
-                ));
+                if allow_indirect_tables {
+                    successors.extend(scan_jump_table(
+                        cart, pbr, pc, base, mode_state, 64, enhanced,
+                    ));
+                    if enhanced {
+                        let extra = scan_jump_table_extended(cart, pbr, pc, base, mode_state);
+                        for succ in extra {
+                            if !successors.contains(&succ) {
+                                successors.push(succ);
+                            }
+                        }
+                    }
+                }
             } else if opcode == 0x6C {
                 let ptr = u16::from_le_bytes([bytes[1], bytes[2]]);
                 if let (Some(lo), Some(hi)) =
@@ -603,9 +699,19 @@ fn analyze_instr(
         Op::JsrIndX => {
             control = true;
             let base = u16::from_le_bytes([bytes[1], bytes[2]]);
-            successors.extend(scan_jump_table(
-                cart, pbr, pc, base, mode_state, 64, enhanced,
-            ));
+            if allow_indirect_tables {
+                successors.extend(scan_jump_table(
+                    cart, pbr, pc, base, mode_state, 64, enhanced,
+                ));
+                if enhanced {
+                    let extra = scan_jump_table_extended(cart, pbr, pc, base, mode_state);
+                    for succ in extra {
+                        if !successors.contains(&succ) {
+                            successors.push(succ);
+                        }
+                    }
+                }
+            }
             successors.push((next_addr(3), mode_state));
         }
         Op::Rts | Op::Rtl => {
@@ -1538,5 +1644,250 @@ mod tests {
         write(&mut far, 0, 0xA000, &[0x60]);
         let out = scan_jump_table(&far, 0, 0x8000, 0x8100, mode, 64, true);
         assert_eq!(out, vec![(0x008020, mode)]);
+    }
+
+    #[test]
+    fn extended_jump_table_covers_beyond_64_entries() {
+        let mut cart = synth_cart();
+        let mode = Mode {
+            e: false,
+            m16: false,
+            x16: false,
+        };
+        // Table de 80 entrées valides, au-delà de la borne stricte de 64.
+        for i in 0..80u16 {
+            let target = 0x9000 + i * 2;
+            write16(&mut cart, 0, 0x8100 + i * 2, target);
+            write(&mut cart, 0, target, &[0x60]); // RTS
+        }
+        let strict = scan_jump_table(&cart, 0, 0x8000, 0x8100, mode, 64, true);
+        assert_eq!(strict.len(), 64);
+        let extended = scan_jump_table_extended(&cart, 0, 0x8000, 0x8100, mode);
+        assert_eq!(extended.len(), 80);
+        assert_eq!(extended[63], (0x009000 + 63 * 2, mode));
+        assert_eq!(extended[64], (0x009000 + 64 * 2, mode));
+        assert_eq!(extended[79], (0x009000 + 79 * 2, mode));
+    }
+
+    #[test]
+    fn extended_jump_table_covers_more_than_128_entries() {
+        let mut cart = synth_cart();
+        let mode = Mode {
+            e: true,
+            m16: false,
+            x16: false,
+        };
+        // Table de 160 entrées (waits >128 mots).
+        for i in 0..160u16 {
+            let target = 0x9000 + i * 2;
+            write16(&mut cart, 0, 0x8200 + i * 2, target);
+            write(&mut cart, 0, target, &[0x60]);
+        }
+        let extended = scan_jump_table_extended(&cart, 0, 0x8000, 0x8200, mode);
+        assert_eq!(extended.len(), 160);
+        assert_eq!(extended[127], (0x009000 + 127 * 2, mode));
+        assert_eq!(extended[128], (0x009000 + 128 * 2, mode));
+        assert_eq!(extended[159], (0x009000 + 159 * 2, mode));
+    }
+
+    #[test]
+    fn extended_jump_table_allows_delta_above_legacy_bound() {
+        let mut cart = synth_cart();
+        let mode = Mode {
+            e: false,
+            m16: false,
+            x16: false,
+        };
+        write16(&mut cart, 0, 0x8300, 0x8020);
+        write16(&mut cart, 0, 0x8302, 0xA000); // écart > 0x1000
+        write16(&mut cart, 0, 0x8304, 0x8050);
+        for &target in &[0x8020u16, 0xA000, 0x8050] {
+            write(&mut cart, 0, target, &[0x60]);
+        }
+        let strict = scan_jump_table(&cart, 0, 0x8000, 0x8300, mode, 64, true);
+        assert_eq!(strict, vec![(0x008020, mode)], "borne stricte inchangée");
+        let extended = scan_jump_table_extended(&cart, 0, 0x8000, 0x8300, mode);
+        assert_eq!(
+            extended,
+            vec![(0x008020, mode), (0x00A000, mode), (0x008050, mode)]
+        );
+    }
+
+    #[test]
+    fn extended_jump_table_rejects_invalid_opcodes_and_caps_scan() {
+        let mode = Mode {
+            e: false,
+            m16: false,
+            x16: false,
+        };
+        // Opcodes non compilables en entrée de cible (BRK/COP/WAI/STP) :
+        // rejetés et le scan s'arrête fail-closed avant l'entrée suivante.
+        for invalid in [0x00u8, 0x02, 0xCB, 0xDB] {
+            let mut cart = synth_cart();
+            write16(&mut cart, 0, 0x8100, 0x9000);
+            write16(&mut cart, 0, 0x8102, 0x9002);
+            write16(&mut cart, 0, 0x8104, 0x9004);
+            write(&mut cart, 0, 0x9000, &[0x60]);
+            write(&mut cart, 0, 0x9002, &[invalid]);
+            write(&mut cart, 0, 0x9004, &[0x60]);
+            assert!(!valid_jump_table_target(&cart, 0, 0x9002, mode));
+            let out = scan_jump_table_extended(&cart, 0, 0x8000, 0x8100, mode);
+            assert_eq!(out, vec![(0x009000, mode)], "opcode {invalid:#04x}");
+        }
+
+        // Des trous courts sont sautés et les cibles suivantes acceptées.
+        let mut short_holes = synth_cart();
+        write16(&mut short_holes, 0, 0x8100, 0x9000);
+        for i in 1..=5u16 {
+            write16(&mut short_holes, 0, 0x8100 + i * 2, 0xFFFF);
+        }
+        write16(&mut short_holes, 0, 0x8100 + 6 * 2, 0x9002);
+        write(&mut short_holes, 0, 0x9000, &[0x60]);
+        write(&mut short_holes, 0, 0x9002, &[0x60]);
+        let out = scan_jump_table_extended(&short_holes, 0, 0x8000, 0x8100, mode);
+        assert_eq!(out, vec![(0x009000, mode), (0x009002, mode)]);
+
+        // Une suite de plus de 40 cases $FFFF arrête le scan (pas de lecture
+        // de cible ultérieure arbitraire).
+        let mut holes = synth_cart();
+        write16(&mut holes, 0, 0x8100, 0x9000);
+        for i in 1..=41u16 {
+            write16(&mut holes, 0, 0x8100 + i * 2, 0xFFFF);
+        }
+        write16(&mut holes, 0, 0x8100 + 42 * 2, 0x9002);
+        write(&mut holes, 0, 0x9000, &[0x60]);
+        write(&mut holes, 0, 0x9002, &[0x60]);
+        let out = scan_jump_table_extended(&holes, 0, 0x8000, 0x8100, mode);
+        assert_eq!(out, vec![(0x009000, mode)]);
+
+        // Plafond explicite de 256 entrées : la 257e reste hors borne.
+        let mut big = synth_cart();
+        for i in 0..260u16 {
+            let target = 0x9000 + i * 2;
+            write16(&mut big, 0, 0x8200 + i * 2, target);
+            write(&mut big, 0, target, &[0x60]);
+        }
+        let out = scan_jump_table_extended(&big, 0, 0x8000, 0x8200, mode);
+        assert_eq!(out.len(), EXTENDED_TABLE_MAX_ENTRIES);
+        assert_eq!(
+            out[EXTENDED_TABLE_MAX_ENTRIES - 1],
+            (0x009000 + 255 * 2, mode)
+        );
+        assert!(!out.contains(&(0x009000 + 256 * 2, mode)));
+    }
+
+    #[test]
+    fn extended_discovery_is_integrated_and_deterministic() {
+        let mut cart = synth_cart();
+        let mode = Mode {
+            e: true,
+            m16: false,
+            x16: false,
+        };
+        // Point d'entrée reset $8000 : JMP ($8100,X), table de 80 cibles.
+        write(&mut cart, 0, 0x8000, &[0x7C, 0x00, 0x81]);
+        for i in 0..80u16 {
+            let target = 0x9000 + i * 2;
+            write16(&mut cart, 0, 0x8100 + i * 2, target);
+            write(&mut cart, 0, target, &[0x60]);
+        }
+        let legacy = discover_with(&cart, false);
+        let (enh_a, lead_a) = discover_with(&cart, true);
+        let (enh_b, lead_b) = discover_with(&cart, true);
+        assert!(!legacy.0.contains_key(&(0x009000 + 64 * 2, mode)));
+        assert!(enh_a.contains_key(&(0x009000 + 64 * 2, mode)));
+        assert!(lead_a.contains(&(0x009000 + 64 * 2, mode)));
+        assert!(enh_a.contains_key(&(0x009000 + 79 * 2, mode)));
+        let keys_a: Vec<_> = {
+            let mut v: Vec<_> = enh_a.keys().copied().collect();
+            v.sort();
+            v
+        };
+        let keys_b: Vec<_> = {
+            let mut v: Vec<_> = enh_b.keys().copied().collect();
+            v.sort();
+            v
+        };
+        assert_eq!(keys_a, keys_b);
+        assert_eq!(lead_a, lead_b);
+    }
+
+    #[test]
+    fn generate_c_is_deterministic_and_keeps_legacy_blocks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
+
+        assert_eq!(CODEGEN_VERSION, 1);
+        let mut cart = synth_cart();
+        // JMP ($8100,X) + 70 cibles : 64 en legacy, 70 en étendu.
+        write(&mut cart, 0, 0x8000, &[0x7C, 0x00, 0x81]);
+        for i in 0..70u16 {
+            let target = 0x9000 + i * 2;
+            write16(&mut cart, 0, 0x8100 + i * 2, target);
+            write(&mut cart, 0, target, &[0x60]);
+        }
+        let mode = Mode {
+            e: true,
+            m16: false,
+            x16: false,
+        };
+        let (legacy_nodes, legacy_leaders) = discover_with(&cart, false);
+        let legacy_blocks = build_blocks(&legacy_nodes, &legacy_leaders);
+        assert!(!legacy_nodes.contains_key(&(0x009000 + 64 * 2, mode)));
+        assert!(
+            !legacy_blocks
+                .iter()
+                .any(|b| b.key == (0x009000 + 64 * 2, mode))
+        );
+
+        let root = std::env::temp_dir().join(format!(
+            "sfcrecomp-codegen-det-{}-{}",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let d1 = root.join("a");
+        let d2 = root.join("b");
+        let m1 = generate_c(&cart, &d1, "libsfc_game.so").expect("génération 1");
+        let m2 = generate_c(&cart, &d2, "libsfc_game.so").expect("génération 2");
+        assert!(
+            m1.blocks
+                .iter()
+                .any(|b| b.pc24 == 0x009000 + 64 * 2 && b.mode == mode.bits()),
+            "cible étendue dans le manifeste"
+        );
+        // Les blocs legacy gardent leur fonction et leur nombre d'instructions.
+        for lb in &legacy_blocks {
+            let entry = m1
+                .blocks
+                .iter()
+                .find(|b| b.pc24 == lb.key.0 && b.mode == lb.key.1.bits())
+                .expect("bloc legacy présent");
+            assert_eq!(entry.function, lb.function);
+            assert_eq!(entry.instructions as usize, lb.instrs.len());
+        }
+        // Deux générations produisent exactement les mêmes fichiers C.
+        let mut f1: Vec<_> = std::fs::read_dir(&d1)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        let mut f2: Vec<_> = std::fs::read_dir(&d2)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        f1.sort();
+        f2.sort();
+        assert_eq!(f1, f2);
+        for name in f1 {
+            assert_eq!(
+                std::fs::read(d1.join(&name)).unwrap(),
+                std::fs::read(d2.join(&name)).unwrap(),
+                "fichier {name:?} déterministe"
+            );
+        }
+        assert_eq!(
+            serde_json::to_value(&m1).unwrap(),
+            serde_json::to_value(&m2).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -12,7 +12,10 @@ et les limites précises. La mise à jour 2027-01-01 exploite le codegen
 sont compilées et ancrables, le profil local ajoute `view_box_wide` (les
 16 px extrêmes `-48..+304` sont couverts), et les limites restantes
 concernent le streaming hors fenêtre (C5) et quelques culs-de-sac non
-compilés (§5).
+compilés (§5). L'extension validée des tables de waits (2027-01-01 soir)
+porte le projet Aladdin à **8413 blocs / 26808 instructions** et couvre les
+tables `83:8F4F`/`83:904F` (détails et limites dans
+[CODEGEN-TABLES.md](CODEGEN-TABLES.md)).
 
 Aucune ROM, aucun patch, aucun hash de ROM ni profil commercial n'est
 versionné dans le dépôt : le profil et le `.bso` définitifs vivent hors
@@ -174,8 +177,9 @@ du C généré). Structure et rôle :
   Attendu : `Overrides : profil aladdin-2d-pilote-local (2 règle(s), 2
   fonctionnalité(s))`, marqueurs
   `SFC_OVERRIDE_BEGIN:...:range-x-extension` dans `bank_83_0.c` et
-  `...:view-box-x-extension` dans `bank_81_1.c`, 5121 blocs / 17448
-  instructions, bibliothèque `libsfc_game.so` compilée.
+  `...:view-box-x-extension` dans `bank_81_1.c`, 8413 blocs / 26808
+  instructions (extension tables validées ; 5121 / 17448 avec le codegen
+  `83bec4d` seul), bibliothèque `libsfc_game.so` compilée.
 
 ## 4. Validation
 
@@ -233,6 +237,18 @@ octet par octet) :
 Les lignes du tableau §4 restent valides ; les contrôles `s1`/`s2` anciens
 sont précisés par la variante `s1` ci-dessus.
 
+### 4.2 Revalidation après extension des tables validées (2027-01-01 soir)
+
+Le profil pilote (2 règles, 2 fonctionnalités) et le profil C5 local
+(21 règles, 3 fonctionnalités) se réappliquent sans modification sur le
+projet Aladdin produit par la nouvelle découverte : **8413 blocs, 26808
+instructions** (`libsfc_game.so` compilée). Sur les 600 premières trames
+de démarrage locales sans profil, l'interpréteur et le projet recompilé
+produisent **600/600 hashes identiques** ; le C généré est identique sur
+deux générations. Les mesures de scène §4.1 restent la référence visuelle
+C5/C4 ; les cibles de waits nouvellement compilées sont documentées dans
+[CODEGEN-TABLES.md](CODEGEN-TABLES.md).
+
 ## 5. Limites, blocages et points ouverts
 
 1. **Tilemap streamée en anneau (C5)** : *Aladdin* remplit ses cartes 64×32
@@ -258,9 +274,15 @@ sont précisés par la variante `s1` ci-dessus.
    `ScrollUpdate`, `CameraStopAcross/UpDown`, `ParallaxUpdate` et
    `Layers*/Layer*` ; `ActorInRange` reste compilé et ancré. Le profil local
    ajoute le hook `view_box_wide` (culling X de `ActorsInView`) ; le hook
-   `range_wide` existant est conservé. Les ancres disponibles et les limites
-   restantes (routines de kind/wait hors tables bornées, listes OAM 32
-   entrées, streaming hors fenêtre → C5) sont détaillées en §5.1.
+   `range_wide` existant est conservé. L'extension validée des tables
+   `JMP/JSR (abs,X)` (scan 256 entrées, validation d'opcode cible, arrêt
+   fail-closed) couvre les 128 mots des waits `83:8F4F`/`83:904F` et
+   compile `ActorEndIfLeftBehind` (83:9738) et `ActorEndIfAhead` (83:9749) ;
+   `ActorEndFarWithChildren` (83:C4AB) et `ActorInRangeX/Y` (83:9692/A8)
+   restent hors CFG statique (aucune référence vers leurs entrées, mesuré
+   dans [CODEGEN-TABLES.md](CODEGEN-TABLES.md)). Les ancres disponibles et
+   les limites restantes (listes OAM 32 entrées, streaming hors fenêtre →
+   C5) sont détaillées en §5.1.
 4. **Sélection de scène / entrées dans le CLI (corrigé)** :
    - `sfcrecomp run --headless --input "boutons:frames ..."` (même parseur
      que `scan-camera`) applique le masque à `bus.joypad1` frame par frame ;
@@ -285,8 +307,9 @@ sont précisés par la variante `s1` ci-dessus.
    `bg_mode`.
 6. **Limites du hook `range_wide`** : seules les 13 boîtes de
    `ActorInRange` 8 octets sont élargies (axe X seul) ; les routines
-   `ActorInRangeX/Y` et les tests directs par kind ne sont pas compilés ou
-   pas hookés ; les boîtes plus étroites que la marge (ex. `span=0x130` →
+   `ActorInRangeX/Y` (83:9692/A8, hors CFG statique) et les tests directs
+   par kind ne sont pas compilés ou pas hookés ; les boîtes plus étroites
+   que la marge (ex. `span=0x130` →
    demi-boîte 152 px < 176 px de marge) restent donc partiellement
    couvertes seulement lorsqu'elles passent par `ActorInRange`. Le hook ne
    touche ni la caméra, ni la progression, ni le RNG, ni les collisions ;
@@ -305,7 +328,8 @@ sont précisés par la variante `s1` ci-dessus.
 ### 5.1 Inventaire des routines/ancres 2D générées et limites restantes
 
 Toutes les routines ci-dessous sont des leaders de blocs du projet final
-(codegen `83bec4d` + profil local), donc ancrables par override :
+(codegen `83bec4d` + extension tables validées + profil local), donc
+ancrables par override :
 
 | Routine | Entrée | Fichier / bloc | Ancre / usage |
 |---|---|---|---|
@@ -323,15 +347,18 @@ Toutes les routines ci-dessous sont des leaders de blocs du projet final
 
 Limites restantes précises :
 
-- **Routines de kind/wait hors tables bornées** : `ActorEndIfLeftBehind`
-  (83:9738), `ActorEndIfAhead` (83:9749), `ActorEndFarWithChildren`
-  (83:C4AB), `ActorInRangeX/Y` (83:9692/A8) et une partie des waits de kinds
-  ne sont pas des leaders compilés (repli interpréteur). Le scan des tables
-  `JSR/JMP (abs,X)` est borné à 64 entrées et `MAX_DELTA=0x1000` ; les
-  tables de waits 83:8F4F/904F font 128 mots et certains handlers sont plus
-  loin dans la banque. Leurs seuils directs (`-32` / `+0x120`) restent donc
-  natifs et ne sont pas hookables tant qu'une découverte dédiée bornée (avec
-  validation des cibles) n'est pas ajoutée.
+- **Routines de kind/wait** : l'extension validée des tables
+  `JSR/JMP (abs,X)` (plafonds 256 entrées / 40 trous / `0x8000`, validation
+  d'opcode cible, legacy inchangé) couvre les tables de waits `83:8F4F` et
+  `83:904F` (88/88 et 37/37 cibles uniques leaders) ; `ActorEndIfLeftBehind`
+  (83:9738) et `ActorEndIfAhead` (83:9749) sont désormais des leaders
+  compilés (modes 0/1). `ActorEndFarWithChildren` (83:C4AB) et
+  `ActorInRangeX/Y` (83:9692/A8) restent en repli interpréteur : leurs
+  appels sont dans des régions sans référence statique (entrées 83:C308,
+  83:9677/96A4 non référencées ; 83:C31A est un `BRK` rejeté) ; mesures et
+  raisons exactes dans [CODEGEN-TABLES.md](CODEGEN-TABLES.md). Leurs seuils
+  directs (`-32` / `+0x120`) restent natifs tant qu'ils ne sont pas
+  atteints par une entrée racine/hook dédiée.
 - **Culling X asymétrique des kinds** : `ActorInRange` et `ActorsInView`
   sont élargis en X seulement (la hauteur 224 est native) ; les constantes
   propres aux kinds (`±$E0`, `±$120`, `±$140`, etc.) ne sont pas couvertes.
