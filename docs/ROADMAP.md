@@ -398,6 +398,12 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 
 ### M5-D — Reste des outils et confort (existant, ~4–6 sem.)
 
+> **UI-2/UI-3 (2027-01-01, partiel)** : sélecteur de shaders GLSL dans
+> l'overlay F1 (onglet Vidéo, presets sous `<config>/shaders/`), lancement
+> automatique du backend C11 depuis `Jouer` s'il existe pour la ROM (repli
+> interpréteur), conservation de la config widescreen/sprites au chargement
+> d'état F9 et au rembobinage F4.
+
 > **M5-D save states livré (2026-12-31)** : cœur (`5f33ec9`, `docs/SAVE-STATES.md`)
 > + intégration CLI/frontend : `--save-state`/`--load-state`, slots `1-5`
 > `F5`/`F9`, rewind `F4` (tampon circulaire réglable), pause/avance frame

@@ -562,6 +562,14 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   corrigée). Tests CLI d'intégration `run_options_cli::headless_input_script_drives_joypad`
   et `load_state_reapplies_widescreen_and_bso` (ROM synthétique pilotée par B,
   état 4:3 repris en wide W64 → 384×224), test unitaire alias de porte.
+- **UI — shader GLSL et lancement C11 (2027-01-01)** : sélecteur `Shader
+  GLSL` dans l'overlay F1 (onglet Vidéo, découverte récursive triée des
+  `.glslp` sous `<config>/shaders/`, plafond 64, chargement à chaud,
+  désactivation, persistance `shader=`, toast d'erreur sans perdre le shader
+  précédent) ; test unitaire de découverte et capture de contrôle overlay
+  `SFCRECOMP_UI_MENU_TAB=0 SFCRECOMP_UI_MENU_ROW=5` ; `Jouer` dans la
+  bibliothèque attache le backend C11 compilé existant (repli interpréteur
+  sinon) ; F9/rewind réappliquent la config widescreen/sprites de la session.
 - **UI — refonte maquettes (2026-12-31)** : bibliothèque + inspecteur C11
   (badges C11/BSO/région, lignes Mapping/Checksum/Taille/Région/BSO/Patch/
   Statut AOT), overlay F1 en jeu à 5 onglets (Vidéo/Entrées/Audio/

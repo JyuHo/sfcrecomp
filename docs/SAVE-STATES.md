@@ -157,7 +157,9 @@ sfcrecomp run --headless --frames 60 --load-state avant_boss.state --hash-frames
   `Frontend::run_with_state`), la configuration widescreen courante est
   réappliquée après `load_state` : le snapshot restaure l'état PPU mais ne
   fige pas le mode 4:3/16:9 ni la largeur du `.bso` (test CLI
-  `run_options_cli::load_state_reapplies_widescreen_and_bso`).
+  `run_options_cli::load_state_reapplies_widescreen_and_bso`). Dans le
+  frontend, le chargement `F9` et le rembobinage `F4` conservent également la
+  configuration widescreen/sprites de la session courante.
 - En mode fenêtré, `--load-state` est chargé après le reset par
   `Frontend::run_with_state` et `--save-state` est écrit à la sortie.
 - Un fichier corrompu, tronqué, d'une autre ROM ou d'une autre région est

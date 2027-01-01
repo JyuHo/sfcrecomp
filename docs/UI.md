@@ -95,8 +95,10 @@ Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
   et renvoie « recompilation annulée ». Après succès, boutons `Fermer` /
   `Voir les logs` ; la fiche se met à jour (`Statut AOT` et badge `C11`).
 - **Sortie** : `<config>/recompiled/<nom_rom>-<hash>/` (profil
-  `<rom>.overrides.json` découvert et appliqué comme en CLI). Le lancement du
-  backend recompilé depuis l'UI reste à brancher (UI-3).
+  `<rom>.overrides.json` découvert et appliqué comme en CLI). Le bouton
+  `Jouer` attache automatiquement le projet C11 compilé s'il existe pour la
+  ROM (même dossier `<config>/recompiled/<stem>-<hash>/`), avec repli
+  interpréteur et avertissement si le manifeste/la ROM ne correspond pas.
 
 ## Backend graphique et shaders (GLSL multi-passes)
 
@@ -237,17 +239,18 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 |---|---|---|
 | UI-1 | Bibliothèque virtualisée, scan/import dossier, recherche/filtres/tri/favoris, réglages globaux, lancement jeu, souris/clavier/manette | ✅ |
 | Refonte maquettes | Bibliothèque + inspecteur C11 (badges, BSO/Patch/AOT), overlay F1 5 onglets, modale Pipeline AOT | ✅ |
-| UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés, lancement backend recompilé | partiel (overlay vidéo/entrées/audio/sprites + inspecteur) |
-| UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | partiel (bouton + pipeline + progression/logs/annulation) |
+| UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés | partiel (overlay vidéo/entrées/audio/sprites/shader + inspecteur) |
+| UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | partiel (bouton + pipeline + progression/logs/annulation + lancement C11 automatique depuis `Jouer`) |
 | UI-4 | Finitions HiDPI, icônes, retours visuels, packaging Linux/Windows/macOS (SDL3 embarqué), tests manuels | à faire |
 
 ## Limites actuelles
 
 - Pas encore de sélecteur de dossier natif SDL3 (`SDL_ShowOpenFileDialog`) :
   ajout des dossiers par la CLI `library DIR` (dossiers persistés).
-- Le bouton `Jouer` utilise l'interpréteur (le lancement du backend recompilé
-  depuis la fiche viendra en UI-3 ; le projet compilé est déjà utilisable via
-  `run --recompiled`).
+- Le bouton `Jouer` utilise le backend C11 compilé s'il existe pour la ROM
+  (sinon l'interpréteur) ; le chemin CLI `run --recompiled <dir>` reste
+  disponible pour forcer un projet précis. Pas encore de sélection manuelle
+  d'un autre projet ou de file d'attente de recompilation dans l'UI.
 - Pas de jaquettes téléchargées, de tri par date ni de section « Récents » ;
   les visuels de cartouches sont générés procéduralement.
 - Les réglages par jeu restent portés par les fichiers `.bso`/`.overrides.json` ;

@@ -56,7 +56,8 @@ Interface graphique (option A, UI maison SDL3 en Rust) :
   région/favoris, tri, grille virtualisée avec illustrations cartouche
   procédurales, badges `C11`/`BSO 16:9`, fiche détaillée (mapping, checksum,
   taille, BSO widescreen, patch, statut AOT), boutons `Jouer (Entrée)` et
-  `Recompiler (C11)` ;
+  `Recompiler (C11)` ; `Jouer` utilise automatiquement le backend C11 si un
+  projet compilé existe pour la ROM (repli interpréteur sinon) ;
 - **overlay F1 en jeu** translucide à 5 onglets (Vidéo, Entrées, Audio,
   Recompilateur, Raccourcis) : résolution/filtre/aspect, mode sprites BSO,
   ports manette/souris/multitap/SuperScope, audio, télémétrie IPS ;

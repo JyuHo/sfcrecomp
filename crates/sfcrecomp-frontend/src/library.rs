@@ -4621,6 +4621,20 @@ impl Frontend {
                 }
             }
         }
+        // Backend C11 : si un projet compile existe deja pour cette ROM
+        // (meme repertoire que le pipeline AOT), l'utiliser ; en cas de
+        // manifeste/ROM invalide, repli interpreter avec avertissement.
+        if has_compiled_project(rom) {
+            if let Some(dir) = compiled_project_dir(rom) {
+                match sfcrecomp_recomp::attach_recompiled(&mut snes, &dir) {
+                    Ok(()) => eprintln!("sfcrecomp: backend recompilé actif ({})", dir.display()),
+                    Err(e) => eprintln!(
+                        "sfcrecomp: projet recompilé {} ignoré, repli interpréteur : {e}",
+                        dir.display()
+                    ),
+                }
+            }
+        }
         self.set_state_dir_for_rom(rom);
         self.ui_stop_text();
         self.menu_open = false;

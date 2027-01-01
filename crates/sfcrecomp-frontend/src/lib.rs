@@ -2328,20 +2328,29 @@ impl Frontend {
             if state_edges & SB_F9 != 0 {
                 let slot = self.state_slot.min(4);
                 match self.state_slot_path(slot).map(std::fs::read) {
-                    Some(Ok(data)) => match snes.load_state(&data) {
-                        Ok(()) => {
-                            self.audio_pending.clear();
-                            rewind_buf.clear();
-                            last_snap_frame = snes.frames();
-                            loaded_state = true;
-                            self.show_game_toast(format!(
-                                "État chargé : slot {} (frame {})",
-                                slot + 1,
-                                snes.frames()
-                            ));
+                    Some(Ok(data)) => {
+                        let ws_config = snes.bus.ppu.widescreen_config().clone();
+                        match snes.load_state(&data) {
+                            Ok(()) => {
+                                // Le snapshot restaure la config PPU sauvegardée :
+                                // conserver le `.bso`/aspect de la session courante.
+                                snes.bus.ppu.set_widescreen_config(ws_config);
+                                snes.bus.ppu.set_widescreen(
+                                    self.settings.aspect == AspectMode::Widescreen16x9,
+                                );
+                                self.audio_pending.clear();
+                                rewind_buf.clear();
+                                last_snap_frame = snes.frames();
+                                loaded_state = true;
+                                self.show_game_toast(format!(
+                                    "État chargé : slot {} (frame {})",
+                                    slot + 1,
+                                    snes.frames()
+                                ));
+                            }
+                            Err(e) => self.show_game_toast(format!("Chargement impossible : {e}")),
                         }
-                        Err(e) => self.show_game_toast(format!("Chargement impossible : {e}")),
-                    },
+                    }
                     Some(Err(e)) => self
                         .show_game_toast(format!("Aucun état lisible (slot {}) : {e}", slot + 1)),
                     None => self
@@ -2366,8 +2375,13 @@ impl Frontend {
                 if repeat {
                     last_rewind = Some(Instant::now());
                     if let Some((frame, snap)) = rewind_buf.pop_back() {
+                        let ws_config = snes.bus.ppu.widescreen_config().clone();
                         match snes.load_state(&snap) {
                             Ok(()) => {
+                                snes.bus.ppu.set_widescreen_config(ws_config);
+                                snes.bus.ppu.set_widescreen(
+                                    self.settings.aspect == AspectMode::Widescreen16x9,
+                                );
                                 self.audio_pending.clear();
                                 last_snap_frame = snes.frames();
                                 self.show_game_toast(format!("Rembobinage : frame {frame}"));
