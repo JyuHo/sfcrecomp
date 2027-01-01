@@ -341,8 +341,14 @@ Limites restantes précises :
   marge déjà émis par le jeu, `s0` reste le défaut ; aucun hook de spawn ou
   de budget OAM n'est retenu pour W48.
 - **Hors fenêtre `[48,207]`** : le PPU reste fail-closed (backdrop, pas de
-  rebouclage) ; l'extension continue demande le shadow tilemap monde C5
-  (plan : [C5-SHADOW-TILEMAP.md](C5-SHADOW-TILEMAP.md)).
+  rebouclage) ; l'extension continue demande le shadow tilemap monde C5.
+  **Étape 1 C5 réalisée** (capture seule, hors dépôt) : profil local
+  `~/Projets/sfcrecomp-local/c5/c5_capture.overrides.json` (hooks sur
+  `LayersFill`/`LayersScroll`/`LayerDrawColumn`/`LayerDrawRow` et
+  `TileChangesApply`) ; parité 0 écart sur 2048 cellules/layer dans la
+  fenêtre et hors fenêtre (frame 2740, scroll 352, sans alias), 32 mots/frame
+  max en scène, 0 régression hashes/pixels ; résultats, limites et
+  recommandation A/B dans [C5-SHADOW-TILEMAP.md](C5-SHADOW-TILEMAP.md).
 
 ## 6. Revue rapide P1–P16 pour ce profil
 
