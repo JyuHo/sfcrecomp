@@ -88,7 +88,9 @@ Pour chaque pattern : **invariant** / **levier sfcrecomp** / **contrôle 4:3**.
   / `auto` étend l'échantillonnage direct (bornes de carte sans rebouclage,
   `wide_column_in_map`) ; les jeux qui *stream* leur tilemap exigent des
   overrides sur leurs routines de streaming (élargir le budget de colonnes)
-  ou, à terme, le shadow tilemap monde (C5). Les couches 32 tuiles ne sont
+  ou le fournisseur optionnel de tuiles monde (`WorldTileProvider`, C5
+  option B : shadow capturée par hooks, interrogée uniquement en marge avec
+  repli fail-closed). Les couches 32 tuiles ne sont
   étendues que si `on`/`auto` l'autorise explicitement (rebouclage demandé),
   sinon backdrop.
 - **Contrôle 4:3** : `wide_column_in_map` et politiques `off`/`auto` (aucun
@@ -101,8 +103,10 @@ Pour chaque pattern : **invariant** / **levier sfcrecomp** / **contrôle 4:3**.
   réelles, pas d'un rebouclage.
 - **Levier** : `b/B/c/C` par couche : `on`/`autoHor`/`autoHorVer` (règles
   bsnes-hd : coupé si tuiles 8×8 et scroll nul), `crop`/`cropAuto` pour retirer
-  les 8 px extrêmes/noirs, `off` pour laisser la couche en 4:3. Pas de cache
-  d'historique monde dans le PPU pour l'instant (R&D C5).
+  les 8 px extrêmes/noirs, `off` pour laisser la couche en 4:3. Pour les
+  scènes streamées, un fournisseur optionnel de tuiles monde (C5 option B)
+  peut alimenter les marges via une shadow capturée par les hooks du profil
+  local ; il ne sert que des cellules valides sinon backdrop/anneau VRAM.
 - **Contrôle 4:3** : tests `wide_policy_all_auto_hor_rules`,
   `wide_policy_off_and_crop_native_rendering`,
   `wide_policy_crop_auto_black_rules` ; politiques ignorées à marge 0.
@@ -242,10 +246,10 @@ Pour chaque pattern : **invariant** / **levier sfcrecomp** / **contrôle 4:3**.
 ### P15 — Les aperçus de rendu s'effacent quand les vrais objets arrivent
 - **Invariant** : un rendu de secours/preview dans les marges ne doit pas se
   superposer aux objets réels.
-- **Levier** : le PPU n'a pas de preview ; s'il est ajouté un cache/shadow
-  tilemap monde (C5), il doit être « fail-closed » : servir uniquement des
-  cellules prouvées, sinon backdrop/4:3 centré. Les overrides ne dessinent
-  rien dans le PPU.
+- **Levier** : le fournisseur de tuiles monde (C5 option B) est
+  « fail-closed » : il ne sert que des cellules valides de la shadow, sinon
+  anneau VRAM dans la carte ou backdrop (jamais de tuile inventée) ; les
+  overrides ne dessinent rien dans le PPU et aucun aperçu n'est ajouté.
 - **Contrôle 4:3** : marge 0 → rien n'est servi ; hashes natifs inchangés.
 
 ### P16 — Simulation intacte, 4:3 bit-identique (porte de sortie)

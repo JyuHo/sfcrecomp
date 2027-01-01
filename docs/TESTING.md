@@ -581,6 +581,23 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   course/virage (`right`/`left`), menus 100 % natifs (marges noires).
   Limite connue : une trame de transition après une scène Mode 7 peut être
   classée Mode 7 (1 frame de latence).
+- **M5-C5 option B — fournisseur tuiles monde PPU + pont runtime
+  (2027-01-01, commit `22a3fa6`)** : trait `WorldTileProvider` par couche
+  BG installé sur le PPU, interrogé uniquement en marge (`frame_margin > 0`,
+  modes 0/1/3 tuiles 8×8, jamais au centre/4:3), coordonnées monde depuis
+  scroll/HDMA sans modulo carte, mot SNES palette/priorité/flips réutilisant
+  le pipeline CHR existant, repli `None`/absent → anneau VRAM ou backdrop
+  (fail-closed sans rebouclage) ; 9 tests PPU synthétiques (marge 0 zéro
+  appel et bit-identique, marges seules, word/flips, raccord 64, repli,
+  scroll/HDMA, modes ignorés, reset transitoire, coût borné/déterministe) ;
+  pont runtime local (`c5_shadow`, symboles `sfc_c5_world_tile`/
+  `sfc_c5_reset_state`, `SFCRECOMP_WS_C5_SHADOW=0`) ; validation locale
+  *Aladdin* hors dépôt (aucun hash versionné) : scène `[48,207]` 100/100
+  frames identiques octet pour octet, hors fenêtre frame 2740 (scroll 352)
+  3456 px de marge droite remplis par les colonnes valides, trous backdrop,
+  4:3 260/260 et boot complet 2580/2580 identiques, deux runs déterministes,
+  coût dans le bruit (43 008 requêtes/frame scène). Détails et limites dans
+  `docs/C5-SHADOW-TILEMAP.md`.
 - **UI — éditeur BSO par jeu (2027-01-01)** : modale `Éditeur BSO`
   (`E`/clic sur la ligne BSO), édition des clés `w/W/s/b/B/c/C/i/I/S/o/p/m`,
   aperçu `.bso` canonique, écriture atomique près de la ROM (`<rom>.bso` ou
@@ -615,7 +632,9 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   Raccourcis ; test unitaire aller-retour `ws_sprites`/`audio_enabled` ;
   inspecteur à 9 lignes (CRC32, `DAT` local via `SFCRECOMP_DAT`, test
   unitaire `dat_label_matches_local_database`, capture locale avec un TSV
-  synthétique) ; aucune image tierce embarquée. Détails dans `docs/UI.md`.
+  synthétique) ; nouveau `.bso` créé en `o1 p1` et résumé des ratios
+  décimaux (`W1609` → `16:9`, `bso_width_label` testé) ; aucune image tierce
+  embarquée. Détails dans `docs/UI.md`.
 - **Affichage `.bso` `o`/`p` (UI-2, 2027-01-01)** : le frontend applique
   `o` (recadrage 4+4 lignes → 216 lignes visibles, ou 231 si `SETINI.2` ;
   `o1` conserve 224/239 lignes) et `p` (PAR 8:7 ou pixels carrés) au ratio

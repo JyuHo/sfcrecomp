@@ -380,6 +380,20 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > `run --headless --input`, réapplication `.bso`/`--widescreen` après
 > `--load-state`, clé de porte canonique `bg_mode` (alias `bgmode` accepté).
 >
+> **M5-C5 livré — option B (2027-01-01, commits `634d8be`/`22a3fa6`)** :
+> fournisseur optionnel de tuiles monde côté PPU (`WorldTileProvider`,
+> interrogé uniquement dans les marges élargies, modes 0/1/3 tuiles 8×8,
+> repli fail-closed sinon anneau VRAM/backdrop, marge 0 bit-identique et
+> zéro appel) + pont runtime recompilé local (`c5_shadow`, symboles
+> `sfc_c5_world_tile`/`sfc_c5_reset_state`, kill-switch
+> `SFCRECOMP_WS_C5_SHADOW=0`) ; 9 tests PPU synthétiques ; validation locale
+> *Aladdin* : scène `[48,207]` 100/100 frames identiques, hors fenêtre
+> frame 2740 (scroll 352) colonnes valides remplies sans rebouclage et trous
+> en backdrop, 4:3 et boot 2580 frames bit-identiques, déterminisme et coût
+> borné. Limites : contrat local (`c5_shadow` hors dépôt), grille statique,
+> pas de persistance shadow en save state — voir
+> `docs/C5-SHADOW-TILEMAP.md`.
+>
 > **M5-C2 livré (2026-12-31)** : framework d'overrides/hooks déclaratif
 > (`overrides.rs`, `docs/OVERRIDES.md`) — profil JSON par hash ROM/versions
 > codegen/ABI, règles `insert_before`/`insert_after`/`replace` ancrées sur le
@@ -415,7 +429,9 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > ROM (repli interpréteur), conservation de la config widescreen/sprites au
 > chargement d'état F9 et au rembobinage F4, effet d'affichage des clés `.bso`
 > `o`/`p`/ratio (recadrage overscan 216/224 lignes, PAR 8:7 ou pixels carrés,
-> bandes centrées pour les ratios ≠ 16:9) et guide BSO illustré (16 illustrations).
+> bandes centrées pour les ratios ≠ 16:9), inspecteur CRC32 + DAT local
+> (`SFCRECOMP_DAT`), nouveau profil BSO en `o1 p1` et guide BSO illustré
+> (16 illustrations).
 
 > **M5-D save states livré (2026-12-31)** : cœur (`5f33ec9`, `docs/SAVE-STATES.md`)
 > + intégration CLI/frontend : `--save-state`/`--load-state`, slots `1-5`
