@@ -58,8 +58,31 @@ Le format canonique produit par l'éditeur est
 | `w0s0W48b3B3c0C0i1I128S0o0p0m0` — rien n'est étendu (4:3). | `w1s0W48b3B3c0C0i1I128S0o0p0m0` — scène 2D étendue (BG1/BG2 auto H, HUD BG3 natif). |
 | `w2s0W48b3B3c0C0i1I128S0o0p0m0` — Mode 7 étendu, scène 2D en 4:3. | Même chose avec `w2` sur une scène Mode 7 : tout est étendu. |
 
-**Exemple concret** : *F-Zero* (Mode 7) fonctionne avec `w2` ou `w1` ;
-*Aladdin* (scène 2D BG 64 tuiles) exige `w1`.
+**Exemple concret** : *Aladdin* (scène 2D BG 64 tuiles) exige `w1`.
+
+### Cas des scènes mixtes (ex. *F-Zero* en course)
+
+Certains jeux changent de mode d'affichage pendant la trame (HDMA) : sur
+*F-Zero*, la piste en bas est en Mode 7 mais la bande « HUD / ciel / ville »
+en haut est rendue par des couches BG d'un autre mode. Avec `w2` (« Mode 7
+uniquement »), seules les zones Mode 7 sont étendues : les marges de la bande
+haute restent en **backdrop noir**, ce qui donne deux rectangles noirs dans
+les coins supérieurs gauche et droit. Avec `w1` (« toutes scènes ») et des
+politiques `b`/`B` non désactivées (`b1B1` ou `b2B2`), ces couches sont
+étendues et les marges sont remplies (ciel/ville) ; le centre 256×224 reste
+inchangé.
+
+![w2 laisse les coins hauts noirs, w1 les remplit](img/bso/w-scenes-mixtes.svg)
+
+| Désactivé (`w2`) | Activé (`w1`, corrigé) |
+|---|---|
+| `w2s0W1609S0i0I0o1p1b1B1c2C3m0` — piste large, mais coins hauts noirs (marges non-Mode 7). | `w1s0W1609S0i0I0o1p1b1B1c2C3m0` — toute la largeur est remplie, coins hauts compris. |
+
+Sur ce type de scène, `i`/`I`/`S`/`m`/`s`/`o`/`p` ne changent pas ces coins
+noirs : seul le mode `w1` (avec `b`/`B` non `0`) étend la bande haute.
+Conséquence : les écrans non-Mode 7 du jeu (titre, menus, sélection) sont
+eux aussi étendus au lieu de rester en 4:3/backdrop. Le centre 256×224
+n'est jamais modifié.
 
 ---
 
