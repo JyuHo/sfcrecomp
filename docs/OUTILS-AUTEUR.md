@@ -166,6 +166,16 @@ elle s'utilise avec `--save-state`, `--load-state`, `--widescreen`, `--bso`
 et `--recompiled` (le `.bso`/`--widescreen` sont réappliqués après
 `--load-state`).
 
+## 3 quater. Éditeur BSO dans la bibliothèque
+
+Touche `E` (ou clic sur la ligne `BSO Widescreen` de la fiche) : ouvre
+l'éditeur du `.bso` de la ROM sélectionnée (`<rom>.bso` ou fichier
+découvert existant). Chaque ligne se règle aux flèches gauche/droite (ou
+par clic) ; `Entrée` enregistre le format canonique
+(`w s W S i I o p b B c C m`), `Échap` annule. Utile pour préparer un
+profil (`w1`, `W48`, `b3`/`B3`, `c0`/`C0`, `s0`, `i1`, `I128`…) sans éditer
+le fichier à la main. Capture de contrôle : `SFCRECOMP_UI_START=bso`.
+
 ## 4. Workflow conseillé pour un profil widescreen
 
 1. Capturer la référence 4:3 (`--dump-frames`, `--hash-frames`) et une trace

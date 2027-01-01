@@ -34,9 +34,23 @@ du nom de fichier, aucune image copyrightée).
 - **Inspecteur C11 (panneau droit)** : aperçu cartouche, titre, nom de fichier,
   puis `Mapping` (pill), `Checksum` (badge vert `Valide` / orange `Invalide`),
   `Taille`, `Région`, `BSO Widescreen` (résumé du `.bso` : mode + géométrie,
-  ex. `Mode 7 (16:9)`), `Patch` (nom + format IPS/BPS), `Statut AOT`
-  (`Compilé (ABI v3)` si un projet C11 existe dans le dossier de config).
-  Boutons `Jouer (Entrée)` (dégradé bleu-violet) et `Recompiler (C11)`.
+  ex. `Mode 7 (16:9)`, cliquable pour ouvrir l'éditeur BSO), `Patch` (nom +
+  format IPS/BPS), `Statut AOT` (`Compilé (ABI v3)` si un projet C11 existe
+  dans le dossier de config). Boutons `Jouer (Entrée)` (dégradé bleu-violet)
+  et `Recompiler (C11)`.
+- **Éditeur BSO (`E` ou clic sur `BSO Widescreen`)** : modale d'édition du
+  `.bso` de la ROM sélectionnée (créé videmment à côté de la ROM si absent) :
+  mode `w` (désactivé / Mode 7 / toutes scènes), largeur/ratio `W` (natif,
+  48/64/96/128 colonnes, ratios 2:1/16:9/21:9, valeur personnalisée
+  conservée), sprites `s` (Safe/Unsafe/Clip), politiques BG1–4 `b/B/c/C`
+  (Off/On/Auto H+V/Auto H/Crop/CropAuto/Désactivée), fenêtres marges `i`
+  (None/Outside/Outside+always/All), repli `I` (pas de 8), stretch `S`,
+  overscan `o`, PAR `p`, marqueur `m` (Off, lignes/assombri alpha 1–10).
+  Aperçu du `.bso` canonique en pied de modale ; `Entrée`/`Enregistrer`
+  écrit le fichier (format canonique `w s W S i I o p b B c C m`, les
+  clés inconnues/commentaires du fichier d'origine ne sont pas conservés),
+  `Échap`/`Annuler` ferme sans écrire, la fiche se rafraîchit après
+  enregistrement.
 - **Recherche/filtres** : la saisie filtre par sous-chaîne insensible à la
   casse/aux accents. Cliquer dans le champ (ou taper directement, sauf si le
   premier caractère est un raccourci `F`/`S`/`T`) active la recherche ;
@@ -214,8 +228,9 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
     `SFCRECOMP_UI_SCREENSHOT_FRAME=N` (défaut 2) : capture BMP du tampon
     (via `SDL_RenderReadPixels`/`SDL_SaveBMP`, symboles optionnels) pour la
     bibliothèque et pour la session de jeu/overlay ;
-  - `SFCRECOMP_UI_START=settings|pipeline` : démarre sur la page Réglages ou
-    ouvre le pipeline et lance la recompilation de la ROM sélectionnée ;
+  - `SFCRECOMP_UI_START=settings|pipeline|bso` : démarre sur la page
+    Réglages, ouvre le pipeline et lance la recompilation, ou ouvre
+    l'éditeur BSO de la première ROM sélectionnée (captures de contrôle) ;
   - `SFCRECOMP_UI_MENU_OPEN=1`, `SFCRECOMP_UI_MENU_TAB=0..4`,
     `SFCRECOMP_UI_MENU_ROW=N` : ouvre l'overlay F1 sur un onglet/ligne donnés
     (captures de contrôle).
@@ -248,7 +263,7 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 |---|---|---|
 | UI-1 | Bibliothèque virtualisée, scan/import dossier, recherche/filtres/tri/favoris, réglages globaux, lancement jeu, souris/clavier/manette | ✅ |
 | Refonte maquettes | Bibliothèque + inspecteur C11 (badges, BSO/Patch/AOT), overlay F1 5 onglets, modale Pipeline AOT | ✅ |
-| UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés | partiel (overlay vidéo/entrées/audio/sprites/shader + inspecteur) |
+| UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés | partiel (overlay vidéo/entrées/audio/sprites/shader + inspecteur + éditeur BSO complet) |
 | UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | partiel (bouton + pipeline + progression/logs/annulation + lancement C11 automatique depuis `Jouer`) |
 | UI-4 | Finitions HiDPI, icônes, retours visuels, packaging Linux/Windows/macOS (SDL3 embarqué), tests manuels | à faire |
 

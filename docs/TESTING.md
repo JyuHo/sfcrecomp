@@ -566,6 +566,12 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   recompilé + profil local via `--input` (commentaires `#`), reprise d'un
   état 4:3 frame 2480 avec `--widescreen --bso` → 100/100 hashes identiques
   au run continu (aucun hash/asset commercial versionné).
+- **UI — éditeur BSO par jeu (2027-01-01)** : modale `Éditeur BSO`
+  (`E`/clic sur la ligne BSO), édition des clés `w/W/s/b/B/c/C/i/I/S/o/p/m`,
+  aperçu `.bso` canonique, écriture atomique près de la ROM (`<rom>.bso` ou
+  fichier découvert), relecture/round-trip `parse_bso`, test unitaire
+  `bso_editor_cycles_and_saves_canonical_file` et capture de contrôle
+  `SFCRECOMP_UI_START=bso` ; docs UI/OUTILS/README mises à jour.
 - **UI — shader GLSL et lancement C11 (2027-01-01)** : sélecteur `Shader
   GLSL` dans l'overlay F1 (onglet Vidéo, découverte récursive triée des
   `.glslp` sous `<config>/shaders/`, plafond 64, chargement à chaud,

@@ -20,11 +20,15 @@ use std::time::{Duration, Instant};
 use sfcrecomp_core::Snes;
 use sfcrecomp_core::cartridge::Cartridge;
 use sfcrecomp_core::rom_patch::{apply_patch, discover_patch};
-use sfcrecomp_core::widescreen::{discover_bso, parse_bso};
+use sfcrecomp_core::widescreen::{
+    BgWs, WidescreenConfig, WsIgnoreWindow, WsMarker, WsMarkerKind, WsMode, WsObj, discover_bso,
+    parse_bso,
+};
 
 use super::{FRect, Frontend, InputDevice, SDL_EVENT_QUIT, glyph_rows};
 
 // Scancodes SDL3 utilisés par la bibliothèque.
+const SC_E: c_int = 8;
 const SC_F: c_int = 9;
 const SC_S: c_int = 22;
 const SC_T: c_int = 23;
@@ -621,7 +625,222 @@ struct LibraryState {
     hit_pipeline_close: Option<Hit>,
     hit_pipeline_cancel: Option<Hit>,
     hit_pipeline_logs: Option<Hit>,
+    bso_editor: Option<BsoEditorState>,
+    hit_bso: Option<Hit>,
     frames: u64,
+}
+
+const BSO_EDITOR_ROWS: usize = 13;
+
+#[derive(Debug, Clone)]
+struct BsoEditorState {
+    rom: PathBuf,
+    title: String,
+    config: WidescreenConfig,
+    selected: usize,
+    hits: Vec<Hit>,
+    hit_save: Option<Hit>,
+    hit_cancel: Option<Hit>,
+    hit_close: Option<Hit>,
+    message: Option<String>,
+}
+
+fn cycle_choice<T: Copy + PartialEq>(choices: &[T], current: T, dir: i32) -> T {
+    let idx = choices
+        .iter()
+        .position(|x| *x == current)
+        .unwrap_or_else(|| {
+            if dir >= 0 {
+                0
+            } else {
+                choices.len().saturating_sub(1)
+            }
+        });
+    let next = (idx as i32 + dir).rem_euclid(choices.len() as i32) as usize;
+    choices[next]
+}
+
+fn bso_width_choices(current: u16) -> Vec<u16> {
+    let mut out = vec![0u16, 48, 64, 96, 128, 201, 1609, 2109];
+    if !out.contains(&current) {
+        out.push(current);
+    }
+    out
+}
+
+fn bso_editor_width_label(width: u16) -> String {
+    match width {
+        0 => "Natif (0)".to_string(),
+        48 => "48 col. (352x224)".to_string(),
+        64 => "64 col. (384x224)".to_string(),
+        96 => "96 col. (448x224)".to_string(),
+        128 => "128 col. (512x224)".to_string(),
+        201 => "Ratio 2:1 (W=201)".to_string(),
+        1609 => "Ratio 16:9 (W=1609)".to_string(),
+        2109 => "Ratio 21:9 (W=2109)".to_string(),
+        w => format!("Valeur W={w}"),
+    }
+}
+
+const BSO_BG_POLICIES: [BgWs; 7] = [
+    BgWs::Off,
+    BgWs::On,
+    BgWs::AutoHorVer,
+    BgWs::AutoHor,
+    BgWs::Crop,
+    BgWs::CropAuto,
+    BgWs::Disable,
+];
+
+fn bso_bg_label(policy: BgWs) -> String {
+    match policy {
+        BgWs::Off => "Off".to_string(),
+        BgWs::On => "On".to_string(),
+        BgWs::AutoHorVer => "Auto H+V".to_string(),
+        BgWs::AutoHor => "Auto H".to_string(),
+        BgWs::Crop => "Crop".to_string(),
+        BgWs::CropAuto => "CropAuto".to_string(),
+        BgWs::Disable => "Désactivée".to_string(),
+        BgWs::BeforeLine(n) => format!("Avant ligne {n}"),
+        BgWs::AfterLine(n) => format!("Après ligne {n}"),
+    }
+}
+
+fn bso_marker_to_value(marker: WsMarker) -> u32 {
+    match marker.kind {
+        WsMarkerKind::Off => 0,
+        WsMarkerKind::Lines => u32::from(marker.alpha.clamp(1, 10)),
+        WsMarkerKind::Darken => 10 + u32::from(marker.alpha.clamp(1, 10)),
+    }
+}
+
+fn bso_marker_from_value(value: u32) -> WsMarker {
+    match value {
+        1..=10 => WsMarker {
+            kind: WsMarkerKind::Lines,
+            alpha: value as u8,
+        },
+        11..=20 => WsMarker {
+            kind: WsMarkerKind::Darken,
+            alpha: (value - 10) as u8,
+        },
+        _ => WsMarker::default(),
+    }
+}
+
+fn bso_marker_label(marker: WsMarker) -> String {
+    match marker.kind {
+        WsMarkerKind::Off => "Off".to_string(),
+        WsMarkerKind::Lines => format!("Lignes (alpha {})", marker.alpha),
+        WsMarkerKind::Darken => format!("Assombri (alpha {})", marker.alpha),
+    }
+}
+
+fn bso_row_label(row: usize) -> &'static str {
+    match row {
+        0 => "Mode d'extension (w)",
+        1 => "Largeur / ratio (W)",
+        2 => "Sprites marges (s)",
+        3 => "BG1 (b)",
+        4 => "BG2 (B)",
+        5 => "BG3 (c)",
+        6 => "BG4 (C)",
+        7 => "Fenêtres marges (i)",
+        8 => "Repli fenêtres (I)",
+        9 => "Stretch fenêtres (S)",
+        10 => "Overscan (o)",
+        11 => "PAR 8:7 (p)",
+        _ => "Marqueur marges (m)",
+    }
+}
+
+fn bso_row_value(cfg: &WidescreenConfig, row: usize) -> String {
+    match row {
+        0 => match cfg.mode {
+            WsMode::None => "Désactivé (4:3)",
+            WsMode::Mode7 => "Mode 7",
+            WsMode::All => "Toutes scènes",
+        }
+        .to_string(),
+        1 => bso_editor_width_label(cfg.width),
+        2 => match cfg.sprites {
+            WsObj::Safe => "Safe (0)",
+            WsObj::Unsafe => "Unsafe (1)",
+            WsObj::Clip => "Clip (2)",
+        }
+        .to_string(),
+        3..=6 => bso_bg_label(cfg.bg[row - 3]),
+        7 => match cfg.ignore_window {
+            WsIgnoreWindow::None => "Aucune (0)",
+            WsIgnoreWindow::Outside => "Outside (1)",
+            WsIgnoreWindow::OutsideAlways => "Outside+always (2)",
+            WsIgnoreWindow::All => "Toutes (3)",
+        }
+        .to_string(),
+        8 => format!("{}", cfg.fallback_x),
+        9 => if cfg.stretch_window { "Oui" } else { "Non" }.to_string(),
+        10 => if cfg.overscan { "Oui" } else { "Non" }.to_string(),
+        11 => if cfg.pixel_aspect { "Oui" } else { "Non" }.to_string(),
+        _ => bso_marker_label(cfg.marker),
+    }
+}
+
+fn bso_adjust_row(cfg: &mut WidescreenConfig, row: usize, dir: i32) {
+    match row {
+        0 => {
+            cfg.mode = cycle_choice(&[WsMode::None, WsMode::Mode7, WsMode::All], cfg.mode, dir);
+        }
+        1 => {
+            let choices = bso_width_choices(cfg.width);
+            cfg.width = cycle_choice(&choices, cfg.width, dir);
+        }
+        2 => {
+            cfg.sprites =
+                cycle_choice(&[WsObj::Safe, WsObj::Unsafe, WsObj::Clip], cfg.sprites, dir);
+        }
+        3..=6 => {
+            let slot = row - 3;
+            cfg.bg[slot] = cycle_choice(&BSO_BG_POLICIES, cfg.bg[slot], dir);
+        }
+        7 => {
+            cfg.ignore_window = cycle_choice(
+                &[
+                    WsIgnoreWindow::None,
+                    WsIgnoreWindow::Outside,
+                    WsIgnoreWindow::OutsideAlways,
+                    WsIgnoreWindow::All,
+                ],
+                cfg.ignore_window,
+                dir,
+            );
+        }
+        8 => {
+            cfg.fallback_x = (i32::from(cfg.fallback_x) + dir * 8).rem_euclid(256) as u8;
+        }
+        9 => cfg.stretch_window = !cfg.stretch_window,
+        10 => cfg.overscan = !cfg.overscan,
+        11 => cfg.pixel_aspect = !cfg.pixel_aspect,
+        _ => {
+            let next = (bso_marker_to_value(cfg.marker) as i32 + dir).rem_euclid(21) as u32;
+            cfg.marker = bso_marker_from_value(next);
+        }
+    }
+}
+
+fn bso_editor_path(rom: &Path) -> PathBuf {
+    discover_bso(rom).unwrap_or_else(|| rom.with_extension("bso"))
+}
+
+fn bso_editor_save(editor: &BsoEditorState) -> Result<PathBuf, String> {
+    let path = bso_editor_path(&editor.rom);
+    let tmp = path.with_extension("bso.tmp");
+    let text = format!("{}\n", editor.config.to_bso_string());
+    fs::write(&tmp, text).map_err(|e| format!("écriture {} : {e}", tmp.display()))?;
+    fs::rename(&tmp, &path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("renommage {} : {e}", path.display())
+    })?;
+    Ok(path)
 }
 
 impl LibraryState {
@@ -668,6 +887,8 @@ impl LibraryState {
             hit_pipeline_close: None,
             hit_pipeline_cancel: None,
             hit_pipeline_logs: None,
+            bso_editor: None,
+            hit_bso: None,
             frames: 0,
         };
         st.rebuild();
@@ -1973,11 +2194,14 @@ impl Frontend {
             self.draw_footer(&ui, state, lw, footer_top, lh, false);
         }
 
-        if !state.status.is_empty() && !state.pipeline_open {
+        if !state.status.is_empty() && !state.pipeline_open && state.bso_editor.is_none() {
             self.draw_toast(&ui, state, main_x, det_x, lw, footer_top, det_w);
         }
         if state.pipeline_open {
             self.draw_pipeline_modal(&ui, state);
+        }
+        if state.bso_editor.is_some() {
+            self.draw_bso_editor_modal(&ui, state);
         }
     }
 
@@ -3017,6 +3241,7 @@ impl Frontend {
         let ch = cw * 0.84;
         draw_cartridge(ui, x + w * 0.5, y + 92.0, cw, ch, seed);
 
+        state.hit_bso = None;
         let Some(detail) = state.detail.as_ref() else {
             ui.text_center(
                 x + w * 0.5,
@@ -3086,8 +3311,12 @@ impl Frontend {
                 },
             ),
         ];
+        let mut bso_hit: Option<Hit> = None;
         for (i, (label, value)) in rows.iter().enumerate() {
             let row_y = info_y + 5.0 + i as f32 * row_h;
+            if *label == "BSO Widescreen" {
+                bso_hit = Some(Hit::new(title_x, row_y, w - 40.0, row_h, 0));
+            }
             let text_y = row_y + (row_h - STYLE_SMALL.sy * 7.0) * 0.5;
             ui.text(label_x, text_y, label, STYLE_SMALL, (130, 143, 164));
             let pill_y = row_y + (row_h - 20.0) * 0.5;
@@ -3215,6 +3444,7 @@ impl Frontend {
                 (246, 138, 130),
             );
         }
+        state.hit_bso = bso_hit;
 
         // Bouton principal : Jouer.
         let btn_x = x + 16.0;
@@ -3502,6 +3732,7 @@ impl Frontend {
                 ("Tab", "Filtre"),
                 ("F", "Favori"),
                 ("T", "Tri"),
+                ("E", "BSO"),
                 ("S", "Réglages"),
                 ("Echap", "Quitter"),
             ]
@@ -3546,6 +3777,333 @@ impl Frontend {
             x += key_w + 8.0;
             x += ui.text(x, label_y, label, STYLE_BODY, (176, 188, 208)) + 20.0;
         }
+    }
+
+    fn open_bso_editor(&self, state: &mut LibraryState) {
+        let Some((rom, title)) = state
+            .current_entry()
+            .map(|e| (e.path.clone(), e.name_display.clone()))
+        else {
+            return;
+        };
+        let config = discover_bso(&rom)
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|t| parse_bso(&t).config)
+            .unwrap_or_default();
+        state.bso_editor = Some(BsoEditorState {
+            rom,
+            title,
+            config,
+            selected: 0,
+            hits: Vec::new(),
+            hit_save: None,
+            hit_cancel: None,
+            hit_close: None,
+            message: None,
+        });
+        state.status.clear();
+        state.status_until = None;
+    }
+
+    fn save_bso_editor(&self, state: &mut LibraryState) {
+        let Some((result, bso_text)) = state
+            .bso_editor
+            .as_ref()
+            .map(|ed| (bso_editor_save(ed), ed.config.to_bso_string()))
+        else {
+            return;
+        };
+        match result {
+            Ok(path) => {
+                let name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("bso")
+                    .to_string();
+                state.status = format!("BSO enregistré : {name} ({bso_text})");
+                state.status_error = false;
+                state.status_until = Some(Instant::now() + Duration::from_secs(4));
+                state.detail_for = None;
+                state.bso_editor = None;
+            }
+            Err(e) => {
+                if let Some(editor) = state.bso_editor.as_mut() {
+                    editor.message = Some(e);
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_bso_editor_input(
+        &mut self,
+        state: &mut LibraryState,
+        up: bool,
+        down: bool,
+        left: bool,
+        right: bool,
+        confirm: bool,
+        back: bool,
+    ) {
+        let click = state.pending_click.take().map(|(mx, my)| {
+            let k = state.ui_k.max(0.1);
+            (mx / k, my / k)
+        });
+        let mut save = false;
+        let mut cancel = false;
+        if let Some(editor) = state.bso_editor.as_mut() {
+            if confirm {
+                save = true;
+            }
+            if back {
+                cancel = true;
+            }
+            if !save && !cancel {
+                if up {
+                    editor.selected = (editor.selected + BSO_EDITOR_ROWS - 1) % BSO_EDITOR_ROWS;
+                }
+                if down {
+                    editor.selected = (editor.selected + 1) % BSO_EDITOR_ROWS;
+                }
+                if left {
+                    bso_adjust_row(&mut editor.config, editor.selected, -1);
+                    editor.message = None;
+                }
+                if right {
+                    bso_adjust_row(&mut editor.config, editor.selected, 1);
+                    editor.message = None;
+                }
+                if let Some((vx, vy)) = click {
+                    if editor
+                        .hit_close
+                        .map(|h| h.contains(vx, vy))
+                        .unwrap_or(false)
+                        || editor
+                            .hit_cancel
+                            .map(|h| h.contains(vx, vy))
+                            .unwrap_or(false)
+                    {
+                        cancel = true;
+                    } else if editor.hit_save.map(|h| h.contains(vx, vy)).unwrap_or(false) {
+                        save = true;
+                    } else {
+                        for hit in &editor.hits {
+                            if hit.contains(vx, vy) {
+                                if editor.selected == hit.idx {
+                                    bso_adjust_row(&mut editor.config, hit.idx, 1);
+                                    editor.message = None;
+                                } else {
+                                    editor.selected = hit.idx;
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if cancel {
+            state.bso_editor = None;
+        } else if save {
+            self.save_bso_editor(state);
+        }
+    }
+
+    fn draw_bso_editor_modal(&self, ui: &Ui, state: &mut LibraryState) {
+        let (ww, wh) = self.ui_window_pixels();
+        let k = (wh as f32 / 734.0).max(0.35);
+        let lw = ww as f32 / k;
+        let lh = wh as f32 / k;
+        let Some(editor) = state.bso_editor.as_mut() else {
+            return;
+        };
+        ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 140);
+        let panel_w = (lw - 180.0).clamp(600.0, 760.0);
+        let row_h = 30.0;
+        let panel_h = 76.0 + BSO_EDITOR_ROWS as f32 * row_h + 120.0;
+        let px = ((lw - panel_w) * 0.5).max(12.0);
+        let py = ((lh - panel_h) * 0.5).max(8.0);
+        ui.rounded_alpha(
+            px + 3.0,
+            py + 8.0,
+            panel_w,
+            panel_h,
+            [20.0; 4],
+            (0, 0, 0),
+            120,
+        );
+        ui.rounded_border(
+            px,
+            py,
+            panel_w,
+            panel_h,
+            [16.0; 4],
+            1.4,
+            (58, 70, 94),
+            (18, 24, 35),
+        );
+        ui.text(
+            px + 28.0,
+            py + 20.0,
+            "Éditeur BSO",
+            STYLE_HEADING,
+            (246, 249, 255),
+        );
+        let subtitle = Ui::fit_text(
+            &format!("{} — widescreen par ROM (format bsnes-hd)", editor.title),
+            STYLE_SMALL,
+            panel_w - 92.0,
+        );
+        ui.text(
+            px + 28.0,
+            py + 49.0,
+            &subtitle,
+            STYLE_SMALL,
+            (132, 146, 168),
+        );
+        let close_cx = px + panel_w - 30.0;
+        let close_cy = py + 30.0;
+        ui.line(
+            close_cx - 5.0,
+            close_cy - 5.0,
+            close_cx + 5.0,
+            close_cy + 5.0,
+            1.8,
+            (158, 172, 194),
+        );
+        ui.line(
+            close_cx + 5.0,
+            close_cy - 5.0,
+            close_cx - 5.0,
+            close_cy + 5.0,
+            1.8,
+            (158, 172, 194),
+        );
+        editor.hit_close = Some(Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0));
+        ui.fill(px + 20.0, py + 70.0, panel_w - 40.0, 1.0, (40, 49, 66));
+
+        let rows_top = py + 80.0;
+        let left = px + 28.0;
+        let right = px + panel_w - 26.0;
+        editor.hits.clear();
+        for row in 0..BSO_EDITOR_ROWS {
+            let ry = rows_top + row as f32 * row_h;
+            let selected = row == editor.selected;
+            if selected {
+                ui.rounded_alpha(
+                    px + 16.0,
+                    ry,
+                    panel_w - 32.0,
+                    row_h - 2.0,
+                    [7.0; 4],
+                    (32, 43, 66),
+                    170,
+                );
+            }
+            let text_y = ry + (row_h - 2.0 - STYLE_SMALL.sy * 7.0) * 0.5;
+            ui.text(
+                left,
+                text_y,
+                bso_row_label(row),
+                STYLE_SMALL,
+                if selected {
+                    (244, 247, 255)
+                } else {
+                    (204, 214, 230)
+                },
+            );
+            let value = bso_row_value(&editor.config, row);
+            let fit = Ui::fit_text(&value, STYLE_SMALL, panel_w * 0.46);
+            ui.text_right(
+                right - 36.0,
+                text_y,
+                &fit,
+                STYLE_SMALL,
+                if selected {
+                    (232, 240, 255)
+                } else {
+                    (166, 181, 204)
+                },
+            );
+            let chev_color = if selected {
+                (150, 174, 235)
+            } else {
+                (102, 116, 140)
+            };
+            icon_chevron_left(ui, right - 24.0, ry + (row_h - 2.0) * 0.5, chev_color);
+            icon_chevron_right(ui, right - 8.0, ry + (row_h - 2.0) * 0.5, chev_color);
+            editor
+                .hits
+                .push(Hit::new(px + 16.0, ry, panel_w - 32.0, row_h - 2.0, row));
+        }
+
+        let hint_y = rows_top + BSO_EDITOR_ROWS as f32 * row_h + 6.0;
+        if let Some(message) = &editor.message {
+            let fit = Ui::fit_text(message, STYLE_SMALL, panel_w - 56.0);
+            ui.text(px + 28.0, hint_y, &fit, STYLE_SMALL, (246, 138, 130));
+        } else {
+            let preview = format!(
+                "{} : {}",
+                bso_editor_path(&editor.rom)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(".bso"),
+                editor.config.to_bso_string()
+            );
+            let fit = Ui::fit_text(&preview, STYLE_SMALL, panel_w - 56.0);
+            ui.text(px + 28.0, hint_y, &fit, STYLE_SMALL, (116, 132, 158));
+        }
+
+        let btn_y = py + panel_h - 46.0;
+        let save_label = "Enregistrer (Entrée)";
+        let save_w = text_width(&display_text(save_label), STYLE_SMALL) + 30.0;
+        let save_x = right - save_w;
+        ui.gradient_h(
+            save_x,
+            btn_y,
+            save_w,
+            32.0,
+            [8.0; 4],
+            (78, 126, 252),
+            (110, 101, 246),
+            10,
+        );
+        ui.text_center(
+            save_x + save_w * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            save_label,
+            STYLE_SMALL,
+            (255, 255, 255),
+        );
+        editor.hit_save = Some(Hit::new(save_x, btn_y, save_w, 32.0, 0));
+        let cancel_label = "Annuler (Échap)";
+        let cancel_w = text_width(&display_text(cancel_label), STYLE_SMALL) + 30.0;
+        let cancel_x = save_x - 10.0 - cancel_w;
+        ui.rounded_border(
+            cancel_x,
+            btn_y,
+            cancel_w,
+            32.0,
+            [8.0; 4],
+            1.1,
+            (55, 66, 88),
+            (31, 38, 53),
+        );
+        ui.text_center(
+            cancel_x + cancel_w * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            cancel_label,
+            STYLE_SMALL,
+            (220, 228, 240),
+        );
+        editor.hit_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
+        ui.text(
+            px + 28.0,
+            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            "Flèches : modifier",
+            STYLE_SMALL,
+            (108, 122, 146),
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3652,6 +4210,7 @@ impl Frontend {
             SC_ESCAPE,
             SC_BACKSPACE,
             SC_TAB,
+            SC_E,
             SC_F,
             SC_S,
             SC_T,
@@ -3683,15 +4242,16 @@ impl Frontend {
         const B_ESCAPE: u32 = 1 << 5;
         const B_BACKSPACE: u32 = 1 << 6;
         const B_TAB: u32 = 1 << 7;
-        const B_F: u32 = 1 << 8;
-        const B_S: u32 = 1 << 9;
-        const B_T: u32 = 1 << 10;
-        const B_R: u32 = 1 << 11;
-        const B_PAGEUP: u32 = 1 << 12;
-        const B_PAGEDOWN: u32 = 1 << 13;
-        const B_HOME: u32 = 1 << 14;
-        const B_END: u32 = 1 << 15;
-        const B_F11: u32 = 1 << 16;
+        const B_E: u32 = 1 << 8;
+        const B_F: u32 = 1 << 9;
+        const B_S: u32 = 1 << 10;
+        const B_T: u32 = 1 << 11;
+        const B_R: u32 = 1 << 12;
+        const B_PAGEUP: u32 = 1 << 13;
+        const B_PAGEDOWN: u32 = 1 << 14;
+        const B_HOME: u32 = 1 << 15;
+        const B_END: u32 = 1 << 16;
+        const B_F11: u32 = 1 << 17;
 
         let pads = self.poll_gamepads();
         let pad = pads[0];
@@ -3752,6 +4312,11 @@ impl Frontend {
                     Self::close_or_cancel_pipeline(state);
                 }
             }
+            return None;
+        }
+
+        if state.bso_editor.is_some() {
+            self.handle_bso_editor_input(state, up, down, left, right, confirm, back);
             return None;
         }
 
@@ -3898,6 +4463,10 @@ impl Frontend {
             self.start_recompile_job(state);
             return None;
         }
+        if hotkeys_allowed && edges & B_E != 0 {
+            self.open_bso_editor(state);
+            return None;
+        }
 
         // Clics souris.
         if let Some((mx, my)) = state.pending_click.take() {
@@ -3951,6 +4520,12 @@ impl Frontend {
             if let Some(hit) = state.hit_recompile {
                 if hit.contains(vx, vy) {
                     self.start_recompile_job(state);
+                    return None;
+                }
+            }
+            if let Some(hit) = state.hit_bso {
+                if hit.contains(vx, vy) {
+                    self.open_bso_editor(state);
                     return None;
                 }
             }
@@ -4688,6 +5263,9 @@ impl Frontend {
         if start_mode.eq_ignore_ascii_case("settings") {
             state.view = LibView::Settings;
         }
+        if start_mode.eq_ignore_ascii_case("bso") {
+            self.open_bso_editor(&mut state);
+        }
         let auto_pipeline = start_mode.eq_ignore_ascii_case("pipeline");
         self.quit = false;
         self.window_close = false;
@@ -5042,6 +5620,68 @@ mod tests {
         let wrapped = wrap_words("10 Yard Fight (A&S NES Hack)", 15, 2);
         assert_eq!(wrapped.len(), 2);
         assert!(wrapped[0].starts_with("10 Yard"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bso_editor_cycles_and_saves_canonical_file() {
+        let mut cfg = WidescreenConfig::default();
+        assert_eq!(bso_row_value(&cfg, 0), "Mode 7");
+        assert_eq!(bso_row_value(&cfg, 1), "48 col. (352x224)");
+        bso_adjust_row(&mut cfg, 1, 1);
+        assert_eq!(cfg.width, 64);
+        bso_adjust_row(&mut cfg, 2, 1);
+        assert_eq!(cfg.sprites, WsObj::Unsafe);
+        bso_adjust_row(&mut cfg, 3, 1);
+        assert_eq!(cfg.bg[0], BgWs::AutoHor);
+        bso_adjust_row(&mut cfg, 8, 1);
+        assert_eq!(cfg.fallback_x, 136);
+        bso_adjust_row(&mut cfg, 9, 1);
+        assert!(cfg.stretch_window);
+        bso_adjust_row(&mut cfg, 10, 1);
+        assert!(cfg.overscan);
+        bso_adjust_row(&mut cfg, 11, 1);
+        assert!(cfg.pixel_aspect);
+        bso_adjust_row(&mut cfg, 12, 1);
+        assert_eq!(cfg.marker.kind, WsMarkerKind::Lines);
+        assert_eq!(cfg.marker.alpha, 1);
+        // Aller-retour vers le bas (Off = 0) et vers le haut (Darken 10).
+        bso_adjust_row(&mut cfg, 12, -1);
+        assert_eq!(cfg.marker.kind, WsMarkerKind::Off);
+        bso_adjust_row(&mut cfg, 12, -1);
+        assert_eq!(cfg.marker.kind, WsMarkerKind::Darken);
+        assert_eq!(cfg.marker.alpha, 10);
+
+        // Largeur personnalisée conservée dans les choix.
+        cfg.width = 77;
+        let choices = bso_width_choices(cfg.width);
+        assert!(choices.contains(&77));
+        bso_adjust_row(&mut cfg, 1, 1);
+        assert_eq!(cfg.width, 0);
+
+        // Sauvegarde canonique dans <rom>.bso puis relecture.
+        let dir = std::env::temp_dir().join(format!("sfcrecomp_bso_editor_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rom = dir.join("game.sfc");
+        fs::write(&rom, b"dummy").unwrap();
+        let editor = BsoEditorState {
+            rom: rom.clone(),
+            title: "game".to_string(),
+            config: cfg.clone(),
+            selected: 0,
+            hits: Vec::new(),
+            hit_save: None,
+            hit_cancel: None,
+            hit_close: None,
+            message: None,
+        };
+        let path = bso_editor_save(&editor).expect("sauvegarde");
+        assert_eq!(path, dir.join("game.bso"));
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.trim(), cfg.to_bso_string());
+        assert_eq!(parse_bso(&text).config, cfg);
+        assert_eq!(bso_editor_path(&rom), path);
         let _ = fs::remove_dir_all(&dir);
     }
 }
