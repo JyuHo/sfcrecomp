@@ -690,15 +690,33 @@ fn bso_editor_width_label(width: u16) -> String {
     }
 }
 
-const BSO_BG_POLICIES: [BgWs; 7] = [
+const BSO_BG_POLICIES: [BgWs; 17] = [
     BgWs::Off,
     BgWs::On,
     BgWs::AutoHorVer,
     BgWs::AutoHor,
+    BgWs::AfterLine(40),
+    BgWs::AfterLine(80),
+    BgWs::AfterLine(120),
+    BgWs::AfterLine(160),
+    BgWs::AfterLine(200),
+    BgWs::BeforeLine(40),
+    BgWs::BeforeLine(80),
+    BgWs::BeforeLine(120),
+    BgWs::BeforeLine(160),
+    BgWs::BeforeLine(200),
     BgWs::Crop,
     BgWs::CropAuto,
     BgWs::Disable,
 ];
+
+fn bso_bg_choices(current: BgWs) -> Vec<BgWs> {
+    let mut out = BSO_BG_POLICIES.to_vec();
+    if !out.contains(&current) {
+        out.push(current);
+    }
+    out
+}
 
 fn bso_bg_label(policy: BgWs) -> String {
     match policy {
@@ -808,7 +826,8 @@ fn bso_adjust_row(cfg: &mut WidescreenConfig, row: usize, dir: i32) {
         }
         3..=6 => {
             let slot = row - 3;
-            cfg.bg[slot] = cycle_choice(&BSO_BG_POLICIES, cfg.bg[slot], dir);
+            let choices = bso_bg_choices(cfg.bg[slot]);
+            cfg.bg[slot] = cycle_choice(&choices, cfg.bg[slot], dir);
         }
         7 => {
             cfg.ignore_window = cycle_choice(
@@ -5656,6 +5675,19 @@ mod tests {
         assert!(cfg.overscan);
         bso_adjust_row(&mut cfg, 11, 1);
         assert!(cfg.pixel_aspect);
+        // Politiques BG par ligne : après AutoHor viennent AfterLine 40..200
+        // puis BeforeLine 40..200, Crop, CropAuto, Disable.
+        for expected in [
+            BgWs::AfterLine(40),
+            BgWs::AfterLine(80),
+            BgWs::AfterLine(120),
+            BgWs::AfterLine(160),
+            BgWs::AfterLine(200),
+            BgWs::BeforeLine(40),
+        ] {
+            bso_adjust_row(&mut cfg, 3, 1);
+            assert_eq!(cfg.bg[0], expected);
+        }
         bso_adjust_row(&mut cfg, 12, 1);
         assert_eq!(cfg.marker.kind, WsMarkerKind::Lines);
         assert_eq!(cfg.marker.alpha, 1);

@@ -180,10 +180,10 @@ les modes 0–6 (en Mode 7, `bg[]` est ignoré : toujours étendu).
 caméra défile), BG3 (HUD) et BG4 laissées natives (`0`).
 
 **Exemple de seuils par ligne** : `b1040` (AfterLine 40) étend BG1 seulement
-pour `y ≥ 40`, `b2040` (BeforeLine 40) seulement pour `y < 40` ; ces valeurs
-numériques `1000+N`/`2000+N` se saisissent dans le fichier `.bso` (l'éditeur
-graphique ne cycle que les sept politiques standard, mais conserve une
-valeur par ligne existante tant qu'on ne modifie pas la ligne).
+pour `y ≥ 40`, `b2040` (BeforeLine 40) seulement pour `y < 40` ; l'éditeur
+graphique cycle aussi les seuils standard 40/80/120/160/200 (après ligne /
+avant ligne) et conserve toute valeur personnalisée tant qu'on ne modifie
+pas la ligne.
 
 ---
 
