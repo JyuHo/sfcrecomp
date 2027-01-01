@@ -608,6 +608,27 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **M6-A1 DSP-1 HLE et save states v2 (2027-01-01, commit `0f2d755`)** :
+  détection cartouche header `$03..=$05` + surcharge explicite, mappings
+  LoROM/HiROM DR/SR, protocole hôte et commandes mathématiques entières sans
+  firmware/table propriétaire, fail-closed ; save states v2 (discriminant
+  coprocesseur + état DSP-1, rejet v1). Tests synthétiques cœur
+  `dsp1::tests` (valeurs exactes multiplication/inverse/cardinales CORDIC/
+  radius/range/distance/rotations, protocole DR/SR, synchronisation `$80`,
+  erreurs, déterminisme, sérialisation), `cartridge::tests` (détection,
+  rejets, matrices de mappings/miroirs), `bus::tests` (accès CPU DR/SR, reset,
+  fail-closed, absence de ports sur cartouche sans DSP) et `state::tests`
+  (`state_version_2_rejects_v1_and_roundtrips_dsp1_protocol`) ; non-régression
+  horloges/hashes des ROMs sans DSP-1. Docs : `docs/DSP1.md`,
+  `docs/SAVE-STATES.md`.
+- **Désassembleur 65816 et breakpoints (2027-01-01, commit `a8584a2`)** :
+  module cœur pur `disasm` (256 opcodes, modes M/X/E, symboles WLA-DX,
+  `.byte` fail-closed), CLI `disasm` (`--pc/--count/--native/--m16/--x16/
+  --sym/--patch/--no-patch`), `run --headless --break ADDR24` (répétable ou
+  virgules, arrêt avant instruction, résumé CPU/PPU/frame, `--disasm-break N`)
+  et tests d'intégration `disasm_cli` sur ROMs synthétiques LoROM (programme
+  connu, breakpoint atteint/jamais atteint, adresses invalides, modes M/X/E) —
+  voir `docs/DISASM.md`.
 - **Replays déterministes (2027-01-01)** : format binaire `.replay`
   (`crates/sfcrecomp-core/src/replay.rs`, magie `SFCRPLY1`, FNV-1a 64/taille
   ROM, état initial optionnel, entrées `(joypad1, joypad2)` par frame,

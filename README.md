@@ -18,9 +18,11 @@ Recompilateur expérimental SNES (65816 → C11 portable) avec cœur matériel e
 
 ## Statut
 
-**M0, M1, M2, M3 et M4 livrés (2026-12-31)** (M4 = recompilateur hybride
-65816 → C11 avec repli interpréteur) — jalon suivant : **M5** (outils,
-widescreen bsnes-hd/BSO, pipeline BPS/IPS, overrides par jeu, en cours). M2
+**M0–M5 livrés (2027-01-01)** (M4 = recompilateur hybride 65816 → C11 avec
+repli interpréteur ; M5 = widescreen/BSO, pipeline BPS/IPS + DAT, overrides,
+save states v2, UI bibliothèque, replays, cheats, viewers debug, désassembleur,
+packaging Linux/Windows) — **M6 ouvert** avec le HLE déterministe du DSP-1.
+M2
 apporte le PPU Rust dot-level (modes 0–7,
 sprites, fenêtres, color math, mosaic, brightness), DMA/HDMA, timers/IRQ H/V,
 NMI/VBlank, SPC700 + protocole IPL sans ROM propriétaire, et le frontend
@@ -47,6 +49,9 @@ SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
   (**512 fichiers, 5 080 400 cas, 0 échec**) ; *snes-test-roms* **29/29** ;
   ludothèque GoodSNES vérifiée (1 859/1 861 archives OK en smoke test,
   2 fichiers non-jeux <32 Ko rejetés proprement) ;
+- M6-A1 : HLE déterministe du DSP-1 (détection/mapping cartouches, commandes
+  mathématiques entières sans firmware, save states v2, fail-closed) — voir
+  [docs/DSP1.md](docs/DSP1.md) ;
 - outil `tools/compare-audio.py` pour comparer deux WAV PCM16 échantillon par
   échantillon. Voir [docs/ROADMAP.md](docs/ROADMAP.md) et
   [docs/TESTING.md](docs/TESTING.md).

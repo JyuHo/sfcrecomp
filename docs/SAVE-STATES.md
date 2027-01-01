@@ -24,7 +24,7 @@ frontend »).
 | Offset | Taille | Contenu |
 |---|---|---|
 | 0 | 8 | Magie ASCII `SFCSTATE` |
-| 8 | 2 | Version du format (`u16` LE), actuellement `STATE_VERSION = 1` |
+| 8 | 2 | Version du format (`u16` LE), actuellement `STATE_VERSION = 2` |
 | 10 | 4 | Longueur du payload en octets (`u32` LE) |
 | 14 | 8 | Checksum FNV-1a 64 du payload (`u64` LE) |
 | 22 | N | Payload (little-endian, ordre canonique) |
@@ -47,6 +47,11 @@ L'ordre des sections est fixe pour une version donnée :
      (`u64`), mapping (`u8` : 0 LoROM, 1 HiROM, 2 ExLoROM, 3 ExHiROM), offset
      d'en-tête (`u32`), checksum (`u16`), version (`u8`), région cartouche
      (`u8`). La ROM elle-même n'est **pas** recopiée dans le snapshot.
+   - **Coprocesseur (v2)** : discriminant `Coprocessor` (`u8` : `0` aucun,
+     `1` DSP-1), comparé à `cart.coprocessor` au chargement ; si DSP-1, état
+     complet du protocole HLE (`Dsp1` : phase, commande, buffers d'entrée/
+     sortie et positions, faute éventuelle) sérialisé avec validation stricte
+     des bornes et de la cohérence phase/faute.
    - **SRAM** : longueur (`u32`) + octets. La longueur doit correspondre à
      `cart.sram_size()`.
    - **PPU** : région, VRAM 64 Kio (`32768 × u16`), CGRAM (256 × `u16`), OAM
@@ -101,12 +106,14 @@ en attente et l'éventuel historique `frame_hashes`.
 
 `load_state` refuse explicitement, avec un message en français :
 
-- magie incorrecte, version inconnue, en-tête tronqué ;
+- magie incorrecte, version inconnue (les snapshots v1 sont refusés
+  explicitement depuis `STATE_VERSION = 2`), en-tête tronqué ;
 - taille de payload incohérente (troncature ou octets excédentaires) ;
 - checksum FNV-1a 64 invalide ;
 - région machine, région PPU ou région bus différente de la machine cible ;
 - cartouche différente (empreinte ROM, taille, mapping, en-tête, checksum,
-  version ou région) ;
+  version ou région) ou **coprocesseur différent** (état DSP-1 chargé sur une
+  cartouche sans DSP, ou inversement) ;
 - taille de SRAM différente de celle de la cartouche ;
 - booléen hors `{0, 1}`, discriminant d'énumération inconnu (`HaltState`,
   `IplMonState`, `InputDevice`, `WidescreenConfig`, etc.) ;
@@ -209,8 +216,8 @@ sfcrecomp run --headless --frames 60 --load-state avant_boss.state --hash-frames
 
 Les tests unitaires de `crates/sfcrecomp-core/src/state.rs` couvrent :
 
-- rejet des en-têtes invalides (magie, version, taille, checksum, troncature,
-  octet excédentaire) ;
+- rejet des en-têtes invalides (magie, version — v1 refusée —, taille,
+  checksum, troncature, octet excédentaire) ;
 - erreurs sémantiques avec checksum recalculé valide et vérification que
   l'état courant reste inchangé ;
 - rejet d'une autre cartouche ou d'une autre région sans mutation ;
@@ -223,6 +230,10 @@ Les tests unitaires de `crates/sfcrecomp-core/src/state.rs` couvrent :
   curseurs S-DSP en cours) ⇒ mêmes hashes, même audio, même état final ;
 - backend recompilé factice toujours attaché et appelé après `load_state`,
   avec hashes/audio identiques à l'interpréteur seul ;
-- aller-retour des états `WAI` (halt) et des périphériques souris/Super Scope.
+- aller-retour des états `WAI` (halt) et des périphériques souris/Super Scope ;
+- **v2 / DSP-1** : `state_version_2_rejects_v1_and_roundtrips_dsp1_protocol`
+  (version 2, refus v1, round-trip `save → load → save` canonique au milieu
+  d'une collecte DSP-1, sorties identiques après reprise, refus d'un état
+  DSP-1 sur cartouche sans coprocesseur sans mutation).
 
 Voir `docs/TESTING.md` pour les gates générales du dépôt.

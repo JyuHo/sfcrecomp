@@ -39,11 +39,11 @@ Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèl
 support au cas par cas.
 
 **Statut (2027-01-01) :** M0–M4 livrés ; **M5 livré** (widescreen/BSO,
-pipeline patches/DAT, overrides, profils 2D/C5, save states, UI-2/UI-3,
+pipeline patches/DAT, overrides, profils 2D/C5, save states v2, UI-2/UI-3,
 replays, cheats, viewers debug, désassembleur/breakpoints, packaging
 Linux/Windows) — restent les quirks de précision, la performance et les
-finitions UI-4/macOS ; **M6 ouvert** avec le DSP-1 HLE (en cours côté session
-cœur).
+finitions UI-4/macOS ; **M6 ouvert** avec **M6-A1 DSP-1 HLE livré**
+(`0f2d755`, format save state v2), prochains coprocesseurs à planifier.
 M3 apporte un S-DSP **audio PCM identique échantillon par échantillon à
 MesenCE sur les 16 ROMs locales (1 200 frames) et 17 ROMs synthétiques**,
 SRAM `.srm` persistante, horloge master/SPC, timers, ports et auto-joypad
@@ -71,9 +71,17 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
     `.github/workflows/release.yml`, `docs/PACKAGING.md`.
 - **Qualité** : CI Linux + Windows/MSVC verte sur tous les commits jusqu'à
   `521a07a` ; `cargo fmt --check`, clippy `-D warnings` et tests workspace OK.
-- **En cours / prochain** : M6-A1 DSP-1 HLE côté cœur (session 2) ; côté
-  session principale relire packaging puis attaquer les finitions UI-4
-  (HiDPI/icônes/dialogues natifs/macOS) ou les quirks/perf.
+- **2027-01-01 nuit — M6-A1 DSP-1 HLE livré (`0f2d755`)** : détection
+  cartouche header `$03..=$05` + surcharge `Coprocessor::Dsp1`, mappings
+  LoROM petit/grand et HiROM des ports DR/SR, HLE déterministe des commandes
+  mathématiques entières (multiply, inverse, triangle, radius/range/distance,
+  rotations, polar) sans firmware/table propriétaire, fail-closed sur commande
+  non couverte ; **save states v2** (discriminant coprocesseur + état DSP-1,
+  v1 refusée explicitement) ; tests cœur/CLI CI (CI verte) — voir
+  `docs/DSP1.md`.
+- **En cours / prochain** : finitions UI-4 (HiDPI/icônes/dialogues natifs/
+  macOS) et/ou quirks/perf côté session principale ; côté cœur, prochains
+  coprocesseurs M6 (DSP-2/3/4, CX4/ST010, S-DD1/SPC7110, SuperFX, SA-1).
 - **Reste M5** : quirks de précision (open bus, latches, révisions PPU),
   performance/profiling, finitions UI-4 et paquet macOS/SDL3 embarqué.
 
@@ -533,6 +541,20 @@ framework d'overrides idempotent/fail-loud avec au moins un profil Mode 7
 outil utilisable au quotidien.
 
 ## M6 — Extension de la ludothèque (long terme)
+
+> **M6-A1 livré (2027-01-01, commit `0f2d755`)** : HLE déterministe du DSP-1
+> côté cœur, sans firmware ni table propriétaire — détection cartouche
+> (`rom_type` `$03..=$05` + surcharge explicite `Coprocessor::Dsp1`), mappings
+> LoROM petit/grand (`$20-$3F`/`$60-$6F`) et HiROM (`$00-$1F`) des ports
+> DR/SR, protocole hôte octet par octet (statut prêt `$80`, LSB d'abord,
+> sentinelle de fin, synchronisation `$80`, fail-closed), commandes
+> mathématiques entières (multiplication, inverse flottant, triangle CORDIC,
+> radius/range/distance, rotations 2D/3D) ; **save states v2** (discriminant
+> coprocesseur + état protocole, v1 refusée) ; tests CI synthétiques
+> (`dsp1::tests`, `cartridge::tests`, `bus::tests`, `state::tests`) et
+> non-régression des ROMs sans DSP-1 — voir `docs/DSP1.md`. Les variantes
+> DSP-2/3/4 et les commandes non couvertes échouent explicitement tant
+> qu'elles ne sont pas implémentées.
 
 - Mappings exotiques : ExHiROM, cartouches à tailles/miroirs particuliers.
 - Coprocesseurs, par ordre effort/valeur :
