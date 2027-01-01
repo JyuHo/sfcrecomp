@@ -7114,7 +7114,10 @@ impl Frontend {
         rom: &Path,
         project_dir: Option<&Path>,
     ) -> Result<(), String> {
-        let cart = self.load_cartridge_for_rom(rom)?;
+        let mut cart = self.load_cartridge_for_rom(rom)?;
+        if let Some(message) = sfcrecomp_core::firmware::attach_and_describe(&mut cart) {
+            eprintln!("sfcrecomp: {message}");
+        }
         let mut snes = Snes::new(cart, None);
         snes.set_port_device(0, InputDevice::Standard);
         snes.set_port_device(1, InputDevice::Standard);

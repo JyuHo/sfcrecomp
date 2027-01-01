@@ -11,6 +11,7 @@ use crate::cartridge::{Cartridge, Coprocessor, Dsp1Port};
 use crate::cheats::CheatSet;
 use crate::cpu::CpuBus;
 use crate::dsp1::Dsp1;
+use crate::necdsp::NecDsp;
 use crate::ppu::Ppu;
 use crate::state::{
     StateReader, StateWriter, coprocessor_from_u8, coprocessor_to_u8, fnv1a64, mapping_from_u8,
@@ -246,6 +247,7 @@ pub(crate) struct BusState {
     ppu: Ppu,
     apu: Apu,
     dsp1: Option<Dsp1>,
+    necdsp: Option<NecDsp>,
     wram: Box<[u8; WRAM_SIZE]>,
     sram: Vec<u8>,
     sram_dirty: bool,
@@ -334,8 +336,10 @@ pub(crate) struct BusState {
 pub struct Bus {
     pub cart: Cartridge,
     pub ppu: Ppu,
-    /// DSP-1 HLE optionnel (présent si `cart.coprocessor == Dsp1`).
+    /// DSP-1 HLE, utilisé seulement si aucun firmware n'est attaché.
     pub dsp1: Option<Dsp1>,
+    /// µPD77C25 exécutant le firmware fourni par l'utilisateur.
+    pub necdsp: Option<NecDsp>,
     pub wram: Box<[u8; WRAM_SIZE]>,
     pub sram: Vec<u8>,
     pub sram_dirty: bool,
@@ -466,8 +470,17 @@ impl Bus {
         w.u8(self.cart.version);
         w.u8(region_to_u8(self.cart.region));
         w.u8(coprocessor_to_u8(self.cart.coprocessor));
-        if let Some(dsp1) = &self.dsp1 {
-            dsp1.write_state(w);
+        // Moteur du coprocesseur (v4) : 0 absent, 1 HLE, 2 µPD77C25.
+        if self.cart.coprocessor != Coprocessor::None {
+            if let Some(dsp) = &self.necdsp {
+                w.u8(2);
+                dsp.write_state(w);
+            } else if let Some(dsp1) = &self.dsp1 {
+                w.u8(1);
+                dsp1.write_state(w);
+            } else {
+                w.u8(0);
+            }
         }
 
         w.bytes_prefixed(&self.sram);
@@ -610,11 +623,27 @@ impl Bus {
                 cart.coprocessor
             ));
         }
-        let dsp1 = if coprocessor == Coprocessor::Dsp1 {
-            Some(Dsp1::read_state(r)?)
-        } else {
-            None
-        };
+        let (mut dsp1, mut necdsp) = (None, None);
+        if coprocessor != Coprocessor::None {
+            let engine = r.u8()?;
+            let expected = match &cart.firmware {
+                Some(_) => 2,
+                None if coprocessor == Coprocessor::Dsp1 => 1,
+                None => 0,
+            };
+            if engine != expected {
+                return Err(format!(
+                    "état incompatible : {coprocessor} enregistré {} firmware, machine {} firmware",
+                    if engine == 2 { "avec" } else { "sans" },
+                    if expected == 2 { "avec" } else { "sans" }
+                ));
+            }
+            match &cart.firmware {
+                Some(firmware) => necdsp = Some(NecDsp::read_state(r, firmware.clone())?),
+                None if engine == 1 => dsp1 = Some(Dsp1::read_state(r)?),
+                None => {}
+            }
+        }
         let sram = r.vec_u8()?;
         if sram.len() != cart.sram_size() {
             return Err(format!(
@@ -743,6 +772,7 @@ impl Bus {
             ppu,
             apu,
             dsp1,
+            necdsp,
             wram,
             sram,
             sram_dirty,
@@ -834,6 +864,7 @@ impl Bus {
         self.ppu = st.ppu;
         self.apu = st.apu;
         self.dsp1 = st.dsp1;
+        self.necdsp = st.necdsp;
         self.wram = st.wram;
         self.sram = st.sram;
         self.sram_dirty = st.sram_dirty;
@@ -920,13 +951,18 @@ impl Bus {
 
     pub fn new(cart: Cartridge, region: Region) -> Self {
         let sram_size = cart.sram_size();
-        let dsp1 = (cart.coprocessor == Coprocessor::Dsp1).then(Dsp1::new);
+        let necdsp = match (&cart.firmware, cart.coprocessor) {
+            (None, _) | (_, Coprocessor::None) => None,
+            (Some(firmware), _) => Some(NecDsp::new(firmware.clone())),
+        };
+        let dsp1 = (necdsp.is_none() && cart.coprocessor == Coprocessor::Dsp1).then(Dsp1::new);
         let ppu = Ppu::new(region);
         let (visible, vbstart, total) = geometry(region, false);
         let mut bus = Self {
             cart,
             ppu,
             dsp1,
+            necdsp,
             wram: Box::new([0u8; WRAM_SIZE]),
             sram: vec![0u8; sram_size],
             sram_dirty: false,
@@ -1049,6 +1085,9 @@ impl Bus {
         self.ppu.reset();
         if let Some(dsp1) = &mut self.dsp1 {
             dsp1.reset();
+        }
+        if let Some(dsp) = &mut self.necdsp {
+            dsp.reset();
         }
         self.v_line = 0;
         self.h_dot = 0;
@@ -2463,6 +2502,13 @@ impl Bus {
         let bank = (addr >> 16) as u8;
         let off = addr as u16;
         if let Some(port) = self.cart.dsp1_port(bank, off) {
+            if let Some(dsp) = &mut self.necdsp {
+                dsp.run_until(self.master_cycles, self.region.master_clock_hz());
+                return match port {
+                    Dsp1Port::Data => dsp.read_data(),
+                    Dsp1Port::Status => dsp.read_status(),
+                };
+            }
             return match (self.dsp1.as_mut(), port) {
                 (Some(dsp1), Dsp1Port::Data) => dsp1.read_data(),
                 (Some(dsp1), Dsp1Port::Status) => dsp1.read_status(),
@@ -2509,6 +2555,10 @@ impl Bus {
         if let Some(port) = self.cart.dsp1_port(bank, off) {
             // SR est en lecture seule ; seul DR accepte les octets hôte.
             if port == Dsp1Port::Data {
+                if let Some(dsp) = &mut self.necdsp {
+                    dsp.run_until(self.master_cycles, self.region.master_clock_hz());
+                    dsp.write_data(value);
+                }
                 if let Some(dsp1) = &mut self.dsp1 {
                     dsp1.write_data(value);
                 }

@@ -20,7 +20,7 @@ Recompilateur expérimental SNES (65816 → C11 portable) avec cœur matériel e
 
 **M0–M5 livrés (2027-01-01)** (M4 = recompilateur hybride 65816 → C11 avec
 repli interpréteur ; M5 = widescreen/BSO, pipeline BPS/IPS + DAT, overrides,
-save states v3, UI bibliothèque, replays, cheats, viewers debug, désassembleur,
+save states v4, UI bibliothèque, replays, cheats, viewers debug, désassembleur,
 packaging Linux/Windows) — **M6 ouvert** avec le HLE déterministe du DSP-1.
 M2
 apporte le PPU Rust dot-level (modes 0–7,
@@ -51,7 +51,9 @@ SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
   2 fichiers non-jeux <32 Ko rejetés proprement) ;
 - M6-A1 : HLE déterministe du DSP-1 (détection/mapping cartouches, commandes
   mathématiques entières sans firmware, save states, fail-closed) — voir
-  [docs/DSP1.md](docs/DSP1.md) ;
+  [docs/DSP1.md](docs/DSP1.md) ; émulation du µPD77C25 pour DSP-1/2/3/4 avec un
+  firmware fourni par l'utilisateur — voir
+  [docs/DSP-FIRMWARE.md](docs/DSP-FIRMWARE.md) ;
 - outil `tools/compare-audio.py` pour comparer deux WAV PCM16 échantillon par
   échantillon. Voir [docs/ROADMAP.md](docs/ROADMAP.md) et
   [docs/TESTING.md](docs/TESTING.md).

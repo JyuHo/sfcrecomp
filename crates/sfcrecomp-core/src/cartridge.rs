@@ -8,6 +8,9 @@
 use std::fmt;
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+
+use crate::necdsp::NecFirmware;
 
 use crate::Region;
 
@@ -65,21 +68,26 @@ impl From<std::io::Error> for CartridgeError {
     }
 }
 
-/// Coprocesseur cartouche détecté (M6-A1 : DSP-1 uniquement pour l'instant).
+/// Coprocesseur cartouche détecté (famille NEC DSP-1/2/3/4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Coprocessor {
     #[default]
     None,
-    /// Famille DSP (DSP-1/1A/1B et, par extension HLE, cartouches DSP-n dont
-    /// le header ne permet pas de distinguer la révision sans base externe).
+    /// DSP-1/1A/1B : firmware utilisateur si présent, sinon HLE partiel.
     Dsp1,
+    /// DSP-2 (*Dungeon Master*), firmware requis.
+    Dsp2,
+    /// DSP-3 (*SD Gundam GX*), firmware requis.
+    Dsp3,
+    /// DSP-4 (*Top Gear 3000*), firmware requis.
+    Dsp4,
 }
 
 impl Coprocessor {
     /// Détection par en-tête : le header SNES indique la famille DSP via
     /// `rom_type` (`$03..=$05`) sans distinguer DSP-1/2/3/4. On l'accepte
     /// uniquement pour les mappings LoROM/HiROM classiques (`map_mode`
-    /// `$20`/`$21`, bit FastROM ignoré).
+    /// `$20`/`$21`, bit FastROM ignoré). Voir [`Self::refine_by_title`].
     pub fn from_header(rom_type: u8, map_mode: u8) -> Self {
         let map = map_mode & !0x10;
         if matches!(rom_type, 0x03..=0x05) && matches!(map, 0x20 | 0x21) {
@@ -89,10 +97,24 @@ impl Coprocessor {
         }
     }
 
+    /// Distingue DSP-2/3/4 par le titre interne : une seule cartouche (et ses
+    /// variantes régionales) utilise chacune de ces puces.
+    fn refine_by_title(self, title: &str) -> Self {
+        match (self, title.trim()) {
+            (Self::Dsp1, "DUNGEON MASTER") => Self::Dsp2,
+            (Self::Dsp1, "SD GUNDAM GX") => Self::Dsp3,
+            (Self::Dsp1, "TOP GEAR 3000" | "PLANETS CHAMP TG3000") => Self::Dsp4,
+            (other, _) => other,
+        }
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Self::None => "aucun",
             Self::Dsp1 => "DSP-1",
+            Self::Dsp2 => "DSP-2",
+            Self::Dsp3 => "DSP-3",
+            Self::Dsp4 => "DSP-4",
         }
     }
 }
@@ -235,6 +257,9 @@ pub struct Cartridge {
     pub region: Region,
     /// Coprocesseur détecté par header (ou forcé par API explicite).
     pub coprocessor: Coprocessor,
+    /// Firmware du coprocesseur fourni par l'utilisateur (voir
+    /// [`crate::firmware`]), à attacher avant la création du `Bus`/`Snes`.
+    pub firmware: Option<Arc<NecFirmware>>,
 }
 
 impl Cartridge {
@@ -275,7 +300,7 @@ impl Cartridge {
             Mapping::LoRom if map_mode_slow == 0x22 => mapping = Mapping::ExLoRom,
             _ => {}
         }
-        let coprocessor = Coprocessor::from_header(rom_type, map_mode);
+        let coprocessor = Coprocessor::from_header(rom_type, map_mode).refine_by_title(&title);
 
         Ok(Self {
             rom: data,
@@ -294,6 +319,7 @@ impl Cartridge {
             checksum_valid,
             region,
             coprocessor,
+            firmware: None,
         })
     }
 
@@ -310,18 +336,18 @@ impl Cartridge {
         self
     }
 
-    /// Vrai si la cartouche utilise le DSP-1 HLE.
+    /// Vrai si la cartouche utilise un DSP-1.
     pub fn is_dsp1(&self) -> bool {
         self.coprocessor == Coprocessor::Dsp1
     }
 
-    /// Mapping DSP-1 spécifique (DR/SR), ou `None` sans DSP-1.
+    /// Mapping des ports DSP (DR/SR, commun aux DSP-1/2/3/4), ou `None`.
     ///
     /// La SRAM de bord (2/8/32 Ko selon le header) reste exposée par
     /// [`Self::sram_size`]/[`Self::sram_offset`] ; la DRAM interne du
     /// coprocesseur (256 mots) n'est pas mappée côté CPU.
     pub fn dsp1_mapping(&self) -> Option<Dsp1Mapping> {
-        if !self.is_dsp1() {
+        if self.coprocessor == Coprocessor::None {
             return None;
         }
         let board = match self.mapping {
@@ -781,6 +807,29 @@ mod tests {
         assert_eq!(plain.dsp1_port(0x20, 0x8000), Some(Dsp1Port::Data));
         let cleared = plain.with_coprocessor(Coprocessor::None);
         assert_eq!(cleared.dsp1_port(0x20, 0x8000), None);
+    }
+
+    #[test]
+    fn dsp_revisions_are_detected_by_title() {
+        for (title, expected) in [
+            ("DUNGEON MASTER", Coprocessor::Dsp2),
+            ("SD GUNDAM GX", Coprocessor::Dsp3),
+            ("TOP GEAR 3000", Coprocessor::Dsp4),
+            ("PLANETS CHAMP TG3000", Coprocessor::Dsp4),
+            ("AUTRE TITRE", Coprocessor::Dsp1),
+        ] {
+            let mut rom = dsp_lorom(0x10000, 0x03);
+            rom[0x7FC0..0x7FD5].fill(b' ');
+            rom[0x7FC0..0x7FC0 + title.len()].copy_from_slice(title.as_bytes());
+            let cart = Cartridge::from_bytes(rom).unwrap();
+            assert_eq!(cart.coprocessor, expected, "{title}");
+            assert_eq!(cart.dsp1_port(0x20, 0x8000), Some(Dsp1Port::Data));
+        }
+        // Le titre seul ne suffit pas sans type de ROM DSP.
+        assert_eq!(
+            Coprocessor::None.refine_by_title("DUNGEON MASTER"),
+            Coprocessor::None
+        );
     }
 
     #[test]

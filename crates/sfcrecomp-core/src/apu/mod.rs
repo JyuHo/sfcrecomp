@@ -310,6 +310,7 @@ fn ipl_mon_to_u8(state: IplMonState) -> u8 {
         IplMonState::TrBplAfterCmp => 23,
         IplMonState::TrCmpY2 => 24,
         IplMonState::TrBplAfterCmp2 => 25,
+        IplMonState::ReadyAA => 26,
     }
 }
 
@@ -341,6 +342,7 @@ fn ipl_mon_from_u8(v: u8) -> Result<IplMonState, String> {
         23 => IplMonState::TrBplAfterCmp,
         24 => IplMonState::TrCmpY2,
         25 => IplMonState::TrBplAfterCmp2,
+        26 => IplMonState::ReadyAA,
         other => return Err(format!("état invalide : IplMonState inconnu ({other})")),
     })
 }
@@ -383,6 +385,8 @@ enum IplMonState {
     TrBplAfterCmp,
     TrCmpY2,
     TrBplAfterCmp2,
+    /// Retour au moniteur par `$FFC9` : rejoue `$AA` sans initialisation.
+    ReadyAA,
 }
 
 pub struct Apu {
@@ -697,14 +701,20 @@ impl Apu {
     /// Exécute le SPC700 ou le moniteur IPL jusqu'à ce que `cycles` (horloge
     /// SPC 1 025 280 Hz, alignée sur MesenCE) atteigne `target`.
     pub fn run_until(&mut self, target: u64) {
-        if self.ipl_state != IplState::Running {
-            self.run_monitor_until(target);
-            if self.ipl_state != IplState::Running {
-                return;
-            }
-        }
         let mut guard = 0u32;
-        while !self.halted && guard < 100_000 {
+        while guard < 100_000 {
+            if self.ipl_state != IplState::Running {
+                self.run_monitor_until(target);
+                if self.ipl_state != IplState::Running {
+                    return;
+                }
+            }
+            if self.halted {
+                break;
+            }
+            if self.enter_monitor() {
+                continue;
+            }
             let opcode = self.read_opcode_peek();
             let instr = TABLE[opcode as usize];
             let base = instr.cycles as u64;
@@ -720,6 +730,24 @@ impl Apu {
             self.tick_timers(delta as u32);
             self.advance_dsp(delta as u32);
         }
+    }
+
+    /// Un programme SPC peut revenir au moniteur pour recharger du code : il
+    /// saute dans la zone IPL tant qu'elle est visible (`$F1` bit 7). Seuls
+    /// les points d'entrée documentés sont reconnus.
+    fn enter_monitor(&mut self) -> bool {
+        if self.pc < 0xFFC0 || self.control & 0x80 == 0 || self.flat_memory_for_test {
+            return false;
+        }
+        self.mon_state = match self.pc {
+            0xFFC0 => IplMonState::BootAA,
+            0xFFC9 => IplMonState::ReadyAA,
+            0xFFCF => IplMonState::WaitCmdCmp,
+            0xFFEF => IplMonState::CmdReadAddr,
+            _ => return false,
+        };
+        self.ipl_state = IplState::Monitor;
+        true
     }
 
     fn run_monitor_until(&mut self, target: u64) {
@@ -747,7 +775,7 @@ impl Apu {
     fn mon_base_cycles(&self) -> u64 {
         match self.mon_state {
             IplMonState::BootAA => 2401,
-            IplMonState::BootBB => 5,
+            IplMonState::BootBB | IplMonState::ReadyAA => 5,
             IplMonState::WaitCmdCmp => 4,
             IplMonState::WaitCmdBne => 2,
             IplMonState::CmdBra => 4,
@@ -779,6 +807,13 @@ impl Apu {
         let mut extra = 0u8;
         match self.mon_state {
             IplMonState::BootAA => {
+                // Initialisation : pile en $01EF, page zéro $01-$EF effacée.
+                self.sp = 0xEF;
+                self.aram[0x01..=0xEF].fill(0);
+                self.out_port[0] = 0xAA;
+                self.mon_state = IplMonState::BootBB;
+            }
+            IplMonState::ReadyAA => {
                 self.out_port[0] = 0xAA;
                 self.mon_state = IplMonState::BootBB;
             }
@@ -844,7 +879,9 @@ impl Apu {
             }
             IplMonState::CmdJmp => {
                 let addr = u16::from_le_bytes([self.aram[0], self.aram[1]]);
+                let sp = self.sp;
                 self.start_running(addr);
+                self.sp = sp;
             }
             IplMonState::TrWaitZero => {
                 let v = self.in_port[0];
@@ -1063,8 +1100,13 @@ impl Apu {
                 return self.read_io(addr as u8);
             }
             if addr >= 0xFFC0 && (self.control & 0x80) != 0 {
-                // ROM IPL non fournie : lecture neutre.
-                return 0x00;
+                // ROM IPL non fournie : seul le vecteur de reset est exposé
+                // ($FFC0), car des programmes sautent par `JMP [$FFFE+X]`.
+                return match addr {
+                    0xFFFE => 0xC0,
+                    0xFFFF => 0xFF,
+                    _ => 0x00,
+                };
             }
         }
         self.aram[addr as usize]
@@ -2170,6 +2212,32 @@ mod tests {
         assert!(apu.pc >= 0x0210 && apu.pc <= 0x0220, "pc = {:04x}", apu.pc);
         assert_eq!(apu.aram[0x200], 0x42);
         assert_eq!(apu.aram[0x201], 0x99);
+    }
+
+    #[test]
+    fn program_can_return_to_ipl_monitor() {
+        // Les deux retours rencontrés : `JMP !$FFC0` et `MOV X,#0` puis
+        // `JMP [!$FFFE+X]` (vecteur de reset de l'IPL).
+        for code in [&[0x5F, 0xC0, 0xFF][..], &[0xCD, 0x00, 0x1F, 0xFE, 0xFF]] {
+            let mut apu = Apu::new();
+            apu.start_running(0x0200);
+            apu.aram[0x0200..0x0200 + code.len()].copy_from_slice(code);
+            apu.aram[0x10] = 0x55;
+            apu.sp = 0x80;
+            apu.run_until(2_500);
+            assert!(!apu.is_running());
+            assert_eq!(apu.out_port[..2], [0xAA, 0xBB]);
+            assert_eq!((apu.aram[0x10], apu.sp), (0, 0xEF));
+        }
+
+        // IPL masquée ($F1 bit 7 = 0) : $FFC0 est de la RAM ordinaire.
+        let mut apu = Apu::new();
+        apu.start_running(0xFFC0);
+        apu.control = 0;
+        apu.aram[0xFFC0..0xFFC2].copy_from_slice(&[0x2F, 0xFE]); // BRA $
+        apu.run_until(5_000);
+        assert!(apu.is_running());
+        assert_eq!(apu.pc, 0xFFC0);
     }
 
     #[test]

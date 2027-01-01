@@ -1,9 +1,13 @@
 # DSP-1 HLE déterministe (M6-A1)
 
+> Ce moteur sert de **repli sans firmware** et reste partiel. Avec un firmware
+> fourni par l'utilisateur, la puce est émulée exactement : voir
+> [DSP-FIRMWARE.md](DSP-FIRMWARE.md).
+
 Ce document décrit le support **cœur uniquement** du coprocesseur DSP-1 dans
 `sfcrecomp` : détection cartouche, mapping mémoire, protocole hôte à deux
 registres, commandes mathématiques couvertes, limites et intégration aux save
-states (introduit au format v2, format courant : v3).
+states (introduit au format v2, format courant : v4).
 
 Aucun firmware, aucune ROM commerciale et aucune table de données propriétaire
 (par exemple `SinTable`/`DataRom` du uPD77C25) ne sont embarqués ni reproduits.
@@ -18,8 +22,8 @@ inventées.
 
 Le champ `rom_type` du header SNES (`$FFD6`, ou `$7FD6` en LoROM) désigne la
 famille DSP avec les valeurs `$03..=$05`. Ce header ne distingue pas DSP-1,
-DSP-1A, DSP-1B, DSP-2, DSP-3 ou DSP-4 : sans base de données externe, toute
-cartouche de cette famille est traitée comme un DSP-1. Les mappings acceptés
+DSP-1A, DSP-1B, DSP-2, DSP-3 ou DSP-4 : les DSP-2/3/4 sont reconnus par le
+titre interne, les autres cartouches sont traitées comme des DSP-1. Les mappings acceptés
 par détection automatique sont LoROM et HiROM classiques (`map_mode` `$20` ou
 `$21`, bit FastROM `$10` ignoré) :
 
@@ -28,7 +32,7 @@ let cart = Cartridge::from_bytes(bytes)?;
 assert_eq!(cart.coprocessor, Coprocessor::Dsp1); // si header $03..$05 + LoROM/HiROM
 ```
 
-`Coprocessor` vaut `None` ou `Dsp1`. Les cartouches sans en-tête DSP gardent
+`Coprocessor` vaut `None`, `Dsp1`, `Dsp2`, `Dsp3` ou `Dsp4`. Les cartouches sans en-tête DSP gardent
 exactement le comportement antérieur (aucun port n'est intercepté).
 
 ### Surcharge explicite

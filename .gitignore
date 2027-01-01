@@ -9,6 +9,7 @@
 *.srm
 *.ufo
 *.bin
+*.rom
 !tests/fixtures/**/*.bin
 
 # ROMs de test libres téléchargées localement (voir docs/TESTING.md)

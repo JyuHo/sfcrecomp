@@ -19,6 +19,7 @@
 //! APU/SPC700/S-DSP (ARAM, registres, timers, moniteur IPL, voix, écho,
 //! échantillons en attente), état protocole du DSP-1 HLE (version 2) et, en
 //! version 3, open bus internes PPU1/PPU2 (`$213E`/`$213F`/`$213B`/`$213C-D`).
+//! La version 4 ajoute le moteur du coprocesseur (HLE ou µPD77C25).
 //!
 //! Le backend recompilé (`Snes::recompiled`) n'est pas sérialisé : après
 //! restauration, il reste rattaché à la machine et continue de s'exécuter sur
@@ -37,7 +38,10 @@ use crate::system::Snes;
 /// Magie d'en-tête d'un save state.
 pub const STATE_MAGIC: &[u8; 8] = b"SFCSTATE";
 /// Version courante du format de save state.
-pub const STATE_VERSION: u16 = 3;
+pub const STATE_VERSION: u16 = 4;
+/// Plus ancienne version relue : le payload v3 est identique à v4, sauf pour
+/// les cartouches à coprocesseur, dont les états v3 sont refusés.
+pub const STATE_VERSION_MIN: u16 = 3;
 /// Taille de l'en-tête binaire.
 pub const STATE_HEADER_LEN: usize = 8 + 2 + 4 + 8;
 
@@ -63,6 +67,9 @@ pub(crate) fn coprocessor_to_u8(coprocessor: Coprocessor) -> u8 {
     match coprocessor {
         Coprocessor::None => 0,
         Coprocessor::Dsp1 => 1,
+        Coprocessor::Dsp2 => 2,
+        Coprocessor::Dsp3 => 3,
+        Coprocessor::Dsp4 => 4,
     }
 }
 
@@ -71,6 +78,9 @@ pub(crate) fn coprocessor_from_u8(v: u8) -> Result<Coprocessor, String> {
     match v {
         0 => Ok(Coprocessor::None),
         1 => Ok(Coprocessor::Dsp1),
+        2 => Ok(Coprocessor::Dsp2),
+        3 => Ok(Coprocessor::Dsp3),
+        4 => Ok(Coprocessor::Dsp4),
         other => Err(format!("état invalide : coprocesseur inconnu ({other})")),
     }
 }
@@ -396,7 +406,12 @@ impl Snes {
     /// de modifier la machine : en cas d'erreur, l'état courant est inchangé
     /// et le backend recompilé reste attaché.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
-        let payload = decode_envelope(data)?;
+        let (version, payload) = decode_envelope(data)?;
+        if version < 4 && self.bus.cart.coprocessor != Coprocessor::None {
+            return Err(format!(
+                "version d'état non supportée : {version} pour une cartouche à coprocesseur (attendu {STATE_VERSION})"
+            ));
+        }
         let mut r = StateReader::new(payload);
         let region = region_from_u8(r.u8()?)?;
         if region != self.region {
@@ -423,8 +438,9 @@ impl Snes {
     }
 }
 
-/// Valide l'en-tête (magie, version, taille, checksum) et retourne le payload.
-fn decode_envelope(data: &[u8]) -> Result<&[u8], String> {
+/// Valide l'en-tête (magie, version, taille, checksum) et retourne la version
+/// et le payload.
+fn decode_envelope(data: &[u8]) -> Result<(u16, &[u8]), String> {
     if data.len() < STATE_HEADER_LEN {
         return Err(format!(
             "état tronqué : en-tête incomplet ({} octets < {STATE_HEADER_LEN})",
@@ -435,7 +451,7 @@ fn decode_envelope(data: &[u8]) -> Result<&[u8], String> {
         return Err("format d'état invalide : magie inattendue".to_string());
     }
     let version = u16::from_le_bytes([data[8], data[9]]);
-    if version != STATE_VERSION {
+    if !(STATE_VERSION_MIN..=STATE_VERSION).contains(&version) {
         return Err(format!(
             "version d'état non supportée : {version} (attendu {STATE_VERSION})"
         ));
@@ -457,7 +473,7 @@ fn decode_envelope(data: &[u8]) -> Result<&[u8], String> {
             "checksum d'état invalide (attendu {expected_checksum:016x}, obtenu {actual_checksum:016x})"
         ));
     }
-    Ok(payload)
+    Ok((version, payload))
 }
 
 #[cfg(test)]
@@ -1120,13 +1136,17 @@ mod tests {
     }
 
     #[test]
-    fn state_version_3_rejects_v2_and_roundtrips_dsp1_protocol() {
-        assert_eq!(STATE_VERSION, 3);
+    fn state_version_4_reads_v3_rejects_v2_and_roundtrips_dsp1_protocol() {
+        assert_eq!(STATE_VERSION, 4);
         let mut base = Snes::new(rich_lorom(), None);
         base.reset();
         let base_state = base.save_state().unwrap();
-        assert_eq!(u16::from_le_bytes([base_state[8], base_state[9]]), 3);
-        for old_version in [1u16, 2] {
+        assert_eq!(u16::from_le_bytes([base_state[8], base_state[9]]), 4);
+        // Sans coprocesseur, le payload v3 est identique : il reste lisible.
+        let mut v3 = base_state.clone();
+        v3[8..10].copy_from_slice(&3u16.to_le_bytes());
+        base.load_state(&v3).unwrap();
+        for old_version in [1u16, 2, 5] {
             let mut old = base_state.clone();
             old[8..10].copy_from_slice(&old_version.to_le_bytes());
             let err = base.load_state(&old).unwrap_err();
@@ -1149,6 +1169,9 @@ mod tests {
 
         let mut b = Snes::new(dsp1_state_cart(), None);
         b.reset();
+        let mut v3 = saved.clone();
+        v3[8..10].copy_from_slice(&3u16.to_le_bytes());
+        assert!(b.load_state(&v3).unwrap_err().contains("coprocesseur"));
         b.load_state(&saved).unwrap();
         assert_eq!(b.save_state().unwrap(), saved, "save->load->save canonique");
         assert_eq!(
@@ -1184,6 +1207,52 @@ mod tests {
         let err = plain.load_state(&saved).unwrap_err();
         assert!(err.contains("coprocesseur"), "{err}");
         assert_eq!(plain.save_state().unwrap(), before);
+    }
+
+    #[test]
+    fn state_roundtrips_nec_dsp_and_refuses_engine_mismatch() {
+        let machine = |firmware: bool| {
+            let mut cart = dsp1_state_cart();
+            if firmware {
+                cart.firmware = Some(crate::necdsp::test_firmware());
+            }
+            let mut snes = Snes::new(cart, None);
+            snes.reset();
+            snes
+        };
+        let mut a = machine(true);
+        assert!(a.bus.necdsp.is_some() && a.bus.dsp1.is_none());
+        // Transaction coupée au milieu du second mot : $4000 * $4000.
+        for byte in [0x00, 0x40, 0x00] {
+            for _ in 0..16 {
+                a.step();
+            }
+            assert_eq!(a.bus.cpu_read(0x20_C000) & 0x80, 0x80);
+            a.bus.cpu_write(0x20_8000, byte);
+        }
+        let saved = a.save_state().unwrap();
+        let mut b = machine(true);
+        b.load_state(&saved).unwrap();
+        assert_eq!(b.save_state().unwrap(), saved);
+        for machine in [&mut a, &mut b] {
+            machine.bus.cpu_write(0x20_8000, 0x40);
+            for _ in 0..16 {
+                machine.step();
+            }
+            let out = [
+                machine.bus.cpu_read(0x20_8000),
+                machine.bus.cpu_read(0x20_8000),
+            ];
+            assert_eq!(out, [0x00, 0x20]);
+        }
+        assert_eq!(a.save_state().unwrap(), b.save_state().unwrap());
+
+        // Un état µPD77C25 exige le firmware, et inversement.
+        let mut hle = machine(false);
+        let hle_state = hle.save_state().unwrap();
+        assert!(hle.load_state(&saved).unwrap_err().contains("firmware"));
+        assert_eq!(hle.save_state().unwrap(), hle_state);
+        assert!(a.load_state(&hle_state).unwrap_err().contains("firmware"));
     }
 
     #[test]

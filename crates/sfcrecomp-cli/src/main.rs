@@ -1032,10 +1032,24 @@ struct PatchInfo {
     format: PatchFormat,
 }
 
+/// [`load_cartridge`] puis attache le firmware de coprocesseur de
+/// l'utilisateur, s'il y en a un.
+fn load_cartridge_with_patch(
+    rom: &std::path::Path,
+    patch: Option<&std::path::Path>,
+    no_patch: bool,
+) -> Result<(Cartridge, Option<PatchInfo>), String> {
+    let (mut cart, patch_info) = load_cartridge(rom, patch, no_patch)?;
+    if let Some(message) = sfcrecomp_core::firmware::attach_and_describe(&mut cart) {
+        eprintln!("sfcrecomp: {message}");
+    }
+    Ok((cart, patch_info))
+}
+
 /// Charge une ROM et applique un patch IPS/BPS explicite ou découvert
 /// (`<rom>.bps` puis `<rom>.ips`). Le patch est appliqué au ROM headerless,
 /// avant `Cartridge` (donc avant `recompile` et la vérification de manifeste).
-fn load_cartridge_with_patch(
+fn load_cartridge(
     rom: &std::path::Path,
     patch: Option<&std::path::Path>,
     no_patch: bool,
