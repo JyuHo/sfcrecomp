@@ -152,9 +152,15 @@ Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
 - **crt-royal** : validé localement avec le dépôt externe du shader (12 passes
   + 6 LUT PNG, alias, `PassPrev6`/`PassPrev5`/`PassPrev3`, `#pragma`),
   rendu F-Zero titre et motif de test dans `/tmp` hors dépôt. Les shaders
-  tiers (crt-royal est GPL) ne sont **pas embarqués** dans le dépôt : placer
-  le dossier du shader quelque part (ex. `~/.config/sfcrecomp/shaders/`) et
-  pointer `--shader`/`settings.conf` dessus.
+  tiers (crt-royal est GPL) ne sont **pas embarqués** dans le dépôt : copier
+  le dossier complet (le `.glslp` référence `../blurs/`), par exemple
+  ```sh
+  mkdir -p ~/.config/sfcrecomp/shaders
+  cp -r /chemin/vers/royal_repo ~/.config/sfcrecomp/shaders/royal
+  ```
+  puis choisir `royal/crt/crt-royale` dans l'overlay F1 (Vidéo → `Shader
+  GLSL`) ou la page Réglages, ou pointer `--shader`/`SFCRECOMP_SHADER` sur
+  le `.glslp`.
 - **Limites** : `mipmap_inputN` des passes ignoré (pas de mipmaps générées
   sur les FBO), pas de buffers de feedback (`feedbackN`/`PassFeedback`), pas
   de shaders Slang (`.slangp`), GLSL réécrit en 330 core (certains shaders

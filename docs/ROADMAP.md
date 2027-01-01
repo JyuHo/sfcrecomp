@@ -408,9 +408,11 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > + intégration CLI/frontend : `--save-state`/`--load-state`, slots `1-5`
 > `F5`/`F9`, rewind `F4` (tampon circulaire réglable), pause/avance frame
 > `F8`/`F7`, toasts et overlay Raccourcis ; tests cœur (rejeu déterministe
-> hashes+audio), CLI (`state_cli`) et smoke fenêtré. Restent : replay
-> déterministe outillé, viewers debug, cheats, quirks, performance,
-> packaging/GPU, validation recompiled+save state en CLI/frontend.
+> hashes+audio), CLI (`state_cli`) et smoke fenêtré. Scripts d'entrées
+> outillés (`run --headless --input/--input-file`, commentaires `#`),
+> validation locale recompiled+save state sur *Aladdin* (reprise 4:3 → wide
+> 100/100 hashes identiques). Restent : replay déterministe enregistré en
+> GUI, viewers debug, cheats, quirks, performance, packaging/GPU.
 
 - Save states, rewind, frame advance, replay déterministe.
 - Debug : viewers VRAM/OAM/CGRAM, désassemblage autour du PC, breakpoints

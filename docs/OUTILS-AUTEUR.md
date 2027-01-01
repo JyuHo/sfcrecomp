@@ -127,7 +127,9 @@ avec celles du scroll. Options : `--frames N`, `--input "boutons:frames ..."`
 (boutons `b` `y` `select` `start` `up` `down` `left` `right` `a` `x` `l` `r`
 combinés par `+`, `none` ; les dernières entrées sont maintenues jusqu'à la fin),
 `--sym fichier.sym` pour annoter les adresses WRAM (`7E:xxxx`/`7F:xxxx`),
-`--top K`, `--patch`/`--no-patch`, `--recompiled DIR`.
+`--top K`, `--patch`/`--no-patch`, `--recompiled DIR` ; `--input-file FICHIER`
+remplace `--input` en lisant le script depuis un fichier (commentaires `#` et
+retours à la ligne acceptés).
 
 Sortie : nombre de changements de scroll H/V, puis tableau classé
 (`Taille` 8/16 bits, `WRAM $7E:xxxx`/`$7F:xxxx`, axe `H`/`V`, `Matchs`,
