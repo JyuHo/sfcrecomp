@@ -88,6 +88,41 @@ Scroll/Across/Down/Index/ByColumn`, `ActorsInView`, `OamBuildBegin`,
 `CameraStopUpDown`. Les 600 premières trames de démarrage produisent des
 hashes identiques entre interpréteur et build recompilé.
 
+## Couverture 2D validée sur profil local (hors dépôt)
+
+Le profil pilote M5-C4 (*Aladdin* US local, scène 2481..2580) a été
+recompilé avec `83bec4d` : **5121 blocs, 17448 instructions**, et toutes
+les routines 2D visées sont bien des leaders de blocs ancrables :
+`PlacementsStart/Scroll/Across/Down`, `ActorsInView`, `OamBuildBegin`,
+`OamDrawActors`/`OamDrawActor`/`OamDrawList`, `ScrollUpdate`,
+`CameraStopAcross/UpDown`, `ParallaxUpdate`, `Layers*` et `Layer*`
+(`LayerQueueColumn`, `LayerDrawColumn`, `LayerStepAcross/UpDown`). Le
+profil local ajoute deux hooks X (`range_wide` sur `ActorInRange`,
+`view_box_wide` sur `ActorsInView`) ; l'inventaire exact des ancres, les
+mesures 4:3/wide et les limites restantes sont dans
+[PROFIL-2D-PILOTE.md](PROFIL-2D-PILOTE.md) §5.1. Aucun changement de
+codegen n'a été nécessaire dans cette tranche ; le plan de suite pour le
+streaming hors fenêtre est dans [C5-SHADOW-TILEMAP.md](C5-SHADOW-TILEMAP.md).
+
+Limites de découverte restantes observées sur ce profil :
+
+- Le scan des tables `JSR/JMP (abs,X)` est borné à **64 entrées** et
+  `MAX_DELTA = 0x1000`. Les tables de waits `83:8F4F`/`83:904F` font 128
+  mots et certains handlers sont plus loin dans la banque : une partie des
+  waits de kinds et leurs culs-de-sac (`ActorEndIfLeftBehind` 83:9738,
+  `ActorEndIfAhead` 83:9749, `ActorEndFarWithChildren` 83:C4AB,
+  `ActorInRangeX/Y` 83:9692/A8) ne sont pas compilés et retombent sur
+  l'interpréteur, avec leurs seuils natifs. Une découverte dédiée devrait
+  valider les opcodes cibles et rester plafonnée avant d'élargir ces
+  bornes.
+- Les tables indexées restent supposées proches et dans la même banque ;
+  les sauts calculés et les constantes propres aux kinds ne sont pas
+  résolus.
+- Le hook `view_box_wide` élargit les 5 boîtes X de `ActorsInView` de la
+  marge wide (`extra=48` pour W48 : `[-32..+288]` → `[-80..+336]`) ; il ne
+  change pas les tests Y, ni les listes OAM de 32 entrées, ni le budget de
+  128 sprites.
+
 ## Limites
 
 - L'heuristique inline est volontairement étroite (`TSC ; TCD` dans les 12

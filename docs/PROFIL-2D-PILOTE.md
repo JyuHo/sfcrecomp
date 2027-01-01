@@ -1,14 +1,18 @@
 # Profil pilote 2D : BG 64 tuiles (M5-C4, Disney's *Aladdin*)
 
 *Première scène 2D étendue en 16:9 sur BG 64 tuiles, profil local hors
-dépôt — 2026-12-31.*
+dépôt — 2026-12-31 ; couverture codegen 2D et hook `view_box_wide` —
+2027-01-01.*
 
-Ce document livre la partie **M5-C4** réalisable sans évolution hors
-périmètre : une scène 2D à tilemap 64 tuiles prouvée sans rebouclage, sa
-recette `.bso` + profil d'overrides local (lié au hash de la ROM locale),
-les contrôles 4:3 / centre 256×224 / kill-switches / portes, et les limites
-précises (streaming de tilemap → C5, routines non compilées, ordre CLI
-`--load-state`/`--widescreen`, absence de `--input` dans `run`).
+Ce document livre **M5-C4** : une scène 2D à tilemap 64 tuiles prouvée sans
+rebouclage, sa recette `.bso` + profil d'overrides local (lié au hash de la
+ROM locale), les contrôles 4:3 / centre 256×224 / kill-switches / portes,
+et les limites précises. La mise à jour 2027-01-01 exploite le codegen
+étendu `83bec4d` (5121 blocs, 17448 instructions) : les routines 2D clés
+sont compilées et ancrables, le profil local ajoute `view_box_wide` (les
+16 px extrêmes `-48..+304` sont couverts), et les limites restantes
+concernent le streaming hors fenêtre (C5) et quelques culs-de-sac non
+compilés (§5).
 
 Aucune ROM, aucun patch, aucun hash de ROM ni profil commercial n'est
 versionné dans le dépôt : le profil et le `.bso` définitifs vivent hors
@@ -71,29 +75,34 @@ w1s0W48b3B3c0C0i1I128S0o0p0m0
 | `W` | `48` | 352×224 (16:9, référence SnesLab/bsnes-hd). |
 | `b/B` | `3` (AutoHor) | BG1/BG2 64 tuiles : extension seulement si `hofs ≠ 0`. À caméra 0/titre (`hofs=0`), les deux couches restent en 4:3 dans les marges (fail-closed). Contrôle : `b2` (AutoHorVer) étend la marge droite à caméra 0 (`vofs=256`) sur 10 368 px ; `b3` donne le backdrop. |
 | `c/C` | `0` (Off) | BG3 (HUD 32×32) et BG4 jamais étendus en marge ; le centre garde le HUD natif. Contrôle : `c2` donne les mêmes 100 frames ; `c20` (Disable) retire le HUD du centre (90 586 px de différence sur 100 frames) → interdit. |
-| `s` | `0` (safe) | `s1`/`s2` laissent le centre 256×224 identique (0 diff) mais changent quelques pixels de marge (54 px pour `s1`, 285 px pour `s2` sur 100 frames, sprites entièrement en marge) ; `s0` reste retenu tant que l'émetteur OAM n'est pas hooké (voir limites). |
+| `s` | `0` (safe) | Défaut M5-C4 conservé. Variante locale `s1` (unsafe) revalidée après `83bec4d` (émetteur OAM compilé, X 9 bits + anneau PPU) : centre 256×224 identique (0 diff), 54 px de marge en plus sur 3/100 frames (bbox `x=305..309, y=163..174`, uniquement marge droite, aucun pixel centre) ; voir §4.1. `s2` (clip) coupe les sprites aux bornes natives (285 px de différence de marge). |
 | `i` | `1` (Outside) | Fenêtres inactives dans la scène (`WH/TMW/TSW=0`) : `i0`, `i3`, `S2` donnent exactement les mêmes 100 frames ; `S0` conservé pour le centre natif. |
 | `I` | `128` | Repli fenêtres par défaut. |
 | `S/o/p/m` | `0/0/0/0` | Pas de stretch fenêtre, pas d'overscan/PAR imposés, pas de marqueur de debug. |
 
-**Contrôle 4:3** : sans `--widescreen` (ou `WIDE=0` dans le harnais local),
-le `.bso` est totalement inerte : 100/100 hashes identiques au run sans
-`.bso`. En mode `w1`, le centre 256×224 n'est jamais modifié par le `.bso`.
+La variante `s1` est une option locale validée (même géométrie, même
+centre) ; `s0` reste le défaut pour ne pas changer la référence C4 déjà
+publiée. **Contrôle 4:3** : sans `--widescreen` (ou `WIDE=0` dans le
+harnais local), le `.bso` est totalement inerte : 100/100 hashes identiques
+au run sans `.bso`. En mode `w1`, le centre 256×224 n'est jamais modifié par
+le `.bso`.
 
 ## 3. Profil JSON local (hors dépôt)
 
 Fichier : `~/Projets/sfcrecomp-local/aladdin-2d-pilote.overrides.json`
-(non versionné ; il contient le hash de la ROM locale et l'ancre exacte du
-C généré). Structure et rôle :
+(non versionné ; il contient le hash de la ROM locale et les ancres exactes
+du C généré). Structure et rôle :
 
 - **Vérifications** : `format_version=1`, `codegen_version=1`, `abi_version=3`,
   `id="aladdin-2d-pilote-local"`, `rom.fnv1a64` (hash local), `rom.len`,
   `rom.sha256` (le tout refusé si la ROM ne correspond pas).
-- **Fonctionnalité** : `features: ["range_wide"]`.
-- **Porte de scène fail-closed** (`gates`, évaluée une fois par frame côté
+- **Fonctionnalités** : `features: ["range_wide", "view_box_wide"]`, chacune
+  avec son kill-switch (`SFCRECOMP_WS_RANGE_WIDE=0`,
+  `SFCRECOMP_WS_VIEW_BOX_WIDE=0`).
+- **Portes de scène fail-closed** (`gates`, évaluée une fois par frame côté
   runtime Rust, avant le pas compilé ; le nom réel du variant est
   **`bg_mode`** ; l'alias historique `bgmode` reste accepté à la lecture —
-  voir §5) :
+  voir §5). Les deux fonctionnalités ont la même porte :
 
   | Condition | Valeur | Raison |
   |---|---|---|
@@ -105,7 +114,7 @@ C généré). Structure et rôle :
   caméra de la frame). Le gate est fermé au titre/menus (`$19E5=0`) et dès
   que la caméra sort de la fenêtre prouvée.
 
-- **Helper C** (inséré dans `sfc_overrides.h`) :
+- **Helpers C** (insérés dans `sfc_overrides.h`) :
   - `sfc_al_range_span(x)` : table locale des 13 boîtes de portée 8 octets
     de `ActorInRange` (table ROM `80:CE73`, 13 × 8 octets, champs
     little-endian `(x_off, x_span, y_off, y_span)` ; seuls les `x_span` sont
@@ -116,24 +125,42 @@ C généré). Structure et rôle :
     `ActorInRange` (axe X), remplace le carry par
     `(uint16_t)(cpu->a + extra) >= (uint16_t)(span + 2*extra)` : la boîte
     est élargie symétriquement de `marge` de chaque côté en X uniquement
-    (la boîte Y reste native). Aucun accès bus/WRAM dans le hook : pas de
-    lecture `rt->read8`, aucun cycle PPU/bus consommé, calcul sur
-    registres/drapeaux CPU uniquement.
+    (la boîte Y reste native).
+  - `sfc_al_view_span(x)` / `sfc_al_widen_view_x(cpu)` : même schéma pour
+    les 5 boîtes X de `view_box` dans `ActorsInView` (table ROM `80:BA02`,
+    index `actor_12`, spans natifs `0x140, 0x1C0, 0x200, 0x180, 0x120`).
+    Après le `CMP AbsX` de l'axe X, le carry devient
+    `(uint16_t)(cpu->a + extra) >= (uint16_t)(span + 2*extra)`. Pour W48
+    (`extra=48`), la boîte native `[-32..+288]` devient `[-80..+336]` autour
+    de la vue : les 16 px extrêmes visibles `[-48..+304]` sont couverts en
+    conservant 32 px de marge de culling. `extra == 0` retourne sans toucher
+    aux drapeaux (4:3 strict bit-identique).
+  - Aucun de ces hooks ne lit/écrit le bus ou la WRAM : calcul sur
+    registres/drapeaux CPU uniquement, aucun cycle PPU/bus consommé.
 
-- **Règle** (`insert_after`) :
-  - fichier `bank_83_0.c` ;
-  - ancre unique (bloc **mode 0**, celui exécuté par le jeu ; le bloc mode 1
-    a une ligne `sfc_finish_instr(cpu);` intercalée qui rend l'ancre
-    ambiguë) :
+- **Règles** (`insert_after`) :
+  1. `range-x-extension` (`range_wide`) : fichier `bank_83_0.c`, ancre
+     unique bloc **mode 0** :
 
-    ```c
-        /* 839638: dd Cmp AbsX */
-        sfc_exec_readop(cpu, rt, SFC_OP_CMP, SFC_MODE_ABSX);
-        if (*rt->nmi_pending != 0u || *rt->irq_pending != 0u) { if (rt->boundary(rt->ctx, cpu)) return; }
-    ```
+     ```c
+         /* 839638: dd Cmp AbsX */
+         sfc_exec_readop(cpu, rt, SFC_OP_CMP, SFC_MODE_ABSX);
+         if (*rt->nmi_pending != 0u || *rt->irq_pending != 0u) { if (rt->boundary(rt->ctx, cpu)) return; }
+     ```
 
-  - code inséré : `sfc_al_widen_range_x(cpu);` (encadré par
-    `SFC_OVERRIDE_BEGIN/END`).
+     code inséré : `sfc_al_widen_range_x(cpu);`.
+  2. `view-box-x-extension` (`view_box_wide`) : fichier `bank_81_1.c`, bloc
+     `sfc_blk_81_91ce_6`, ancre unique sur l'axe X de `ActorsInView` :
+
+     ```c
+         /* 8191de: dd Cmp AbsX */
+         sfc_exec_readop(cpu, rt, SFC_OP_CMP, SFC_MODE_ABSX);
+         if (*rt->nmi_pending != 0u || *rt->irq_pending != 0u) { if (rt->boundary(rt->ctx, cpu)) return; }
+     ```
+
+     code inséré : `sfc_al_widen_view_x(cpu);`.
+  Les blocs insérés sont encadrés par `SFC_OVERRIDE_BEGIN/END` et testent
+  le bit de fonctionnalité (`sfc_override_feature`).
 - **Compilation du profil** :
 
   ```sh
@@ -141,12 +168,14 @@ C généré). Structure et rôle :
   PROFILE="$HOME/Projets/sfcrecomp-local/aladdin-2d-pilote.overrides.json"
   ~/Projets/sfcrecomp/target/release/sfcrecomp recompile \
     --overrides "$PROFILE" --no-patch "$ROM" \
-    -o /tmp/opencode/build/aladdin_profile
+    -o /tmp/opencode/build/aladdin_c4_final
   ```
 
-  Attendu : `Overrides : profil aladdin-2d-pilote-local (1 règle(s), 1
-  fonctionnalité(s))`, bloc `SFC_OVERRIDE_BEGIN:...:range-x-extension`
-  présent dans `bank_83_0.c`, bibliothèque `libsfc_game.so` compilée.
+  Attendu : `Overrides : profil aladdin-2d-pilote-local (2 règle(s), 2
+  fonctionnalité(s))`, marqueurs
+  `SFC_OVERRIDE_BEGIN:...:range-x-extension` dans `bank_83_0.c` et
+  `...:view-box-x-extension` dans `bank_81_1.c`, 5121 blocs / 17448
+  instructions, bibliothèque `libsfc_game.so` compilée.
 
 ## 4. Validation
 
@@ -180,6 +209,30 @@ pixel via tableaux RGB et `tools/frame-diff.py` pour les contrôles 4:3) :
 | Effet réel du hook `range_wide` | variante locale **sans porte** sur 700 frames wide : 9 frames et 367 octets WRAM diffèrent entre feature active et `SFCRECOMP_WS_RANGE_WIDE=0` (première divergence à la frame 3060, index 579 du rejeu depuis la frame 2480) ; avec la **vraie porte**, 700/700 hashes et 0 octet WRAM de différence (la porte coupe bien hors fenêtre) |
 | `cargo test` cœur | test ajouté `wide_policy_64_tile_margins_fail_closed_outside_scroll_window` vert (bornes 64 tuiles, backdrop hors fenêtre, pas de wrap) |
 
+### 4.1 Revalidation après codegen `83bec4d` et hook `view_box_wide` (2027-01-01)
+
+Recompilation locale avec le profil ci-dessus (binaire release) :
+**5121 blocs, 17448 instructions**, 2 règles / 2 fonctionnalités appliquées,
+`libsfc_game.so` compilée. Mesures sur la même scène (état frame 2480,
+100 frames 2481..2580, harnais local et `probe` hors dépôt ; diff RGB24
+octet par octet) :
+
+| Contrôle | Résultat |
+|---|---|
+| 4:3 recompilé + profil vs interpréteur 4:3 | **0 octet différent sur 100/100 frames** (100/100 hashes identiques) |
+| 4:3 recompilé + profil avec `SFCRECOMP_WS=0`, `SFCRECOMP_OVERRIDES=0`, `SFCRECOMP_WS_MARGIN=0`, `SFCRECOMP_WS_VIEW_BOX_WIDE=0` | **100/100 hashes identiques** à la référence |
+| Centre 256×224 wide (`cols 48..303`) vs 4:3 (`lignes 7..230`) | **0 pixel différent sur 100/100 frames**, pour le profil final en `s0` et en `s1` (diff max canal 0) |
+| Wide recompilé + profil vs interpréteur wide, `s0` | **0 octet différent sur 100/100 frames** (100/100 hashes) ; déterminisme : 2 runs identiques |
+| Wide `s1` (variante BSO locale) recompilé + profil vs interpréteur `s1` | **0 octet différent sur 100/100 frames** ; `s1` vs `s0` : 3/100 frames, 54 pixels, bbox `(305,163)-(309,174)`, **0 pixel dans le centre**, uniquement marge droite |
+| Marges / rebouclage (profil final, `s0` et `s1`) | 100/100 marges non vides et non uniformes ; scroll `$19E5` 49..184 dans `[48,207]` ; bornes carte PPU `wide_column_in_map` respectées (0 rebouclage) |
+| Kill-switches wide (`SFCRECOMP_WS_VIEW_BOX_WIDE=0`, `SFCRECOMP_WS_RANGE_WIDE=0`, cumulés, `SFCRECOMP_WS=0`) | **100/100 hashes identiques** à la référence wide dans la scène (`view_box_wide` change bien un carry pour un acteur hors écran, mais aucun rendu/état final n'en dépend dans ces 100 frames) |
+| Portes de scène (profil diagnostic local avec marqueurs WRAM `$7E:FFFD/$7E:FFFE`) | marqueurs `range=0x52`, `view=0x56` écrits dans la scène ouverte (`$19E5=184`) ; **absents** hors fenêtre (`$19E5=378`) ; `SFCRECOMP_WS_RANGE_WIDE=0` n'éteint que le marqueur range, `SFCRECOMP_WS_VIEW_BOX_WIDE=0` n'éteint que view, `SFCRECOMP_WS=0` éteint les deux |
+| Effet réel de `view_box_wide` (diagnostic sans porte) | le helper observe dans la scène un changement de carry (boîte `x=0`, `A=0xFFE7` : natif hors boîte, élargi dans la boîte) ; 100 frames sans changement de hash/WRAM final (acteur hors écran) ; sur 700 frames hors porte, 1 octet WRAM (`$014C`, liveness d'acteur) diffère sans changement de hash frame |
+| Prototype `spawn_window_wide` (4 ancres `PlacementsAcross/Down`, élargissement ±48 de la fenêtre de placement) | testé hors profil sur 100 frames scène et 700 frames : 0 diff hash/WRAM vs profil sans spawn ; **non retenu** (fenêtre native 384 px couvre W48 ; ancres disponibles pour W>48/C5) |
+
+Les lignes du tableau §4 restent valides ; les contrôles `s1`/`s2` anciens
+sont précisés par la variante `s1` ci-dessus.
+
 ## 5. Limites, blocages et points ouverts
 
 1. **Tilemap streamée en anneau (C5)** : *Aladdin* remplit ses cartes 64×32
@@ -197,24 +250,15 @@ pixel via tableaux RGB et `tools/frame-diff.py` pour les contrôles 4:3) :
    backdrop hors fenêtre. Pour un vrai retour 4:3 par scène il faut soit
    couper `--widescreen`/choisir un autre `.bso`, soit ajouter une porte
    PPU/UI (hors périmètre). Le centre 256×224 reste natif dans tous les cas.
-3. **Couverture codegen insuffisante pour les hooks OAM/spawn/in-view** :
-   dans le projet généré, `ActorInRange` (83:962C) et les fonctions
-   d'acteurs/collision sont compilées, mais les routines clés pour un
-   profil 2D complet ne le sont pas : `PlacementsScroll/Across/Down`
-   (82:A79C/A83E/A89D), `ActorsInView` (81:9198), `OamBuildBegin`,
-   `OamDrawActors`, `OamDrawActor` (81:9230/9258/9309), `ScrollUpdate`
-   (81:C5A4), `CameraStop*` (81:CA84/…), `ParallaxUpdate` (81:C772),
-   routines `Layer*` (81:C0xx–C4xx). Conséquence : pas de hook culling
-   `view_box` (`-32..+288` natif vs `-48..+304` wide, soit 16 px extrêmes
-   par côté non couverts), pas de hook `range_box` X/Y alternate, pas de
-   hook OAM ; `s0` (safe) et le rayonnement existant sont conservés.
-   **Correctif minimal proposé côté recomp** (hors périmètre C4) : ajouter
-   au `discover` de `codegen.rs` les cibles des tables de saut indirect
-   `JMP (abs,X)`/`JSL` (tables de kinds/écrans), ou accepter des ancres par
-   adresse PC routées vers l'interpréteur pour les blocs non compilés.
-   Note : la fenêtre de placement d'origine (`caméra-64 .. caméra+320`)
-   couvre déjà la vue W48 (`caméra-48 .. caméra+304`) ; un hook de spawn
-   n'est donc pas nécessaire pour W48, seulement pour W plus large / C5.
+3. **Couverture codegen 2D (résolue pour les routines clés, limites en §5.1)** :
+   le codegen `83bec4d` compile désormais `PlacementsStart/Scroll/Across/Down`,
+   `ActorsInView`, `OamBuildBegin/DrawActors/DrawList/DrawActor`,
+   `ScrollUpdate`, `CameraStopAcross/UpDown`, `ParallaxUpdate` et
+   `Layers*/Layer*` ; `ActorInRange` reste compilé et ancré. Le profil local
+   ajoute le hook `view_box_wide` (culling X de `ActorsInView`) ; le hook
+   `range_wide` existant est conservé. Les ancres disponibles et les limites
+   restantes (routines de kind/wait hors tables bornées, listes OAM 32
+   entrées, streaming hors fenêtre → C5) sont détaillées en §5.1.
 4. **Sélection de scène / entrées dans le CLI (corrigé)** :
    - `sfcrecomp run --headless --input "boutons:frames ..."` (même parseur
      que `scan-camera`) applique le masque à `bus.joypad1` frame par frame ;
@@ -256,6 +300,50 @@ pixel via tableaux RGB et `tools/frame-diff.py` pour les contrôles 4:3) :
    centre/4:3 et cohérence visuelle des marges uniquement) ; aucune donnée
    commerciale (hash, ROM, patch, JSON final) n'est dans le dépôt.
 
+### 5.1 Inventaire des routines/ancres 2D générées et limites restantes
+
+Toutes les routines ci-dessous sont des leaders de blocs du projet final
+(codegen `83bec4d` + profil local), donc ancrables par override :
+
+| Routine | Entrée | Fichier / bloc | Ancre / usage |
+|---|---|---|---|
+| `PlacementsStart` / `PlacementsScroll` | 82:A72C / 82:A79C | `bank_82_0.c` (`82a72c`, `82a79c`) | compilées ; fenêtre native `caméra-64..+320` couvre W48 |
+| `PlacementsAcross` / `PlacementsDown` | 82:A83E / 82:A89D | `bank_82_0.c` (`82a83e`, `82a89d`, boucles `82a84c/86f`, `82a8a3/8c8`) | ancres fenêtre `82a876`/`82a87d` et `82a8cf`/`82a8d6` (ADC `#$40` / CMP `#$180`) disponibles ; non hookées dans le profil final (proto `spawn_window_wide` testé sans effet) |
+| `ActorsInView` | 81:9198 | `bank_81_1.c` (`81_9198_0`, boucle `81_91ce_6`) | ancre `8191de` (CMP AbsX X) utilisée par `view_box_wide` |
+| `ActorInRange` | 83:962C | `bank_83_0.c` (`83_962c_0/1`) | ancre `839638` (CMP AbsX X) utilisée par `range_wide` |
+| `OamBuildBegin` / `OamDrawActors` | 81:9230 / 81:9258 | `bank_81_1.c` | compilées ; `OamDrawActors` calcule l'origine et parcourt les listes ; ancre d'entrée `819258` disponible |
+| `OamDrawList` / `OamDrawActor` | 81:92EE / 81:9309 | `bank_81_1.c` (`81_9309_4` et blocs suivants) | OAM X 9 bits déjà émis (table haute) ; culling Y `-32..+223` (ancre `8193a0` CMP `#$100`) ; pas de cull X, pas de hook requis |
+| `ScrollUpdate` | 81:C5A4 | `bank_81_3.c` (`81_c5a4_0`) | compilée ; caméra/scroll laissés natifs par choix P10 |
+| `CameraStopAcross` / `CameraStopUpDown` | 81:CA84 / 81:CADA | `bank_81_3.c` (`81_ca84_6`, `81_cada_6`) | compilées ; non hookées |
+| `ParallaxUpdate` | 81:C772 | `bank_81_3.c` (`81_c772_6`) | compilée ; non hookée |
+| `LayersFill`/`Setup`/`Scroll` (`Layers*`) | 81:C060/C0B6/C1FA | `bank_81_3.c` (`81_c060_0`, `81_c0b6_0`, `81_c1fa_0`) | compilées ; support potentiel C5, non hookées |
+| `LayerQueueColumn` / `LayerDrawColumn` / `LayerStepAcross` / `LayerStepUpDown` | 81:C276 / C2E0 / C41F / C45C | `bank_81_3.c` | compilées ; ancres disponibles pour un streaming élargi (C5), non hookées en W48 |
+
+Limites restantes précises :
+
+- **Routines de kind/wait hors tables bornées** : `ActorEndIfLeftBehind`
+  (83:9738), `ActorEndIfAhead` (83:9749), `ActorEndFarWithChildren`
+  (83:C4AB), `ActorInRangeX/Y` (83:9692/A8) et une partie des waits de kinds
+  ne sont pas des leaders compilés (repli interpréteur). Le scan des tables
+  `JSR/JMP (abs,X)` est borné à 64 entrées et `MAX_DELTA=0x1000` ; les
+  tables de waits 83:8F4F/904F font 128 mots et certains handlers sont plus
+  loin dans la banque. Leurs seuils directs (`-32` / `+0x120`) restent donc
+  natifs et ne sont pas hookables tant qu'une découverte dédiée bornée (avec
+  validation des cibles) n'est pas ajoutée.
+- **Culling X asymétrique des kinds** : `ActorInRange` et `ActorsInView`
+  sont élargis en X seulement (la hauteur 224 est native) ; les constantes
+  propres aux kinds (`±$E0`, `±$120`, `±$140`, etc.) ne sont pas couvertes.
+- **Listes OAM** : 32 acteurs par liste (4 listes) et budget 128 sprites
+  inchangés ; élargir `view_box` peut ajouter des acteurs en marge sur des
+  scènes denses, sans redimensionnement automatique ici.
+- **Placements / OAM** : fenêtre de placement native 384 px suffisante pour
+  W48 ; `s1` (unsafe) est la variante pour rendre les sprites entièrement en
+  marge déjà émis par le jeu, `s0` reste le défaut ; aucun hook de spawn ou
+  de budget OAM n'est retenu pour W48.
+- **Hors fenêtre `[48,207]`** : le PPU reste fail-closed (backdrop, pas de
+  rebouclage) ; l'extension continue demande le shadow tilemap monde C5
+  (plan : [C5-SHADOW-TILEMAP.md](C5-SHADOW-TILEMAP.md)).
+
 ## 6. Revue rapide P1–P16 pour ce profil
 
 - **P1/P4** : le PPU lit les scrolls rendus (`bg_hofs`/`vofs`, HDMA BG2
@@ -265,15 +353,19 @@ pixel via tableaux RGB et `tools/frame-diff.py` pour les contrôles 4:3) :
   Le stream anneau hors fenêtre reste la limite C5.
 - **P5/P6** : HUD BG3 32×32 laissé natif (`c0`) ; porte `bg_mode=1` +
   `$19E5∈[48,207]`, fail-closed au titre/caméra 0/hors fenêtre.
-- **P7/P8/P9** : `range_wide` élargit symétriquement les boîtes X de
-  `ActorInRange` de `sfc_ws_extra()` ; OAM 9 bits déjà géré par le jeu/PPU
-  en `s0` (safe) ; placement natif couvre déjà W48.
+- **P7/P8/P9** : `range_wide` élargit les boîtes X de `ActorInRange` et
+  `view_box_wide` celles d'`ActorsInView` (16 px extrêmes couverts, 32 px de
+  marge de culling conservée) ; `OamBuildBegin/DrawActors/DrawActor` sont
+  compilés, l'émetteur OAM écrit déjà le bit 9 de X et le PPU le décode en
+  anneau : pas de hook OAM nécessaire, variante `s1` validée (54 px de marge
+  en plus, centre 0 diff) ; placement natif 384 px couvre W48 (hook spawn
+  disponible mais non retenu).
 - **P10/P11/P13** : aucune écriture caméra/RNG/progression ; hook C pur
   (pas de lecture WRAM bus, pas de pile/octets modifiés) ; pas de staging
   hooké.
-- **P14** : `SFCRECOMP_WS_RANGE_WIDE=0`, `SFCRECOMP_WS=0`,
-  `SFCRECOMP_OVERRIDES=0`, `SFCRECOMP_WS_MARGIN=0` testés ; `.bso` inerte
-  en 4:3.
+- **P14** : `SFCRECOMP_WS_RANGE_WIDE=0`, `SFCRECOMP_WS_VIEW_BOX_WIDE=0`,
+  `SFCRECOMP_WS=0`, `SFCRECOMP_OVERRIDES=0`, `SFCRECOMP_WS_MARGIN=0`
+  testés ; `.bso` inerte en 4:3.
 - **P15** : pas de preview/cache dans le PPU.
 - **P16** : 4:3 bit-identique 100/100 avec/sans `.bso`, avec/sans profil
   recompilé, à marge 0 ; centre 256×224 wide = 4:3 100/100.
