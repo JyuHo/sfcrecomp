@@ -420,9 +420,10 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > `SDL_Renderer`, chargeur de presets RetroArch `.glslp` multi-passes (FBO,
 > sRGB, LUT PNG via `libSDL3_image`, alias, `PassPrevN`, `#pragma parameter`,
 > tailles source/original/viewport/absolute), activation par `run --shader`,
-> `SFCRECOMP_SHADER` ou `shader=` dans `settings.conf`, validé localement avec
-> crt-royal externe (12 passes). Restent : sélecteur de shader dans l'overlay
-> F1/UI-2, buffers de feedback, `.slangp`.
+> `SFCRECOMP_SHADER`, `shader=` dans `settings.conf` ou sélecteur de
+> l'overlay F1 (onglet Vidéo, presets sous `<config>/shaders/`), validé
+> localement avec crt-royal externe (12 passes). Restent : buffers de
+> feedback, `.slangp`, sélecteur dans la page Réglages bibliothèque.
 
 - Backend graphique SDL_GPU/Vulkan/Metal (HDR, shaders Slang) en complément
   d'OpenGL/GLSL, en conservant `SDL_Renderer` en repli.

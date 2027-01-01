@@ -4003,7 +4003,7 @@ impl Frontend {
 
     pub(super) fn overlay_row_count(tab: usize) -> usize {
         match tab {
-            0 => 5,
+            0 => 6,
             1 => 2,
             2 => 3,
             3 => 3,
@@ -4023,6 +4023,66 @@ impl Frontend {
         let idx = DEVICES.iter().position(|d| *d == device).unwrap_or(0) as i32;
         let next = (idx + dir).rem_euclid(DEVICES.len() as i32) as usize;
         DEVICES[next]
+    }
+
+    fn overlay_shader_choices(&self) -> Vec<(String, Option<(PathBuf, String)>)> {
+        let mut out: Vec<(String, Option<(PathBuf, String)>)> = vec![("Aucun".to_string(), None)];
+        let mut seen: Vec<PathBuf> = Vec::new();
+        for entry in super::discover_shader_presets() {
+            if seen.iter().any(|p| p == &entry.path) {
+                continue;
+            }
+            seen.push(entry.path.clone());
+            out.push((entry.label, Some((entry.path, entry.setting))));
+        }
+        if let Some(current) = &self.shader_preset {
+            if !seen.iter().any(|p| p == current) {
+                let name = current
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("shader");
+                out.push((
+                    format!("{name} (actif)"),
+                    Some((current.clone(), super::shader_setting_value(current))),
+                ));
+            }
+        }
+        out
+    }
+
+    fn overlay_adjust_shader(&mut self, dir: i32) {
+        let choices = self.overlay_shader_choices();
+        if choices.is_empty() {
+            return;
+        }
+        let current_path = self.shader_preset.clone();
+        let cur = choices
+            .iter()
+            .position(|(_, p)| p.as_ref().map(|(path, _)| path) == current_path.as_ref())
+            .unwrap_or(0);
+        let next = (cur as i32 + dir).rem_euclid(choices.len() as i32) as usize;
+        let (label, choice) = choices[next].clone();
+        match choice {
+            None => {
+                self.clear_shader_preset();
+                self.settings.shader = None;
+                self.show_game_toast("Shader désactivé");
+            }
+            Some((path, setting)) => match self.set_shader_preset(&path) {
+                Ok(()) => {
+                    self.settings.shader = Some(setting);
+                    self.show_game_toast(format!("Shader : {label}"));
+                }
+                Err(e) => {
+                    eprintln!(
+                        "sfcrecomp: preset de shader {} non chargé : {e}",
+                        path.display()
+                    );
+                    self.show_game_toast(format!("Shader non chargé : {e}"));
+                }
+            },
+        }
+        self.settings.save();
     }
 
     pub(super) fn overlay_adjust(&mut self, tab: usize, row: usize, dir: i32) {
@@ -4052,6 +4112,10 @@ impl Frontend {
                         (self.settings.ws_sprites as i32 + dir).rem_euclid(3) as u8;
                 }
                 4 => self.settings.show_ips = !self.settings.show_ips,
+                5 => {
+                    self.overlay_adjust_shader(dir);
+                    return;
+                }
                 _ => return,
             },
             1 => match row {
@@ -4121,6 +4185,12 @@ impl Frontend {
         let port_devices = self.port_devices;
         let menu_tab = self.menu_tab.min(4);
         let menu_selected = self.menu_selected;
+        let shader_choices = self.overlay_shader_choices();
+        let shader_idx = shader_choices
+            .iter()
+            .position(|(_, p)| p.as_ref().map(|(path, _)| path) == self.shader_preset.as_ref())
+            .unwrap_or(0);
+        let shader_label = shader_choices[shader_idx].0.clone();
         let mut hits: Vec<(f32, f32, f32, f32, super::OverlayAction)> = Vec::new();
         {
             let ui = Ui::new(self, k);
@@ -4224,6 +4294,7 @@ impl Frontend {
                     "Format d'écran",
                     "Mode Sprites BSO",
                     "Afficher IPS / Télémétrie",
+                    "Shader GLSL",
                 ],
                 1 => vec!["Entrée Port 1", "Entrée Port 2"],
                 2 => vec!["Sortie audio", "Fréquence S-DSP", "Tampon audio"],
@@ -4332,6 +4403,18 @@ impl Frontend {
                             selected,
                         );
                     }
+                    (0, 5) => {
+                        overlay_pill_cycle(
+                            &ui,
+                            &mut hits,
+                            right,
+                            control_y,
+                            &shader_label,
+                            0,
+                            5,
+                            selected,
+                        );
+                    }
                     (1, 0) | (1, 1) => {
                         let port = row;
                         let label = match port_devices[port] {
@@ -4406,7 +4489,7 @@ impl Frontend {
                 }
                 if !matches!(
                     (menu_tab, row),
-                    (0, 0) | (0, 1) | (0, 2) | (0, 3) | (0, 4) | (1, 0) | (1, 1) | (2, 0)
+                    (0, 0) | (0, 1) | (0, 2) | (0, 3) | (0, 4) | (0, 5) | (1, 0) | (1, 1) | (2, 0)
                 ) {
                     hits.push((
                         px + 16.0,

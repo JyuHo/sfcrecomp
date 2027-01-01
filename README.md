@@ -66,8 +66,9 @@ Interface graphique (option A, UI maison SDL3 en Rust) :
   (repli automatique `SDL_Renderer` si indisponible, forcé par
   `SFCRECOMP_BACKEND=sdl`) et **shaders multi-passes RetroArch `.glslp`**
   (LUT PNG via `libSDL3_image`, alias, `PassPrevN`, `#pragma parameter`,
-  FBO sRGB, ex. crt-royal externe) via `run --shader`, `SFCRECOMP_SHADER` ou
-  `shader=` dans `settings.conf` ;
+  FBO sRGB, ex. crt-royal externe) via `run --shader`, `SFCRECOMP_SHADER`,
+  `shader=` dans `settings.conf` ou l'overlay F1 (Vidéo → `Shader GLSL`,
+  presets sous `<config>/shaders/`) ;
 - contrôles clavier, souris et manette ; captures de contrôle
   `SFCRECOMP_UI_SCREENSHOT` ; voir [docs/UI.md](docs/UI.md).
 
@@ -275,8 +276,9 @@ Réglages vidéo (overlay intégré, sans dépendance externe) :
 - **shaders** : le backend OpenGL 3.3 core (par défaut) accepte les presets
   RetroArch `.glslp` multi-passes (LUT PNG, alias, `PassPrevN`, paramètres
   `#pragma`), chargés par `run --shader <fichier>`, la variable
-  `SFCRECOMP_SHADER` ou la clé `shader=` de `settings.conf` (chemin relatif au
-  dossier de config). Les shaders tiers (ex. crt-royal GPL) ne sont pas
+  `SFCRECOMP_SHADER`, la clé `shader=` de `settings.conf` ou l'overlay F1
+  (Vidéo → `Shader GLSL`, presets `.glslp` découverts sous
+  `<config>/shaders/`). Les shaders tiers (ex. crt-royal GPL) ne sont pas
   embarqués ; en cas d'OpenGL indisponible ou avec `SFCRECOMP_BACKEND=sdl`, le
   rendu retombe sur `SDL_Renderer` sans shader. Limites et format détaillés
   dans [docs/UI.md](docs/UI.md) ;

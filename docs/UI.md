@@ -58,7 +58,7 @@ panneau centré avec en-tête `Réglages (F1)`, fermeture `X` et 5 onglets :
 
 | Onglet | Contrôles |
 |---|---|
-| **Vidéo** | Résolution interne 16:9 (720p / 1080p / 1440p / 4K UHD), Filtre d'image (Nearest / Linéaire / Scanlines CRT), Format d'écran (16:9 Actif 352×224 / 4:3 Natif / Natif 256×239), Mode Sprites BSO (Safe / Unsafe / Clip), Afficher IPS / Télémétrie (interrupteur) |
+| **Vidéo** | Résolution interne 16:9 (720p / 1080p / 1440p / 4K UHD), Filtre d'image (Nearest / Linéaire / Scanlines CRT), Format d'écran (16:9 Actif 352×224 / 4:3 Natif / Natif 256×239), Mode Sprites BSO (Safe / Unsafe / Clip), Afficher IPS / Télémétrie (interrupteur), Shader GLSL (Aucun / presets `.glslp` sous `<config>/shaders/`) |
 | **Entrées** | Entrée Port 1 et Port 2 : Manette Standard (XInput), Souris SNES, Multitap (4 manettes), SuperScope, Aucun — appliqué immédiatement en jeu (`set_port_device`) |
 | **Audio** | Sortie audio (interrupteur, mute immédiat), fréquence S-DSP 32 040 Hz, tampon audio ~64 ms (SDL3) |
 | **Recompilateur** | Backend (Interpréteur + C11), ABI cible v3, optimisation C11 -O2 |
@@ -135,7 +135,15 @@ Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
   - env : `SFCRECOMP_SHADER=/chemin/vers/preset.glslp` (un échec avertit
     sans quitter) ;
   - `settings.conf` : `shader=shaders/crt-royal.glslp` (chemin relatif
-    résolu par rapport au dossier du fichier de configuration).
+    résolu par rapport au dossier du fichier de configuration) ;
+  - **overlay F1, onglet Vidéo, ligne `Shader GLSL`** : cycle `Aucun` +
+    presets `.glslp` découverts sous `<config>/shaders/` (parcours récursif
+    trié, plafond 64, chemins relatifs `shaders/…` persistés dans
+    `settings.conf`) ; chargement à chaud sur le backend OpenGL, toast de
+    confirmation/erreur (en cas d'échec le shader précédent reste actif) ;
+    un preset chargé par `--shader`/`SFCRECOMP_SHADER` hors dossier est
+    proposé comme entrée `(actif)`. Sur backend SDL/dummy, le chargement
+    échoue avec un toast explicite (aucun shader rendu).
 - **crt-royal** : validé localement avec le dépôt externe du shader (12 passes
   + 6 LUT PNG, alias, `PassPrev6`/`PassPrev5`/`PassPrev3`, `#pragma`),
   rendu F-Zero titre et motif de test dans `/tmp` hors dépôt. Les shaders
@@ -187,6 +195,8 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
     OpenGL 3.3 core) ;
   - `SFCRECOMP_SHADER=/chemin.glslp` : preset de shader chargé au démarrage
     (comme `--shader`) ;
+  - `SFCRECOMP_UI_MENU_TAB=0`, `SFCRECOMP_UI_MENU_ROW=5` : capture de
+    l'overlay Vidéo avec la ligne `Shader GLSL` sélectionnée ;
   - `SFCRECOMP_UI_FRAMES=N` : arrêt après N rafraîchissements (smoke SDL
     `dummy`) ;
   - `SFCRECOMP_UI_SCREENSHOT=/chemin.bmp` et
@@ -249,10 +259,11 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   `frame_dimensions()`).
 - Overlay F1 : navigation clavier/souris (pas encore de navigation manette
   dédiée dans l'overlay).
-- Shaders : sélection via CLI `--shader`, `SFCRECOMP_SHADER` ou
-  `settings.conf` (`shader=`) ; pas encore de sélecteur de preset dans
-  l'overlay F1/la page Réglages (prévu en UI-2), pas de `.slangp` ni de
-  feedback buffers.
+- Shaders : sélection via CLI `--shader`, `SFCRECOMP_SHADER`,
+  `settings.conf` (`shader=`) ou l'overlay F1 (onglet Vidéo, ligne
+  `Shader GLSL`, presets sous `<config>/shaders/`) ; pas encore de sélecteur
+  dans la page Réglages de la bibliothèque, pas de `.slangp` ni de buffers
+  de feedback.
 - Save states/rewind : pas de sélection de slot graphique dans l'overlay
   (raccourcis clavier + toasts) ; tampon de rewind en RAM non compressé
   (~3,2 Mo par snapshot) ; validation avec un vrai backend recompilé en

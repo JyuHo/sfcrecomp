@@ -548,9 +548,11 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   GL ; chargeur de presets RetroArch `.glslp` multi-passes (FBO, sRGB, LUT PNG
   via `libSDL3_image`, alias, `PassPrevN`, `#pragma parameter`, tailles
   source/original/viewport/absolute) ; CLI `--shader`, env
-  `SFCRECOMP_SHADER`, clé `shader=` de `settings.conf` ; 6 tests unitaires
-  parseur/tailles ; validation locale crt-royal externe (12 passes) et smoke
-  offscreen/dummy/SDL. Détails dans `docs/UI.md` et `docs/TESTING.md`.
+  `SFCRECOMP_SHADER`, clé `shader=` de `settings.conf` ou sélecteur de
+  l'overlay F1 (presets sous `<config>/shaders/`, découverte testée) ; 7 tests
+  unitaires parseur/tailles/découverte ; validation locale crt-royal externe
+  (12 passes) et smoke offscreen/dummy/SDL. Détails dans `docs/UI.md` et
+  `docs/TESTING.md`.
 - **Suivi M5-C4 CLI/frontend (2027-01-01)** : `run --headless --input`
   (même parseur `camera::parse_input_script` que `scan-camera`, application
   `bus.joypad1` par frame, script trop long/invalide et `--input` fenêtré

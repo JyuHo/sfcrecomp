@@ -720,6 +720,90 @@ fn resolve_shader_path(raw: &str) -> PathBuf {
     p
 }
 
+/// Preset de shader découvert sous `<config>/shaders/`.
+struct ShaderPresetEntry {
+    label: String,
+    path: PathBuf,
+    setting: String,
+}
+
+/// Convertit un chemin de preset en valeur `shader=` de `settings.conf`
+/// (relatif au dossier de configuration si possible).
+fn shader_setting_value(path: &Path) -> String {
+    if let Some(cfg) = config_path() {
+        if let Some(parent) = cfg.parent() {
+            if let Ok(rel) = path.strip_prefix(parent) {
+                return rel.to_string_lossy().replace('\\', "/");
+            }
+        }
+    }
+    path.to_string_lossy().into_owned()
+}
+
+fn scan_shader_presets_in(root: &Path) -> Vec<ShaderPresetEntry> {
+    fn walk(root: &Path, dir: &Path, depth: usize, out: &mut Vec<ShaderPresetEntry>) {
+        if depth > 6 || out.len() >= 64 {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if out.len() >= 64 {
+                break;
+            }
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.') {
+                continue;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let path = entry.path();
+            if ft.is_dir() {
+                walk(root, &path, depth + 1, out);
+            } else if ft.is_file() && name_s.to_ascii_lowercase().ends_with(".glslp") {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let rel_s = rel.to_string_lossy().replace('\\', "/");
+                    let label = if rel_s.len() >= 6 {
+                        rel_s[..rel_s.len() - 6].to_string()
+                    } else {
+                        rel_s.clone()
+                    };
+                    out.push(ShaderPresetEntry {
+                        label,
+                        path,
+                        setting: format!("shaders/{rel_s}"),
+                    });
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, 0, &mut out);
+    out.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+    });
+    out
+}
+
+/// Liste les presets `.glslp` sous `<config>/shaders/` (relatif au dossier de
+/// configuration, trié, plafonné à 64 entrées).
+fn discover_shader_presets() -> Vec<ShaderPresetEntry> {
+    let Some(cfg) = config_path() else {
+        return Vec::new();
+    };
+    let Some(parent) = cfg.parent() else {
+        return Vec::new();
+    };
+    scan_shader_presets_in(&parent.join("shaders"))
+}
+
 /// Police bitmap 5×7 intégrée (aucune dépendance SDL_ttf ni fichier externe).
 fn glyph_rows(c: char) -> [u8; 7] {
     match c {
@@ -857,6 +941,7 @@ pub struct Frontend {
     renderer: *mut c_void,
     gl_ctx: *mut c_void,
     gl_backend: Option<gl::GlBackend>,
+    shader_preset: Option<PathBuf>,
     texture: *mut c_void,
     scene_texture: *mut c_void,
     scene_w: i32,
@@ -1039,6 +1124,7 @@ impl Frontend {
             renderer,
             gl_ctx,
             gl_backend,
+            shader_preset: None,
             texture,
             scene_texture: std::ptr::null_mut(),
             scene_w: 0,
@@ -1131,6 +1217,7 @@ impl Frontend {
                 }
                 gl.shader = Some(pipeline);
                 self.gl_backend = Some(gl);
+                self.shader_preset = Some(path.to_path_buf());
                 eprintln!("sfcrecomp: shader chargé : {}", path.display());
                 Ok(())
             }
@@ -1138,6 +1225,19 @@ impl Frontend {
                 self.gl_backend = Some(gl);
                 Err(e)
             }
+        }
+    }
+
+    /// Désactive le preset de shader actif (rendu OpenGL direct).
+    pub fn clear_shader_preset(&mut self) {
+        if let Some(mut gl) = self.gl_backend.take() {
+            if let Some(mut old) = gl.shader.take() {
+                old.cleanup(&gl);
+            }
+            self.gl_backend = Some(gl);
+        }
+        if self.shader_preset.take().is_some() {
+            eprintln!("sfcrecomp: shader désactivé");
         }
     }
 
@@ -2606,7 +2706,7 @@ impl Drop for Frontend {
 mod tests {
     use super::{
         AspectMode, FRect, FilterMode, RES_PRESETS, Settings, content_rect_in_canvas,
-        normalize_joypad, pointer_to_framebuffer_rect, preset_dims,
+        normalize_joypad, pointer_to_framebuffer_rect, preset_dims, scan_shader_presets_in,
     };
 
     #[test]
@@ -2644,6 +2744,26 @@ mod tests {
         assert_eq!(d.aspect, AspectMode::Widescreen16x9);
         assert!(!d.fullscreen && !d.show_ips);
         assert_eq!(RES_PRESETS.len(), 4);
+    }
+
+    #[test]
+    fn shader_presets_discovery_is_sorted_and_bounded() {
+        let dir =
+            std::env::temp_dir().join(format!("sfcrecomp_shader_scan_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("crt/sub")).unwrap();
+        std::fs::write(dir.join("b.glslp"), "shaders = \"1\"\n").unwrap();
+        std::fs::write(dir.join("crt/sub/A.GLSLP"), "shaders = \"1\"\n").unwrap();
+        std::fs::write(dir.join("ignore.txt"), "x").unwrap();
+        std::fs::create_dir_all(dir.join(".hidden")).unwrap();
+        std::fs::write(dir.join(".hidden/x.glslp"), "x").unwrap();
+        let found = scan_shader_presets_in(&dir);
+        let labels: Vec<&str> = found.iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["b", "crt/sub/A"]);
+        assert_eq!(found[0].setting, "shaders/b.glslp");
+        assert_eq!(found[1].setting, "shaders/crt/sub/A.GLSLP");
+        assert!(found.iter().all(|e| e.path.starts_with(&dir)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
