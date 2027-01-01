@@ -38,16 +38,44 @@
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
 support au cas par cas.
 
-**Statut :** M0, M1, M2, M3 et **M4 livrés (2026-12-31)** ; jalon suivant :
-**M5** (en cours). M3 apporte un S-DSP **audio PCM identique échantillon par
-échantillon à MesenCE sur les 16 ROMs locales (1 200 frames) et 17 ROMs
-synthétiques**, SRAM `.srm` persistante, horloge master/SPC, timers, ports et
-auto-joypad alignés, ExHiROM/ExLoROM, souris/multitap/SuperScope cœur +
-frontend SDL, checklist des 16 ROMs locales et ludothèque GoodSNES vérifiée
-(1 859/1 861 archives OK, 2 fichiers non-jeux <32 Ko rejetés proprement).
-M4 ajoute la recompilation hybride 65816 → C11 (ABI v3, dispatch par table de
-hachage, repli interpréteur), validée sur **16/16 ROMs locales** et par test
-CI synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
+**Statut (2027-01-01) :** M0–M4 livrés ; **M5 livré** (widescreen/BSO,
+pipeline patches/DAT, overrides, profils 2D/C5, save states, UI-2/UI-3,
+replays, cheats, viewers debug, désassembleur/breakpoints, packaging
+Linux/Windows) — restent les quirks de précision, la performance et les
+finitions UI-4/macOS ; **M6 ouvert** avec le DSP-1 HLE (en cours côté session
+cœur).
+M3 apporte un S-DSP **audio PCM identique échantillon par échantillon à
+MesenCE sur les 16 ROMs locales (1 200 frames) et 17 ROMs synthétiques**,
+SRAM `.srm` persistante, horloge master/SPC, timers, ports et auto-joypad
+alignés, ExHiROM/ExLoROM, souris/multitap/SuperScope cœur + frontend SDL,
+checklist des 16 ROMs locales et ludothèque GoodSNES vérifiée (1 859/1 861
+archives OK, 2 fichiers non-jeux <32 Ko rejetés proprement). M4 ajoute la
+recompilation hybride 65816 → C11 (ABI v3, dispatch par table de hachage,
+repli interpréteur), validée sur **16/16 ROMs locales** et par test CI
+synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
+
+### Points d'arrêt récents (à relire rapidement)
+
+- **2027-01-01 — M5 fonctionnellement complet** :
+  - affichage `.bso` `o`/`p`/ratio (`c87118f`), éditeur BSO + seuils par ligne
+    (`a91cb91`, `4e5e2bc`), guide illustré `REGLAGES-BSO.md` (16 schémas) ;
+  - UI-2/UI-3 : sélecteur shaders, journal de recompilation consultable
+    (`55a70e9`), arrière-plan + file d'attente (`1188e4a`), CRC32 + DAT local
+    (`ebbb981`), sélection manuelle de projet C11 (`39767f6`) ;
+  - replays déterministes CLI + GUI F10/F12 (`9d1ea72`, `docs/REPLAY.md`) ;
+  - cheats Game Genie / Pro Action Replay CLI + `<rom>.cheats` (`14da0e2`,
+    `docs/CHEATS.md`) ;
+  - viewers debug VRAM/OAM/CGRAM F6 (`ec04f13`, `docs/UI.md`) ;
+  - désassembleur 65816 + breakpoints headless (`a8584a2`, `docs/DISASM.md`) ;
+  - packaging Linux/Windows : `scripts/package-release.sh|.ps1`,
+    `.github/workflows/release.yml`, `docs/PACKAGING.md`.
+- **Qualité** : CI Linux + Windows/MSVC verte sur tous les commits jusqu'à
+  `521a07a` ; `cargo fmt --check`, clippy `-D warnings` et tests workspace OK.
+- **En cours / prochain** : M6-A1 DSP-1 HLE côté cœur (session 2) ; côté
+  session principale relire packaging puis attaquer les finitions UI-4
+  (HiDPI/icônes/dialogues natifs/macOS) ou les quirks/perf.
+- **Reste M5** : quirks de précision (open bus, latches, révisions PPU),
+  performance/profiling, finitions UI-4 et paquet macOS/SDL3 embarqué.
 
 ---
 
@@ -472,14 +500,18 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > `.byte` fail-closed), CLI `disasm` (`--pc/--count/--native/--m16/--x16/
 > --sym`), `run --headless --break ADDR24` (répétable, arrêt avant
 > instruction, `--disasm-break N`), tests unitaires et CLI `disasm_cli` —
-> voir [DISASM.md](DISASM.md). Restent : quirks, performance, packaging/GPU
-> et finitions UI-4.
+> voir [DISASM.md](DISASM.md). **Packaging Linux/Windows livré (2027-01-01)** :
+> `scripts/package-release.sh` (tar.gz + sha256), `scripts/package-release.ps1`
+> (zip + sha256), workflow `.github/workflows/release.yml` (artefacts manuels
+> et release sur tag `v*`) — voir [PACKAGING.md](PACKAGING.md). Restent :
+> quirks, performance et finitions UI-4/macOS.
 
 - Quirks de précision : open bus, latches, révisions PPU1/PPU2.
 - Performance : profiling, regroupement de blocs, options de compilation
   (dont budget du rendu 16:9).
-- Packaging Linux/Windows, documentation utilisateur et finitions UI-4
-  (HiDPI, icônes, boîtes de dialogue natives).
+- Finitions UI-4 : HiDPI, icônes, boîtes de dialogue natives, paquet macOS et
+  SDL3 embarqué (le packaging Linux/Windows et les paquets d'artefacts sont
+  livrés).
 
 > **Backend graphique OpenGL + shaders GLSL livré (2026-12-31)** : backend
 > OpenGL 3.3 core chargé dynamiquement (`SDL_GL_*`) avec repli automatique

@@ -31,3 +31,6 @@
 # Divers
 .DS_Store
 *.log
+
+# Paquets de release locaux
+/dist

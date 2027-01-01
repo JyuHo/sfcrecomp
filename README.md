@@ -121,8 +121,14 @@ docs/UI.md               Interface graphique option A (bibliothèque SDL3, UI-1)
 docs/OVERRIDES.md        Framework d'overrides/hooks par profil sur le C généré (M5-C2)
 docs/OUTILS-AUTEUR.md    Symboles WLA-DX, trace PPU par frame, captures/diffs (M5-C1)
 docs/SAVE-STATES.md      Save states déterministes (format, CLI, frontend, rewind)
+docs/DISASM.md           Désassembleur 65816 et breakpoints headless
+docs/REPLAY.md           Replays déterministes (.replay, CLI, GUI F10/F12)
+docs/CHEATS.md           Codes de triche Game Genie / Pro Action Replay
+docs/PACKAGING.md        Paquets Linux/Windows et workflow de release
 docs/adr/                Décisions d'architecture (ADR 0001–0005)
 scripts/fetch-test-roms.sh   Télécharge les ROMs de test libres (tests/roms/, ignoré)
+scripts/package-release.sh   Paquet release Linux (binaire + docs + sha256)
+scripts/package-release.ps1  Paquet release Windows (zip + sha256)
 tools/run-mesen-harness.sh   Harnais de hashes de frames via Mesen2 headless
 tools/compare-audio.py       Comparaison PCM16 échantillon par échantillon
 tools/frame-diff.py          Diff RGB24 de captures frame par frame
@@ -153,6 +159,9 @@ cargo run --release -p sfcrecomp-cli -- run --shader /chemin/crt-royale.glslp ro
 # Codes de triche Game Genie / Pro Action Replay (voir docs/CHEATS.md)
 ./target/release/sfcrecomp run --headless --frames 120 --hash-frames \
   --cheat par:7E001063 rom.sfc
+
+# Paquet de release local (Linux ; Windows : scripts/package-release.ps1)
+./scripts/package-release.sh    # dist/sfcrecomp-0.1.0-linux-x86_64.tar.gz + .sha256
 
 # Repli SDL_Renderer (sans OpenGL) : SFCRECOMP_BACKEND=sdl
 
