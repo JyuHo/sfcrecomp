@@ -333,10 +333,11 @@ documenté ; build Linux/GCC + Windows/MSVC validé en CI ; passe UBSan OK.
   et non-régression audio/IPS ; la comparaison pixel à pixel avec bsnes-hd
   reste locale (binaire externe non embarqué). Frame 1 : corrigée depuis pour
   être étendue dès le lancement (voir `run_headless`/frontend : `set_widescreen`
-  avant `reset`, test CI `widescreen_is_active_from_first_frame`). Reste le
-  affichage des clés `.bso` `o`/`p`/ratio (recadrage 216/224 lignes, PAR
-  8:7, bandes centrées hors 16:9) ; l'overlay F1 garde trois modes d'aspect
-  génériques et l'édition fine passe par l'éditeur BSO de la bibliothèque.
+  avant `reset`, test CI `widescreen_is_active_from_first_frame`). Affichage
+  des clés `.bso` `o`/`p`/ratio livré depuis (commit `c87118f`) : recadrage
+  216/224 lignes, PAR 8:7 ou pixels carrés, bandes centrées hors 16:9 ;
+  l'overlay F1 garde trois modes d'aspect génériques et l'édition fine passe
+  par l'éditeur BSO de la bibliothèque (guide illustré `REGLAGES-BSO.md`).
 
 ### M5-B — Pipeline ROM BPS/IPS + base de hashs (P0–P1, ~5–7 j)
 
@@ -400,8 +401,17 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > C généré, marqueurs idempotents, fail-loud transactionnel, kill-switches
 > runtime par fonctionnalité, marge 0 = 4:3 bit-identique, tests synthétiques
 > CI Linux/Windows ; marge des hooks synchronisée sur `Ppu::frame_margin()`
-> (M5-A2, `SFCRECOMP_WS_MARGIN` pour figer). C3–C5 (checklist/profils/shadow
-> tilemap) restent à faire (C3 en cours côté session widescreen).
+> (M5-A2, `SFCRECOMP_WS_MARGIN` pour figer). C3, C4 et C5 ont été livrés
+> depuis (voir les notes ci-dessus et `C5-SHADOW-TILEMAP.md`).
+>
+> **Découverte codegen étendue (2027-01-01, commits `83bec4d`/`4e0f8a6`)** :
+> découverte des routines 2D appelées par tâches inline `JSL` (`TSC ; TCD`),
+> tables indexées `$FFFF` et ROM directe (Aladdin 1303 → 5121 blocs), puis
+> scan étendu validé des tables `JMP/JSR (abs,X)` (64 → 256 entrées, écart
+> `0x1000` → `0x8000`, 40 trous consécutifs max, validation de la première
+> instruction cible) et extension des tables de waits au-delà de 128 mots ;
+> `CODEGEN_VERSION` inchangé, blocs legacy identiques, non-régression
+> Aladdin/F-Zero/Lion King — voir `docs/CODEGEN-TABLES.md`.
 
 | ID | Tâche | Prio | Effort | Critère de sortie |
 |----|-------|------|--------|-------------------|
@@ -420,7 +430,8 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > `w2s0W1609S0i0I0o1p1b1B1c2C3m0` (centre 0 diff, marges course/virages
 > remplies, menus natifs).
 >
-> **UI-2/UI-3 (2027-01-01, partiel)** : sélecteur de shaders GLSL dans
+> **UI-2/UI-3 (2027-01-01, livré sauf finitions UI-4)** : sélecteur de
+> shaders GLSL dans
 > l'overlay F1 (onglet Vidéo, presets sous `<config>/shaders/`) et la page
 > Réglages, éditeur `.bso` par jeu dans la bibliothèque (touche `E`/clic
 > `BSO Widescreen`, clés `w/W/s/b/B/c/C/i/I/S/o/p/m`, sauvegarde canonique),
@@ -433,8 +444,9 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > (`SFCRECOMP_DAT`), nouveau profil BSO en `o1 p1`, journal de recompilation
 > consultable depuis la bibliothèque (`J`/clic Statut AOT), recompilation en
 > arrière-plan + file d'attente (`R` sur une autre ROM, badge AOT cliquable),
-> sélection manuelle de projet C11 (`P`, persistance `library.conf`) et guide
-> BSO illustré (16 illustrations).
+> sélection manuelle de projet C11 (`P`, persistance `library.conf`), guide
+> BSO illustré (16 illustrations) et inspecteur CRC32/DAT (voir aussi
+> `docs/UI.md`).
 
 > **M5-D save states livré (2026-12-31)** : cœur (`5f33ec9`, `docs/SAVE-STATES.md`)
 > + intégration CLI/frontend : `--save-state`/`--load-state`, slots `1-5`
@@ -447,20 +459,27 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > format `.replay` (état initial optionnel + entrées frame par frame), CLI
 > `--replay-save`/`--replay-load` (hashes identiques validés en CI),
 > enregistrement/lecture GUI `F10`/`F12` — voir [REPLAY.md](REPLAY.md).
-> Restent : quirks, performance, packaging/GPU. **Viewers debug VRAM/OAM/CGRAM
-> livrés (2027-01-01)** : panneau F6 (snapshot PPU en lecture seule, tuiles
-> 2/4/8bpp/Mode 7, OAM 128 entrées + aperçu sprite, CGRAM 256 couleurs),
-> test unitaire et captures locales — voir [UI.md](UI.md). **Cheats Game
-> Genie / Pro Action Replay livrés (2027-01-01)** : module `cheats` du cœur
-> (décodage GG, PAR écrit au début de trame, hooks bus, reset/save state),
-> CLI `--cheat`/`--cheat-file` et découverte `<rom>.cheats` (CLI + bibliothèque),
-> tests unitaires/bus/CLI — voir [CHEATS.md](CHEATS.md).
+> **Viewers debug VRAM/OAM/CGRAM livrés (2027-01-01, commit `ec04f13`)** :
+> panneau F6 (snapshot PPU en lecture seule, tuiles 2/4/8bpp/Mode 7, OAM 128
+> entrées + aperçu sprite, CGRAM 256 couleurs), test unitaire et captures
+> locales — voir [UI.md](UI.md). **Cheats Game Genie / Pro Action Replay
+> livrés (2027-01-01, commit `14da0e2`)** : module `cheats` du cœur (décodage
+> GG, PAR écrit au début de trame, hooks bus, reset/save state), CLI
+> `--cheat`/`--cheat-file` et découverte `<rom>.cheats` (CLI + bibliothèque),
+> tests unitaires/bus/CLI — voir [CHEATS.md](CHEATS.md). **Désassembleur 65816
+> et breakpoints livrés (2027-01-01, commit `a8584a2`)** : module cœur
+> `disasm` pur/déterministe (256 opcodes, modes M/X/E, symboles WLA-DX,
+> `.byte` fail-closed), CLI `disasm` (`--pc/--count/--native/--m16/--x16/
+> --sym`), `run --headless --break ADDR24` (répétable, arrêt avant
+> instruction, `--disasm-break N`), tests unitaires et CLI `disasm_cli` —
+> voir [DISASM.md](DISASM.md). Restent : quirks, performance, packaging/GPU
+> et finitions UI-4.
 
-- Debug : désassemblage autour du PC, breakpoints (mutualisés avec C1).
 - Quirks de précision : open bus, latches, révisions PPU1/PPU2.
 - Performance : profiling, regroupement de blocs, options de compilation
   (dont budget du rendu 16:9).
-- Packaging Linux/Windows et documentation utilisateur.
+- Packaging Linux/Windows, documentation utilisateur et finitions UI-4
+  (HiDPI, icônes, boîtes de dialogue natives).
 
 > **Backend graphique OpenGL + shaders GLSL livré (2026-12-31)** : backend
 > OpenGL 3.3 core chargé dynamiquement (`SDL_GL_*`) avec repli automatique
@@ -470,7 +489,7 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > `SFCRECOMP_SHADER`, `shader=` dans `settings.conf` ou sélecteur de
 > l'overlay F1 (onglet Vidéo, presets sous `<config>/shaders/`), validé
 > localement avec crt-royal externe (12 passes). Restent : buffers de
-> feedback, `.slangp`, sélecteur dans la page Réglages bibliothèque.
+> feedback et presets `.slangp`.
 
 - Backend graphique SDL_GPU/Vulkan/Metal (HDR, shaders Slang) en complément
   d'OpenGL/GLSL, en conservant `SDL_Renderer` en repli.
