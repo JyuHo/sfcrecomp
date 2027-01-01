@@ -19,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use sfcrecomp_core::Snes;
 use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::hash_db::{RomDatabase, RomIdentity, crc32};
 use sfcrecomp_core::rom_patch::{apply_patch, discover_patch};
 use sfcrecomp_core::widescreen::{
     BgWs, WidescreenConfig, WsIgnoreWindow, WsMarker, WsMarkerKind, WsMode, WsObj, discover_bso,
@@ -456,6 +457,9 @@ struct DetailInfo {
     mapping: String,
     region: String,
     checksum: String,
+    crc32: String,
+    dat: String,
+    dat_matched: bool,
     bso: bool,
     bso_summary: String,
     patch: String,
@@ -493,6 +497,40 @@ fn bso_summary_from_config(cfg: &sfcrecomp_core::widescreen::WidescreenConfig) -
             true,
             format!("Toutes scènes ({})", bso_width_label(cfg.width)),
         ),
+    }
+}
+
+/// Charge le DAT local optionnel indiqué par `SFCRECOMP_DAT` (fichier XML
+/// No-Intro/Redump ou TSV, jamais embarqué dans le dépôt). Renvoie la base et
+/// une note affichée dans la fiche quand aucune correspondance n'est possible.
+fn load_local_dat() -> (Option<RomDatabase>, String) {
+    let Some(raw) = std::env::var_os("SFCRECOMP_DAT").filter(|v| !v.is_empty()) else {
+        return (None, "Non configuré".to_string());
+    };
+    let path = PathBuf::from(raw);
+    match RomDatabase::from_file(&path) {
+        Ok(db) => (Some(db), String::new()),
+        Err(e) => {
+            eprintln!("sfcrecomp: DAT local ignoré ({}) : {e}", path.display());
+            (None, "DAT illisible".to_string())
+        }
+    }
+}
+
+/// Libellé de la ligne DAT : jeu correspondant (badge vert) ou note
+/// (`Non configuré`, `DAT illisible`, `Aucune correspondance`).
+fn dat_label(
+    db: Option<&RomDatabase>,
+    identity: Option<&RomIdentity>,
+    note: &str,
+) -> (String, bool) {
+    match (db, identity) {
+        (Some(db), Some(id)) => match db.lookup(id) {
+            Some(entry) if !entry.game.trim().is_empty() => (entry.game.trim().to_string(), true),
+            Some(entry) => (entry.rom_name.trim().to_string(), true),
+            None => ("Aucune correspondance".to_string(), false),
+        },
+        _ => (note.to_string(), false),
     }
 }
 
@@ -635,6 +673,9 @@ struct LibraryState {
     hit_pipeline_logs: Option<Hit>,
     bso_editor: Option<BsoEditorState>,
     hit_bso: Option<Hit>,
+    /// Base d'identification locale optionnelle (`SFCRECOMP_DAT`).
+    dat: Option<RomDatabase>,
+    dat_note: String,
     frames: u64,
 }
 
@@ -872,6 +913,7 @@ fn bso_editor_save(editor: &BsoEditorState) -> Result<PathBuf, String> {
 
 impl LibraryState {
     fn new(prefs: LibraryPrefs, entries: Vec<LibraryEntry>) -> Self {
+        let (dat, dat_note) = load_local_dat();
         let mut st = Self {
             prefs,
             entries,
@@ -916,6 +958,8 @@ impl LibraryState {
             hit_pipeline_logs: None,
             bso_editor: None,
             hit_bso: None,
+            dat,
+            dat_note,
             frames: 0,
         };
         st.rebuild();
@@ -1951,6 +1995,9 @@ impl Frontend {
                 _ => "-".to_string(),
             },
             checksum: "-".to_string(),
+            crc32: "-".to_string(),
+            dat: "-".to_string(),
+            dat_matched: false,
             bso: bso_active,
             bso_summary,
             patch: patch_summary,
@@ -1971,6 +2018,19 @@ impl Frontend {
                 } else {
                     "invalide".to_string()
                 };
+                let identity = if state.dat.is_some() {
+                    Some(RomIdentity::from_bytes(&cart.rom))
+                } else {
+                    None
+                };
+                detail.crc32 = match &identity {
+                    Some(id) => id.crc32_hex(),
+                    None => format!("{:08x}", crc32(&cart.rom)),
+                };
+                let (dat, dat_matched) =
+                    dat_label(state.dat.as_ref(), identity.as_ref(), &state.dat_note);
+                detail.dat = dat;
+                detail.dat_matched = dat_matched;
             }
             Err(e) => {
                 detail.error = Some(e.to_string());
@@ -3321,18 +3381,20 @@ impl Frontend {
             (43, 52, 69),
             (26, 32, 46),
         );
-        let row_h = ((info_h - 10.0) / 7.0).max(19.0);
+        let row_h = ((info_h - 10.0) / 9.0).max(19.0);
         let label_x = title_x + 14.0;
         let value_right = x + w - 20.0 - 14.0;
         let size_text = state
             .current_entry()
             .map(|e| format_size(e.size))
             .unwrap_or_else(|| "-".to_string());
-        let rows: [(&str, String); 7] = [
+        let rows: [(&str, String); 9] = [
             ("Mapping", detail.mapping.clone()),
             ("Région", detail.region.clone()),
             ("Taille", size_text),
             ("Checksum", detail.checksum.clone()),
+            ("CRC32", detail.crc32.clone()),
+            ("DAT", detail.dat.clone()),
             ("BSO Widescreen", detail.bso_summary.clone()),
             ("Patch", detail.patch.clone()),
             (
@@ -3385,6 +3447,37 @@ impl Frontend {
                         );
                     } else {
                         ui.text_right(value_right - 4.0, text_y, "-", STYLE_BODY, (160, 172, 192));
+                    }
+                }
+                "CRC32" => {
+                    ui.text_right(
+                        value_right - 4.0,
+                        text_y,
+                        value,
+                        STYLE_SMALL,
+                        (196, 208, 228),
+                    );
+                }
+                "DAT" => {
+                    if detail.dat_matched {
+                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        draw_badge_right(
+                            ui,
+                            value_right,
+                            pill_y,
+                            &fit,
+                            (24, 60, 46),
+                            (126, 222, 166),
+                        );
+                    } else {
+                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        ui.text_right(
+                            value_right - 4.0,
+                            text_y,
+                            &fit,
+                            STYLE_SMALL,
+                            (140, 153, 174),
+                        );
                     }
                 }
                 "BSO Widescreen" => {
@@ -5663,6 +5756,35 @@ mod tests {
         assert_eq!(wrapped.len(), 2);
         assert!(wrapped[0].starts_with("10 Yard"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dat_label_matches_local_database() {
+        let id = RomIdentity::from_bytes(b"rom-synthetique-locale");
+        let tsv = format!(
+            "Jeu Test\tJeu Test (Europe).sfc\t{}\t{}\t{}\t{}\n",
+            id.size,
+            id.crc32_hex(),
+            id.sha1_hex(),
+            id.sha256_hex()
+        );
+        let db = RomDatabase::parse(&tsv).expect("DAT TSV");
+        assert_eq!(db.len(), 1);
+        let (label, matched) = dat_label(Some(&db), Some(&id), "");
+        assert!(matched);
+        assert_eq!(label, "Jeu Test");
+        let other = RomIdentity::from_bytes(b"autre-rom");
+        let (label, matched) = dat_label(Some(&db), Some(&other), "");
+        assert!(!matched);
+        assert_eq!(label, "Aucune correspondance");
+        assert_eq!(
+            dat_label(None, None, "Non configuré"),
+            ("Non configuré".to_string(), false)
+        );
+        assert_eq!(
+            dat_label(None, Some(&id), "DAT illisible"),
+            ("DAT illisible".to_string(), false)
+        );
     }
 
     #[test]
