@@ -402,7 +402,8 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > l'overlay F1 (onglet Vidéo, presets sous `<config>/shaders/`) et la page
 > Réglages, éditeur `.bso` par jeu dans la bibliothèque (touche `E`/clic
 > `BSO Widescreen`, clés `w/W/s/b/B/c/C/i/I/S/o/p/m`, sauvegarde canonique),
-> lancement automatique du backend C11 depuis `Jouer` s'il existe pour la
+> journal de recompilation persistant (`recompile.log` dans le dossier du
+> projet), lancement automatique du backend C11 depuis `Jouer` s'il existe pour la
 > ROM (repli interpréteur), conservation de la config widescreen/sprites au
 > chargement d'état F9 et au rembobinage F4.
 
