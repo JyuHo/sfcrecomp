@@ -66,6 +66,8 @@ Interface graphique (option A, UI maison SDL3 en Rust) :
 - **overlay F1 en jeu** translucide à 5 onglets (Vidéo, Entrées, Audio,
   Recompilateur, Raccourcis) : résolution/filtre/aspect, mode sprites BSO,
   ports manette/souris/multitap/SuperScope, audio, télémétrie IPS ;
+- **viewers debug en jeu (F6)** : VRAM (tuiles 2/4/8bpp et Mode 7), OAM
+  (128 sprites + aperçu), CGRAM (256 couleurs), en lecture seule ;
 - **pipeline de recompilation AOT** : modale de suivi avec progression réelle
   par étape/fichier, télémétrie, logs, annulation coopérative, exécution en
   arrière-plan avec file d'attente (`R` sur une autre ROM, badge `AOT` dans

@@ -79,6 +79,9 @@ const SC_F5: c_int = 62;
 const SC_F7: c_int = 64;
 const SC_F8: c_int = 65;
 const SC_F9: c_int = 66;
+const SC_F6: c_int = 63;
+const SC_PAGEUP: c_int = 75;
+const SC_PAGEDOWN: c_int = 78;
 
 // Masques de boutons souris SDL3 (SDL_GetMouseState / GetRelativeMouseState).
 const SDL_BUTTON_LMASK: u32 = 0x01;
@@ -149,6 +152,114 @@ enum OverlayAction {
     },
     Close,
     Apply,
+}
+
+/// Pages du viewer debug en jeu (F6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DebugPage {
+    Vram = 0,
+    Oam = 1,
+    Cgram = 2,
+}
+
+impl DebugPage {
+    pub(crate) fn next(self) -> Self {
+        match self {
+            DebugPage::Vram => DebugPage::Oam,
+            DebugPage::Oam => DebugPage::Cgram,
+            DebugPage::Cgram => DebugPage::Vram,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DebugVramFormat {
+    Bpp2,
+    Bpp4,
+    Bpp8,
+    Mode7,
+}
+
+impl DebugVramFormat {
+    pub(crate) fn words_per_tile(self) -> usize {
+        match self {
+            DebugVramFormat::Bpp2 => 8,
+            DebugVramFormat::Bpp4 => 16,
+            DebugVramFormat::Bpp8 | DebugVramFormat::Mode7 => 32,
+        }
+    }
+
+    pub(crate) fn max_tiles(self) -> usize {
+        0x8000 / self.words_per_tile()
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            DebugVramFormat::Bpp2 => "2bpp planaire",
+            DebugVramFormat::Bpp4 => "4bpp planaire",
+            DebugVramFormat::Bpp8 => "8bpp planaire",
+            DebugVramFormat::Mode7 => "8bpp linéaire Mode 7",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DebugState {
+    pub(crate) page: DebugPage,
+    pub(crate) vram_format: DebugVramFormat,
+    /// Tuile 4bpp sélectionnée (0..0x800) pour la page VRAM.
+    pub(crate) vram_sel: usize,
+    /// Sprite sélectionné (0..128) pour la page OAM.
+    pub(crate) oam_sel: usize,
+    /// Couleur CGRAM sélectionnée (0..256).
+    pub(crate) cgram_sel: usize,
+}
+
+impl Default for DebugState {
+    fn default() -> Self {
+        Self {
+            page: DebugPage::Vram,
+            vram_format: DebugVramFormat::Bpp4,
+            vram_sel: 0,
+            oam_sel: 0,
+            cgram_sel: 0,
+        }
+    }
+}
+
+/// Copie de l'état PPU affiché par les viewers debug (mise à jour à chaque
+/// frame uniquement quand le viewer est ouvert).
+#[derive(Debug, Clone)]
+pub(crate) struct DebugSnapshot {
+    pub(crate) vram: Vec<u16>,
+    pub(crate) cgram: [u16; 256],
+    pub(crate) oam: [u8; 544],
+    pub(crate) bgmode: u8,
+    pub(crate) obsel: u8,
+    pub(crate) inidisp: u8,
+    pub(crate) tm: u8,
+    pub(crate) ts: u8,
+    pub(crate) setini: u8,
+    pub(crate) frame_margin: usize,
+    pub(crate) frame: u64,
+}
+
+impl DebugSnapshot {
+    pub(crate) fn new() -> Self {
+        Self {
+            vram: vec![0u16; 0x8000],
+            cgram: [0u16; 256],
+            oam: [0u8; 544],
+            bgmode: 0,
+            obsel: 0,
+            inidisp: 0,
+            tm: 0,
+            ts: 0,
+            setini: 0,
+            frame_margin: 0,
+            frame: 0,
+        }
+    }
 }
 
 type FnInit = unsafe extern "C" fn(u32) -> u8;
@@ -964,8 +1075,12 @@ pub struct Frontend {
     menu_selected: usize,
     menu_tab: usize,
     menu_hits: Vec<(f32, f32, f32, f32, OverlayAction)>,
+    /// Viewer debug VRAM/OAM/CGRAM (F6), indépendant de l'overlay F1.
+    debug_view: Option<DebugState>,
+    debug_snapshot: DebugSnapshot,
+    debug_hits: Vec<(f32, f32, f32, f32, u8)>,
     ui_click: Option<(f32, f32)>,
-    prev_hotkeys: u16,
+    prev_hotkeys: u32,
     ips: f32,
     ips_frames: u32,
     ips_t0: Instant,
@@ -1155,6 +1270,9 @@ impl Frontend {
             menu_selected: 0,
             menu_tab: 0,
             menu_hits: Vec::new(),
+            debug_view: None,
+            debug_snapshot: DebugSnapshot::new(),
+            debug_hits: Vec::new(),
             ui_click: None,
             prev_hotkeys: 0,
             ips: 0.0,
@@ -1381,18 +1499,25 @@ impl Frontend {
     }
 
     fn handle_hotkeys(&mut self) {
-        const H_F1: u16 = 1 << 0;
-        const H_F11: u16 = 1 << 1;
-        const H_F2: u16 = 1 << 2;
-        const H_F3: u16 = 1 << 3;
-        const H_ESC: u16 = 1 << 4;
-        const H_UP: u16 = 1 << 5;
-        const H_DOWN: u16 = 1 << 6;
-        const H_LEFT: u16 = 1 << 7;
-        const H_RIGHT: u16 = 1 << 8;
-        const H_ENTER: u16 = 1 << 9;
-        const H_TAB: u16 = 1 << 10;
-        let mut cur = 0u16;
+        const H_F1: u32 = 1 << 0;
+        const H_F11: u32 = 1 << 1;
+        const H_F2: u32 = 1 << 2;
+        const H_F3: u32 = 1 << 3;
+        const H_ESC: u32 = 1 << 4;
+        const H_UP: u32 = 1 << 5;
+        const H_DOWN: u32 = 1 << 6;
+        const H_LEFT: u32 = 1 << 7;
+        const H_RIGHT: u32 = 1 << 8;
+        const H_ENTER: u32 = 1 << 9;
+        const H_TAB: u32 = 1 << 10;
+        const H_F6: u32 = 1 << 11;
+        const H_PGUP: u32 = 1 << 12;
+        const H_PGDN: u32 = 1 << 13;
+        const H_1: u32 = 1 << 14;
+        const H_2: u32 = 1 << 15;
+        const H_3: u32 = 1 << 16;
+        const H_4: u32 = 1 << 17;
+        let mut cur = 0u32;
         for (sc, bit) in [
             (SC_F1, H_F1),
             (SC_F11, H_F11),
@@ -1405,6 +1530,13 @@ impl Frontend {
             (SC_RIGHT, H_RIGHT),
             (SC_RETURN, H_ENTER),
             (SC_TAB, H_TAB),
+            (SC_F6, H_F6),
+            (SC_PAGEUP, H_PGUP),
+            (SC_PAGEDOWN, H_PGDN),
+            (SC_1, H_1),
+            (SC_2, H_2),
+            (SC_3, H_3),
+            (SC_4, H_4),
         ] {
             if self.key_down(sc) {
                 cur |= bit;
@@ -1412,6 +1544,128 @@ impl Frontend {
         }
         let edges = cur & !self.prev_hotkeys;
         self.prev_hotkeys = cur;
+        if edges & H_F6 != 0 {
+            if self.debug_view.is_some() {
+                self.debug_view = None;
+                self.ui_click = None;
+            } else {
+                self.menu_open = false;
+                self.debug_view = Some(DebugState::default());
+                self.ui_click = None;
+            }
+        }
+        if self.debug_view.is_some() {
+            if let Some((cx, cy)) = self.ui_click.take() {
+                let hits = self.debug_hits.clone();
+                for (x, y, w, h, action) in hits {
+                    if cx >= x && cx < x + w && cy >= y && cy < y + h {
+                        match action {
+                            0..=2 => {
+                                if let Some(d) = self.debug_view.as_mut() {
+                                    d.page = match action {
+                                        0 => DebugPage::Vram,
+                                        1 => DebugPage::Oam,
+                                        _ => DebugPage::Cgram,
+                                    };
+                                }
+                            }
+                            3 => self.debug_view = None,
+                            _ => {}
+                        }
+                        break;
+                    }
+                }
+            }
+            if edges & (H_ESC | H_F1) != 0 {
+                self.debug_view = None;
+                self.ui_click = None;
+            } else if let Some(d) = self.debug_view.as_mut() {
+                if edges & H_TAB != 0 {
+                    d.page = d.page.next();
+                }
+                let pg_up = edges & H_PGUP != 0;
+                let pg_down = edges & H_PGDN != 0;
+                match d.page {
+                    DebugPage::Vram => {
+                        if edges & H_1 != 0 {
+                            d.vram_format = DebugVramFormat::Bpp2;
+                        }
+                        if edges & H_2 != 0 {
+                            d.vram_format = DebugVramFormat::Bpp4;
+                        }
+                        if edges & H_3 != 0 {
+                            d.vram_format = DebugVramFormat::Bpp8;
+                        }
+                        if edges & H_4 != 0 {
+                            d.vram_format = DebugVramFormat::Mode7;
+                        }
+                        let mut sel = d.vram_sel as isize;
+                        if edges & H_LEFT != 0 {
+                            sel -= 1;
+                        }
+                        if edges & H_RIGHT != 0 {
+                            sel += 1;
+                        }
+                        if edges & H_UP != 0 {
+                            sel -= 16;
+                        }
+                        if edges & H_DOWN != 0 {
+                            sel += 16;
+                        }
+                        if pg_up {
+                            sel -= 192;
+                        }
+                        if pg_down {
+                            sel += 192;
+                        }
+                        let max = d.vram_format.max_tiles();
+                        d.vram_sel = sel.clamp(0, max.saturating_sub(1) as isize) as usize;
+                    }
+                    DebugPage::Oam => {
+                        let mut sel = d.oam_sel as isize;
+                        if edges & (H_LEFT | H_UP) != 0 {
+                            sel -= 1;
+                        }
+                        if edges & (H_RIGHT | H_DOWN) != 0 {
+                            sel += 1;
+                        }
+                        if pg_up {
+                            sel -= 16;
+                        }
+                        if pg_down {
+                            sel += 16;
+                        }
+                        d.oam_sel = sel.clamp(0, 127) as usize;
+                    }
+                    DebugPage::Cgram => {
+                        let mut sel = d.cgram_sel as isize;
+                        if edges & H_LEFT != 0 {
+                            sel -= 1;
+                        }
+                        if edges & H_RIGHT != 0 {
+                            sel += 1;
+                        }
+                        if edges & H_UP != 0 {
+                            sel -= 16;
+                        }
+                        if edges & H_DOWN != 0 {
+                            sel += 16;
+                        }
+                        if pg_up {
+                            sel -= 64;
+                        }
+                        if pg_down {
+                            sel += 64;
+                        }
+                        d.cgram_sel = sel.clamp(0, 255) as usize;
+                    }
+                }
+            }
+            if edges & H_F11 != 0 {
+                self.toggle_fullscreen();
+            }
+            return;
+        }
         if edges & H_F1 != 0 {
             self.menu_open = !self.menu_open;
             if self.menu_open {
@@ -1887,6 +2141,9 @@ impl Frontend {
         if self.menu_open {
             self.draw_game_menu_overlay(win_w, win_h);
         }
+        if self.debug_view.is_some() {
+            self.draw_debug_overlay(win_w, win_h);
+        }
         // Les toasts restent visibles au-dessus de l'overlay (retour de
         // sélection de shader, sauvegarde/chargement d'état, pause…).
         self.draw_game_toast_overlay(win_w, win_h);
@@ -1997,8 +2254,26 @@ impl Frontend {
         self.present_screen();
     }
 
+    fn update_debug_snapshot(&mut self, snes: &Snes) {
+        let ppu = &snes.bus.ppu;
+        self.debug_snapshot.vram.copy_from_slice(&ppu.vram[..]);
+        self.debug_snapshot.cgram = ppu.cgram;
+        self.debug_snapshot.oam = ppu.oam;
+        self.debug_snapshot.bgmode = ppu.bgmode;
+        self.debug_snapshot.obsel = ppu.obsel;
+        self.debug_snapshot.inidisp = ppu.inidisp;
+        self.debug_snapshot.tm = ppu.tm;
+        self.debug_snapshot.ts = ppu.ts;
+        self.debug_snapshot.setini = ppu.setini;
+        self.debug_snapshot.frame_margin = ppu.frame_margin();
+        self.debug_snapshot.frame = snes.frames();
+    }
+
     /// Affiche la dernière frame rendue par `snes`.
     pub fn present(&mut self, snes: &Snes) {
+        if self.debug_view.is_some() {
+            self.update_debug_snapshot(snes);
+        }
         self.ips_frames += 1;
         let elapsed = self.ips_t0.elapsed().as_secs_f32();
         if elapsed >= 0.5 {
@@ -2270,6 +2545,37 @@ impl Frontend {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(0);
         }
+        if let Ok(page) = std::env::var("SFCRECOMP_UI_DEBUG_PAGE") {
+            let page = match page.to_ascii_lowercase().as_str() {
+                "oam" => DebugPage::Oam,
+                "cgram" => DebugPage::Cgram,
+                _ => DebugPage::Vram,
+            };
+            let mut state = DebugState {
+                page,
+                ..DebugState::default()
+            };
+            if let Ok(fmt) = std::env::var("SFCRECOMP_UI_DEBUG_FORMAT") {
+                state.vram_format = match fmt.to_ascii_lowercase().as_str() {
+                    "2bpp" | "2" => DebugVramFormat::Bpp2,
+                    "8bpp" | "8" => DebugVramFormat::Bpp8,
+                    "mode7" | "m7" => DebugVramFormat::Mode7,
+                    _ => DebugVramFormat::Bpp4,
+                };
+            }
+            if let Ok(v) = std::env::var("SFCRECOMP_UI_DEBUG_SEL") {
+                if let Ok(n) = v.parse::<usize>() {
+                    match page {
+                        DebugPage::Vram => {
+                            state.vram_sel = n.min(state.vram_format.max_tiles() - 1)
+                        }
+                        DebugPage::Oam => state.oam_sel = n.min(127),
+                        DebugPage::Cgram => state.cgram_sel = n.min(255),
+                    }
+                }
+            }
+            self.debug_view = Some(state);
+        }
         let mut next_frame = Instant::now() + frame_period;
         let mut applied_devices = self.port_devices;
         let mut applied_ws_sprites = self.settings.ws_sprites;
@@ -2320,7 +2626,7 @@ impl Frontend {
             const SB_F9: u16 = 1 << 4;
             const SB_D1: u16 = 1 << 5;
             let mut state_mask = 0u16;
-            if !self.menu_open {
+            if !self.menu_open && self.debug_view.is_none() {
                 for (sc, bit) in [
                     (SC_F4, SB_F4),
                     (SC_F5, SB_F5),
@@ -2472,7 +2778,11 @@ impl Frontend {
                 continue;
             }
 
-            let kb = if self.menu_open { 0 } else { self.read_keys() };
+            let kb = if self.menu_open || self.debug_view.is_some() {
+                0
+            } else {
+                self.read_keys()
+            };
             let pads = self.poll_gamepads();
             let mut mouse_rel: Option<(i16, i16, u32)> = None;
             for port in 0..2 {

@@ -26,7 +26,7 @@ use sfcrecomp_core::widescreen::{
     parse_bso,
 };
 
-use super::{FRect, Frontend, InputDevice, SDL_EVENT_QUIT, glyph_rows};
+use super::{DebugPage, DebugVramFormat, FRect, Frontend, InputDevice, SDL_EVENT_QUIT, glyph_rows};
 
 // Scancodes SDL3 utilisés par la bibliothèque.
 const SC_E: c_int = 8;
@@ -1337,6 +1337,124 @@ fn text_width(text: &str, style: TextStyle) -> f32 {
         w += if ch == ' ' { 4.0 } else { 6.0 } * style.sx;
     }
     if w > 0.0 { w - style.sx } else { 0.0 }
+}
+
+const OAM_WIDTH: [u8; 16] = [8, 8, 8, 16, 16, 32, 16, 16, 16, 32, 64, 32, 64, 64, 32, 32];
+const OAM_HEIGHT: [u8; 16] = [8, 8, 8, 16, 16, 32, 32, 32, 16, 32, 64, 32, 64, 64, 64, 32];
+
+fn cgram_rgb(word: u16) -> (u8, u8, u8) {
+    let expand = |c: u16| -> u8 {
+        let c = (c & 0x1F) as u8;
+        (c << 3) | (c >> 2)
+    };
+    (expand(word), expand(word >> 5), expand(word >> 10))
+}
+
+/// Pixel (x, y) d'une tuile VRAM dans le format demandé, `word_base` étant le
+/// premier mot de la tuile (2/4/8bpp planaire ou 8bpp linéaire Mode 7).
+fn decode_vram_pixel(
+    vram: &[u16],
+    format: DebugVramFormat,
+    word_base: usize,
+    x: usize,
+    y: usize,
+) -> u8 {
+    if vram.is_empty() || x > 7 || y > 7 {
+        return 0;
+    }
+    match format {
+        DebugVramFormat::Mode7 => {
+            let byte_off = y * 8 + x;
+            let w = vram[(word_base + byte_off / 2) & 0x7FFF];
+            if byte_off & 1 == 0 {
+                (w & 0xFF) as u8
+            } else {
+                (w >> 8) as u8
+            }
+        }
+        DebugVramFormat::Bpp2 => {
+            let w = vram[(word_base + y) & 0x7FFF];
+            let shift = 7 - x;
+            (((w >> shift) & 1) as u8) | ((((w >> (shift + 8)) & 1) as u8) << 1)
+        }
+        DebugVramFormat::Bpp4 => {
+            let w0 = vram[(word_base + y) & 0x7FFF];
+            let w1 = vram[(word_base + 8 + y) & 0x7FFF];
+            let shift = 7 - x;
+            let lo = ((w0 >> shift) & 1) as u8 | ((((w0 >> (shift + 8)) & 1) as u8) << 1);
+            let hi = ((w1 >> shift) & 1) as u8 | ((((w1 >> (shift + 8)) & 1) as u8) << 1);
+            lo | (hi << 2)
+        }
+        DebugVramFormat::Bpp8 => {
+            let mut color = 0u8;
+            for g in 0..4usize {
+                let w = vram[(word_base + g * 8 + y) & 0x7FFF];
+                let shift = 7 - x;
+                color |= (((w >> shift) & 1) as u8) << (g * 2);
+                color |= (((w >> (shift + 8)) & 1) as u8) << (g * 2 + 1);
+            }
+            color
+        }
+    }
+}
+
+fn decode_4bpp_pixel(vram: &[u16], word_base: usize, x: usize, y: usize) -> u8 {
+    decode_vram_pixel(vram, DebugVramFormat::Bpp4, word_base, x, y)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct OamDecoded {
+    x9: u16,
+    y: u8,
+    tile: u16,
+    palette: u8,
+    priority: u8,
+    hflip: bool,
+    vflip: bool,
+    width: u8,
+    height: u8,
+    table2: bool,
+    x_msb: bool,
+    flags: u8,
+}
+
+fn decode_oam_entry(oam: &[u8; 544], obsel: u8, index: usize) -> OamDecoded {
+    let base = (index & 0x7F) * 4;
+    let x_low = u16::from(oam[base]);
+    let y = oam[base + 1];
+    let tile_low = oam[base + 2];
+    let flags = oam[base + 3];
+    let high = (oam[0x200 | ((index & 0x7F) >> 2)] >> ((index << 1) & 6)) & 3;
+    let x_msb = high & 1 != 0;
+    let mode = ((obsel >> 5) & 7) | ((high & 2) << 2);
+    OamDecoded {
+        x9: x_low | (if x_msb { 0x100 } else { 0 }),
+        y,
+        tile: u16::from(tile_low) | (u16::from(flags & 1) << 8),
+        palette: (flags >> 1) & 7,
+        priority: (flags >> 4) & 3,
+        hflip: flags & 0x40 != 0,
+        vflip: flags & 0x80 != 0,
+        width: OAM_WIDTH[mode as usize],
+        height: OAM_HEIGHT[mode as usize],
+        table2: flags & 1 != 0,
+        x_msb,
+        flags,
+    }
+}
+
+/// Adresse VRAM (en mots) du premier mot d'une tuile 4bpp d'un sprite OAM.
+fn sprite_tile_word_base(obsel: u8, tile: u16, table2: bool, col: usize, row: usize) -> usize {
+    let base = ((obsel & 7) as usize) << 13;
+    let offset = if table2 {
+        ((((obsel >> 3) & 3) as usize) + 1) << 12
+    } else {
+        0
+    };
+    let tile_row = ((((tile & 0xF0) >> 4) as usize) + row) & 0x0F;
+    let tile_col = (((tile & 0x0F) as usize) + col) & 0x0F;
+    let tile_index = (tile_row << 4) | tile_col;
+    (base + offset + (tile_index << 4)) & 0x7FFF
 }
 
 impl<'a> Ui<'a> {
@@ -6001,6 +6119,571 @@ impl Frontend {
         self.settings.save();
     }
 
+    pub(super) fn draw_debug_overlay(&mut self, win_w: i32, win_h: i32) {
+        let k = (win_h as f32 / 734.0).max(0.35);
+        let lw = win_w as f32 / k;
+        let lh = win_h as f32 / k;
+        let Some(debug_state) = self.debug_view.as_ref() else {
+            return;
+        };
+        let page = debug_state.page;
+        let vram_sel = debug_state.vram_sel;
+        let oam_sel = debug_state.oam_sel;
+        let cgram_sel = debug_state.cgram_sel;
+        let mut hits: Vec<(f32, f32, f32, f32, u8)> = Vec::new();
+        {
+            let ui = Ui::new(self, k);
+            let snap = &self.debug_snapshot;
+            ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 150);
+            let panel_w = (lw - 100.0).clamp(760.0, 940.0);
+            let panel_h = (lh - 110.0).clamp(500.0, 560.0);
+            let px = ((lw - panel_w) * 0.5).max(10.0);
+            let py = ((lh - panel_h) * 0.5).max(10.0);
+            ui.rounded_alpha(
+                px + 2.0,
+                py + 6.0,
+                panel_w,
+                panel_h,
+                [18.0; 4],
+                (0, 0, 0),
+                110,
+            );
+            ui.rounded_border(
+                px,
+                py,
+                panel_w,
+                panel_h,
+                [16.0; 4],
+                1.4,
+                (55, 66, 88),
+                (16, 21, 31),
+            );
+            ui.text(
+                px + 24.0,
+                py + 16.0,
+                "VIEWERS DEBUG",
+                STYLE_HEADING,
+                (246, 249, 255),
+            );
+            let subtitle = format!(
+                "Frame {} — BGMODE={:02X} TM={:02X} TS={:02X} INIDISP={:02X} OBSEL={:02X} SETINI={:02X} marge={}",
+                snap.frame,
+                snap.bgmode,
+                snap.tm,
+                snap.ts,
+                snap.inidisp,
+                snap.obsel,
+                snap.setini,
+                snap.frame_margin
+            );
+            let subtitle = Ui::fit_text(&subtitle, STYLE_SMALL, panel_w - 110.0);
+            ui.text(
+                px + 24.0,
+                py + 44.0,
+                &subtitle,
+                STYLE_SMALL,
+                (132, 146, 168),
+            );
+            let close_cx = px + panel_w - 28.0;
+            let close_cy = py + 28.0;
+            ui.line(
+                close_cx - 5.0,
+                close_cy - 5.0,
+                close_cx + 5.0,
+                close_cy + 5.0,
+                1.8,
+                (160, 173, 194),
+            );
+            ui.line(
+                close_cx + 5.0,
+                close_cy - 5.0,
+                close_cx - 5.0,
+                close_cy + 5.0,
+                1.8,
+                (160, 173, 194),
+            );
+            hits.push((close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 3));
+
+            let tabs = [
+                ("VRAM", DebugPage::Vram),
+                ("OAM", DebugPage::Oam),
+                ("CGRAM", DebugPage::Cgram),
+            ];
+            let mut tx = px + 24.0;
+            let tab_y = py + 68.0;
+            for (i, (label, tab_page)) in tabs.iter().enumerate() {
+                let active = *tab_page == page;
+                let tw = text_width(label, STYLE_BODY);
+                ui.text(
+                    tx,
+                    tab_y,
+                    label,
+                    STYLE_BODY,
+                    if active {
+                        (245, 248, 255)
+                    } else {
+                        (128, 142, 165)
+                    },
+                );
+                if active {
+                    ui.rounded(tx, tab_y + 21.0, tw, 2.0, [1.0; 4], C_ACCENT);
+                }
+                hits.push((tx - 6.0, tab_y - 8.0, tw + 12.0, 34.0, i as u8));
+                tx += tw + 28.0;
+            }
+            ui.fill(px + 20.0, py + 100.0, panel_w - 40.0, 1.0, (40, 49, 66));
+
+            let body_x = px + 24.0;
+            let body_y = py + 110.0;
+            let body_w = panel_w - 48.0;
+            match page {
+                DebugPage::Vram => {
+                    const COLS: usize = 16;
+                    const ROWS: usize = 12;
+                    const CELL: f32 = 28.0;
+                    const TILE: f32 = 24.0;
+                    const PIXEL: f32 = 3.0;
+                    let fmt = debug_state.vram_format;
+                    let words_per_tile = fmt.words_per_tile();
+                    let max_tiles = fmt.max_tiles();
+                    let vram_sel = vram_sel.min(max_tiles.saturating_sub(1));
+                    let per_page = COLS * ROWS;
+                    let page_start = (vram_sel / per_page) * per_page;
+                    let grid_w = COLS as f32 * CELL;
+                    let grid_h = ROWS as f32 * CELL;
+                    let mut bg = Vec::with_capacity(per_page);
+                    let max_colors = match fmt {
+                        DebugVramFormat::Bpp2 => 4,
+                        DebugVramFormat::Bpp4 => 16,
+                        DebugVramFormat::Bpp8 | DebugVramFormat::Mode7 => 256,
+                    };
+                    let mut buckets: Vec<Vec<FRect>> =
+                        (0..max_colors).map(|_| Vec::new()).collect();
+                    for idx in 0..per_page {
+                        let tile_idx = page_start + idx;
+                        if tile_idx >= max_tiles {
+                            break;
+                        }
+                        let col = idx % COLS;
+                        let row = idx / COLS;
+                        let cx = body_x + col as f32 * CELL;
+                        let cy = body_y + row as f32 * CELL;
+                        bg.push(FRect {
+                            x: cx,
+                            y: cy,
+                            w: TILE,
+                            h: TILE,
+                        });
+                        let word_base = tile_idx * words_per_tile;
+                        for py_pix in 0..8 {
+                            for px_pix in 0..8 {
+                                let c =
+                                    decode_vram_pixel(&snap.vram, fmt, word_base, px_pix, py_pix);
+                                if c == 0 {
+                                    continue;
+                                }
+                                buckets[c as usize].push(FRect {
+                                    x: cx + px_pix as f32 * PIXEL,
+                                    y: cy + py_pix as f32 * PIXEL,
+                                    w: PIXEL,
+                                    h: PIXEL,
+                                });
+                            }
+                        }
+                    }
+                    ui.fill_logical(&bg, (11, 15, 24), 255);
+                    for c in 1..max_colors {
+                        let rgb = cgram_rgb(snap.cgram[c]);
+                        ui.fill_logical(&buckets[c], rgb, 255);
+                    }
+                    let sel_page = vram_sel.saturating_sub(page_start);
+                    if sel_page < per_page {
+                        let col = sel_page % COLS;
+                        let row = sel_page / COLS;
+                        let cx = body_x + col as f32 * CELL - 1.0;
+                        let cy = body_y + row as f32 * CELL - 1.0;
+                        let bw = TILE + 2.0;
+                        ui.fill(cx, cy, bw, 2.0, C_ACCENT);
+                        ui.fill(cx, cy + bw - 2.0, bw, 2.0, C_ACCENT);
+                        ui.fill(cx, cy, 2.0, bw, C_ACCENT);
+                        ui.fill(cx + bw - 2.0, cy, 2.0, bw, C_ACCENT);
+                    }
+                    ui.fill(body_x, body_y, grid_w, 1.0, (43, 52, 70));
+                    ui.fill(body_x, body_y + grid_h - 1.0, grid_w, 1.0, (43, 52, 70));
+                    ui.fill(body_x, body_y, 1.0, grid_h, (43, 52, 70));
+                    ui.fill(body_x + grid_w - 1.0, body_y, 1.0, grid_h, (43, 52, 70));
+
+                    let right_x = body_x + grid_w + 24.0;
+                    let _right_w = body_x + body_w - right_x;
+                    let title = format!("VRAM — {}", fmt.label());
+                    ui.text(right_x, body_y, &title, STYLE_BODY, (242, 247, 255));
+                    let pages = max_tiles.div_ceil(per_page);
+                    let mut lines: Vec<(String, (u8, u8, u8))> = Vec::new();
+                    lines.push((
+                        format!(
+                            "Page {}/{} — tuiles 0x{:03X}..0x{:03X}",
+                            page_start / per_page + 1,
+                            pages,
+                            page_start,
+                            (page_start + per_page - 1).min(max_tiles - 1)
+                        ),
+                        (176, 190, 212),
+                    ));
+                    lines.push((
+                        format!("Tuile sélectionnée : 0x{vram_sel:03X} / {max_tiles}"),
+                        (206, 220, 245),
+                    ));
+                    let word_base = vram_sel * words_per_tile;
+                    lines.push((
+                        format!(
+                            "Mots VRAM : 0x{word_base:04X}..0x{:04X}",
+                            word_base + words_per_tile.min(16) - 1
+                        ),
+                        (176, 190, 212),
+                    ));
+                    lines.push((String::new(), (176, 190, 212)));
+                    lines.push(("Mots de la tuile :".to_string(), (140, 154, 178)));
+                    for row in 0..(words_per_tile / 4).min(4) {
+                        let mut line = format!("  {:04X} :", word_base + row * 4);
+                        for j in 0..4 {
+                            let w = snap.vram[(word_base + row * 4 + j) & 0x7FFF];
+                            line.push_str(&format!(" {w:04X}"));
+                        }
+                        lines.push((line, (210, 222, 240)));
+                    }
+                    lines.push((String::new(), (176, 190, 212)));
+                    lines.push((
+                        "Flèches : tuile (16 par ligne)".to_string(),
+                        (120, 134, 158),
+                    ));
+                    lines.push((
+                        "PgUp/PgDn : page de 192 tuiles".to_string(),
+                        (120, 134, 158),
+                    ));
+                    lines.push((
+                        "1/2/3/4 : 2bpp / 4bpp / 8bpp / Mode 7".to_string(),
+                        (120, 134, 158),
+                    ));
+                    for (i, (line, color)) in lines.iter().enumerate() {
+                        let fit = Ui::fit_text(line, STYLE_SMALL, _right_w);
+                        ui.text(
+                            right_x,
+                            body_y + 30.0 + i as f32 * 18.0,
+                            &fit,
+                            STYLE_SMALL,
+                            *color,
+                        );
+                    }
+                }
+                DebugPage::Oam => {
+                    const ROWS: usize = 16;
+                    const ROW_H: f32 = 21.0;
+                    let table_w = 466.0;
+                    let headers = [
+                        ("IDX", 0.0),
+                        ("X9", 48.0),
+                        ("Y", 100.0),
+                        ("TILE", 146.0),
+                        ("PAL", 204.0),
+                        ("PRI", 244.0),
+                        ("TAILLE", 286.0),
+                        ("FLIP", 380.0),
+                    ];
+                    for (label, dx) in headers {
+                        ui.text(body_x + dx, body_y, label, STYLE_SMALL, (120, 134, 158));
+                    }
+                    let start = (oam_sel / ROWS) * ROWS;
+                    for row in 0..ROWS {
+                        let idx = start + row;
+                        if idx >= 128 {
+                            break;
+                        }
+                        let ry = body_y + 20.0 + row as f32 * ROW_H;
+                        let selected = idx == oam_sel;
+                        if selected {
+                            ui.rounded_alpha(
+                                body_x - 6.0,
+                                ry - 2.0,
+                                table_w + 8.0,
+                                ROW_H - 2.0,
+                                [6.0; 4],
+                                (30, 42, 66),
+                                210,
+                            );
+                        }
+                        let d = decode_oam_entry(&snap.oam, snap.obsel, idx);
+                        let flip = match (d.hflip, d.vflip) {
+                            (true, true) => "HV",
+                            (true, false) => "H",
+                            (false, true) => "V",
+                            (false, false) => "-",
+                        };
+                        let color = if selected {
+                            (242, 247, 255)
+                        } else {
+                            (204, 216, 236)
+                        };
+                        ui.text(body_x, ry, &format!("{idx:03}"), STYLE_SMALL, color);
+                        ui.text(
+                            body_x + 48.0,
+                            ry,
+                            &format!("{:03}", d.x9),
+                            STYLE_SMALL,
+                            color,
+                        );
+                        ui.text(
+                            body_x + 100.0,
+                            ry,
+                            &format!("{:03}", d.y),
+                            STYLE_SMALL,
+                            color,
+                        );
+                        ui.text(
+                            body_x + 146.0,
+                            ry,
+                            &format!("{:03X}", d.tile),
+                            STYLE_SMALL,
+                            color,
+                        );
+                        ui.text(
+                            body_x + 204.0,
+                            ry,
+                            &format!("{}", d.palette),
+                            STYLE_SMALL,
+                            color,
+                        );
+                        ui.text(
+                            body_x + 244.0,
+                            ry,
+                            &format!("{}", d.priority),
+                            STYLE_SMALL,
+                            color,
+                        );
+                        ui.text(
+                            body_x + 286.0,
+                            ry,
+                            &format!("{}x{}", d.width, d.height),
+                            STYLE_SMALL,
+                            color,
+                        );
+                        ui.text(body_x + 380.0, ry, flip, STYLE_SMALL, color);
+                    }
+
+                    let right_x = body_x + table_w + 24.0;
+                    let right_w = body_x + body_w - right_x;
+                    let d = decode_oam_entry(&snap.oam, snap.obsel, oam_sel);
+                    ui.text(
+                        right_x,
+                        body_y,
+                        &format!("OAM — sprite {oam_sel:03} / 128"),
+                        STYLE_BODY,
+                        (242, 247, 255),
+                    );
+                    let lines = [
+                        format!("X9={:03} (0x{:03X})  Y={:03}", d.x9, d.x9, d.y),
+                        format!(
+                            "Tuile={:03X}  Pal={}  Prio={}",
+                            d.tile, d.palette, d.priority
+                        ),
+                        format!(
+                            "Taille={}x{}  Table2={}  Flags=0x{:02X}",
+                            d.width, d.height, d.table2 as u8, d.flags
+                        ),
+                        format!(
+                            "Hflip={}  Vflip={}  X8={}",
+                            d.hflip as u8, d.vflip as u8, d.x_msb as u8
+                        ),
+                    ];
+                    for (i, line) in lines.iter().enumerate() {
+                        let fit = Ui::fit_text(line, STYLE_SMALL, right_w);
+                        ui.text(
+                            right_x,
+                            body_y + 30.0 + i as f32 * 18.0,
+                            &fit,
+                            STYLE_SMALL,
+                            (176, 190, 212),
+                        );
+                    }
+                    let box_size = 160.0f32;
+                    let box_x = right_x;
+                    let box_y = body_y + 116.0;
+                    ui.rounded_border(
+                        box_x,
+                        box_y,
+                        box_size,
+                        box_size,
+                        [8.0; 4],
+                        1.1,
+                        (45, 55, 76),
+                        (9, 12, 20),
+                    );
+                    let w = d.width as usize;
+                    let h = d.height as usize;
+                    let scale = if w.max(h) <= 32 { 3.0 } else { 2.0 };
+                    let ox = box_x + ((box_size - w as f32 * scale) * 0.5).floor();
+                    let oy = box_y + ((box_size - h as f32 * scale) * 0.5).floor();
+                    let mut buckets: [Vec<FRect>; 16] = std::array::from_fn(|_| Vec::new());
+                    for sy in 0..h {
+                        for sx in 0..w {
+                            let src_x = if d.hflip { w - 1 - sx } else { sx };
+                            let src_y = if d.vflip { h - 1 - sy } else { sy };
+                            let col = src_x / 8;
+                            let row = src_y / 8;
+                            let base =
+                                sprite_tile_word_base(snap.obsel, d.tile, d.table2, col, row);
+                            let c = decode_4bpp_pixel(&snap.vram, base, src_x % 8, src_y % 8);
+                            if c == 0 {
+                                continue;
+                            }
+                            buckets[c as usize].push(FRect {
+                                x: ox + sx as f32 * scale,
+                                y: oy + sy as f32 * scale,
+                                w: scale,
+                                h: scale,
+                            });
+                        }
+                    }
+                    for c in 1..16usize {
+                        let word = snap.cgram[128 + (d.palette as usize) * 16 + c.min(15)];
+                        let rgb = cgram_rgb(word);
+                        ui.fill_logical(&buckets[c], rgb, 255);
+                    }
+                    ui.text(
+                        right_x,
+                        box_y + box_size + 8.0,
+                        "Aperçu 4bpp — flèches : sprite / PgUp-PgDn : ±16",
+                        STYLE_SMALL,
+                        (120, 134, 158),
+                    );
+                }
+                DebugPage::Cgram => {
+                    const COLS: usize = 16;
+                    const CELL_W: f32 = 26.0;
+                    const CELL_H: f32 = 20.0;
+                    const SWATCH_W: f32 = 24.0;
+                    const SWATCH_H: f32 = 18.0;
+                    let grid_w = COLS as f32 * CELL_W;
+                    let grid_h = 16.0 * CELL_H;
+                    for (idx, &word) in snap.cgram.iter().enumerate() {
+                        let col = idx % COLS;
+                        let row = idx / COLS;
+                        let x = body_x + col as f32 * CELL_W;
+                        let y = body_y + row as f32 * CELL_H;
+                        ui.fill(x, y, SWATCH_W, SWATCH_H, cgram_rgb(word));
+                    }
+                    let col = cgram_sel % COLS;
+                    let row = cgram_sel / COLS;
+                    let sx = body_x + col as f32 * CELL_W - 1.0;
+                    let sy = body_y + row as f32 * CELL_H - 1.0;
+                    let bw = SWATCH_W + 2.0;
+                    let bh = SWATCH_H + 2.0;
+                    ui.fill(sx, sy, bw, 2.0, (255, 255, 255));
+                    ui.fill(sx, sy + bh - 2.0, bw, 2.0, (255, 255, 255));
+                    ui.fill(sx, sy, 2.0, bh, (255, 255, 255));
+                    ui.fill(sx + bw - 2.0, sy, 2.0, bh, (255, 255, 255));
+                    ui.fill(body_x - 2.0, body_y - 2.0, grid_w + 4.0, 1.0, (43, 52, 70));
+                    ui.fill(
+                        body_x - 2.0,
+                        body_y + grid_h + 1.0,
+                        grid_w + 4.0,
+                        1.0,
+                        (43, 52, 70),
+                    );
+                    ui.fill(body_x - 2.0, body_y - 2.0, 1.0, grid_h + 4.0, (43, 52, 70));
+                    ui.fill(
+                        body_x + grid_w + 1.0,
+                        body_y - 2.0,
+                        1.0,
+                        grid_h + 4.0,
+                        (43, 52, 70),
+                    );
+
+                    let right_x = body_x + grid_w + 24.0;
+                    let right_w = body_x + body_w - right_x;
+                    let word = snap.cgram[cgram_sel];
+                    let (r, g, b) = cgram_rgb(word);
+                    ui.text(
+                        right_x,
+                        body_y,
+                        &format!("CGRAM — couleur 0x{cgram_sel:02X}"),
+                        STYLE_BODY,
+                        (242, 247, 255),
+                    );
+                    let lines = [
+                        format!("Palette {}  entrée {}", cgram_sel / 16, cgram_sel % 16),
+                        format!("BGR555 : 0x{word:04X}"),
+                        format!("RGB : R={r:3} G={g:3} B={b:3}"),
+                        format!("#{r:02X}{g:02X}{b:02X}"),
+                    ];
+                    for (i, line) in lines.iter().enumerate() {
+                        let fit = Ui::fit_text(line, STYLE_SMALL, right_w);
+                        ui.text(
+                            right_x,
+                            body_y + 30.0 + i as f32 * 18.0,
+                            &fit,
+                            STYLE_SMALL,
+                            (176, 190, 212),
+                        );
+                    }
+                    ui.rounded_border(
+                        right_x,
+                        body_y + 112.0,
+                        128.0,
+                        72.0,
+                        [8.0; 4],
+                        1.1,
+                        (70, 82, 105),
+                        (0, 0, 0),
+                    );
+                    ui.fill(right_x + 4.0, body_y + 116.0, 120.0, 64.0, (r, g, b));
+                    ui.text(
+                        right_x,
+                        body_y + 196.0,
+                        "Flèches : couleur (16 par ligne)",
+                        STYLE_SMALL,
+                        (120, 134, 158),
+                    );
+                    ui.text(
+                        right_x,
+                        body_y + 214.0,
+                        "PgUp/PgDn : ±64",
+                        STYLE_SMALL,
+                        (120, 134, 158),
+                    );
+                }
+            }
+
+            let foot_y = py + panel_h - 32.0;
+            ui.text(
+                px + 24.0,
+                foot_y,
+                "Tab : page — Flèches : naviguer — PgUp/PgDn — F6/Échap : fermer",
+                STYLE_SMALL,
+                (112, 125, 147),
+            );
+            let pos = match page {
+                DebugPage::Vram => {
+                    let max = self
+                        .debug_view
+                        .as_ref()
+                        .map(|d| d.vram_format.max_tiles())
+                        .unwrap_or(0x800);
+                    format!("tuile {:03X}/{:X}", vram_sel.min(max - 1), max)
+                }
+                DebugPage::Oam => format!("sprite {oam_sel:03}/128"),
+                DebugPage::Cgram => format!("couleur {cgram_sel:02X}/FF"),
+            };
+            ui.text_right(
+                px + panel_w - 24.0,
+                foot_y,
+                &pos,
+                STYLE_SMALL,
+                (150, 166, 192),
+            );
+        }
+        self.debug_hits = hits;
+    }
+
     pub(super) fn draw_game_menu_overlay(&mut self, win_w: i32, win_h: i32) {
         let k = (win_h as f32 / 734.0).max(0.35);
         let lw = win_w as f32 / k;
@@ -6974,6 +7657,72 @@ mod tests {
         assert_eq!(lines[0], "ligne 500");
         assert_eq!(lines[1999], "ligne 2499");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn debug_viewers_decode_cgram_tiles_and_oam() {
+        assert_eq!(cgram_rgb(0x0000), (0, 0, 0));
+        assert_eq!(cgram_rgb(0x7FFF), (255, 255, 255));
+        assert_eq!(cgram_rgb(0x001F), (255, 0, 0));
+        assert_eq!(cgram_rgb(0x03E0), (0, 255, 0));
+        assert_eq!(cgram_rgb(0x7C00), (0, 0, 255));
+
+        let mut vram = vec![0u16; 0x8000];
+        // Tuile 4bpp : pixel (0,0) couleur 1 (plan 0 bit 7), (1,0) couleur 2
+        // (plan 1 bit 6), (0,1) couleur 4 (plan 2 bit 7), (1,1) couleur 8
+        // (plan 3 bit 6), reste transparent.
+        vram[0] = 0x0080; // plan0 bit7, plan1 0
+        vram[16] = 0x0040; // mot y=0 du second groupe : plan2 bit7, plan3 0
+        assert_eq!(decode_4bpp_pixel(&vram, 0, 0, 0), 1);
+        vram[0] |= 0x4000; // plan1 bit6 (octet haut)
+        vram[0] |= 0x0040; // plan0 bit6
+        vram[0] |= 0x0080; // plan0 bit7
+        // pixel (1,0) : plan0 bit6=1 et plan1 bit6=1 -> couleur 3.
+        assert_eq!(decode_4bpp_pixel(&vram, 0, 1, 0), 3);
+        assert_eq!(decode_4bpp_pixel(&vram, 0, 2, 0), 0);
+        // Plan 2 bit7 (mot 8) -> couleur 4 en (0,0) si plans 0/1 actifs : 1|4=5.
+        vram[8] = 0x0080;
+        assert_eq!(decode_4bpp_pixel(&vram, 0, 0, 0), 5);
+        assert_eq!(decode_4bpp_pixel(&vram, 0, 8, 0), 0);
+        // Format 2bpp : plan 0 bit7 + plan 1 bit7 (octet haut) -> couleur 3.
+        let mut v2 = vec![0u16; 16];
+        v2[0] = 0x8080;
+        assert_eq!(decode_vram_pixel(&v2, DebugVramFormat::Bpp2, 0, 0, 0), 3);
+        assert_eq!(decode_vram_pixel(&v2, DebugVramFormat::Bpp2, 0, 1, 0), 0);
+        // Format 8bpp planaire : plans 0 et 7 (groupe 3 octet haut) -> 0x81.
+        let mut v8 = vec![0u16; 32];
+        v8[0] = 0x0080;
+        v8[24] = 0x8000;
+        assert_eq!(decode_vram_pixel(&v8, DebugVramFormat::Bpp8, 0, 0, 0), 0x81);
+        // Mode 7 : octet linéaire (x=1,y=0) = octet haut du mot 0.
+        let mut v7 = vec![0u16; 32];
+        v7[0] = 0x3C12;
+        assert_eq!(
+            decode_vram_pixel(&v7, DebugVramFormat::Mode7, 0, 0, 0),
+            0x12
+        );
+        assert_eq!(
+            decode_vram_pixel(&v7, DebugVramFormat::Mode7, 0, 1, 0),
+            0x3C
+        );
+
+        let mut oam = [0u8; 544];
+        oam[0] = 0x40; // X low
+        oam[1] = 0x20; // Y
+        oam[2] = 0x12; // tuile 0x12
+        oam[3] = 0x40 | (3 << 1) | (2 << 4); // Hflip, palette 3, prio 2, table2=0
+        oam[0x200] = 0x01; // X msb pour sprite 0
+        let obsel = (3 << 5) | 1; // taille 16x16 (mode 3), base 0
+        let d = decode_oam_entry(&oam, obsel, 0);
+        assert_eq!(d.x9, 0x140);
+        assert_eq!(d.y, 0x20);
+        assert_eq!(d.tile, 0x12);
+        assert_eq!((d.palette, d.priority), (3, 2));
+        assert!(d.hflip && !d.vflip && d.x_msb);
+        assert_eq!((d.width, d.height), (16, 16));
+        assert_eq!(sprite_tile_word_base(0, 0x12, false, 0, 0), 0x120);
+        assert_eq!(sprite_tile_word_base(0, 0x12, false, 1, 0), 0x130);
+        assert_eq!(sprite_tile_word_base(0, 0x12, true, 0, 0), 0x1120);
     }
 
     #[test]

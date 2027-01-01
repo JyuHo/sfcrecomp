@@ -608,6 +608,18 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **Viewers debug VRAM/OAM/CGRAM (2027-01-01)** : panneau F6 (onglets
+  VRAM/OAM/CGRAM, snapshot PPU recopié seulement panneau ouvert, entrées jeu
+  suspendues), décodeur VRAM 2bpp/4bpp/8bpp planaire + 8bpp linéaire Mode 7,
+  vue OAM 128 entrées avec coordonnée X9/table 2/tailles `OBSEL` et aperçu
+  sprite 4bpp (palette OBJ, miroirs), grille CGRAM 256 couleurs BGR555 →
+  RGB888. Test unitaire `debug_viewers_decode_cgram_tiles_and_oam` (couleurs
+  CGRAM, pixels 2/4/8bpp/Mode 7, décodage OAM X msb/taille/flip/table 2,
+  adresse tuile sprite) ; captures SDL `offscreen` + `SDL_Renderer` sur ROM
+  locale hors dépôt (`SFCRECOMP_UI_DEBUG_PAGE=vram|oam|cgram`,
+  `SFCRECOMP_UI_DEBUG_FORMAT=mode7`) : page VRAM 4bpp et Mode 7, tableau OAM
+  avec aperçu sprite, grille CGRAM et détail couleur. Aucun changement du
+  cœur/PPU ; aucun asset versionné.
 - **Triches Game Genie / Pro Action Replay (2027-01-01)** : module cœur
   `cheats` (`Cheat::parse`, `CheatSet`, `from_text`, `discover_cheat_file`,
   `load_cheat_file`, plafond 256, doublons ignorés), hooks bus (Game Genie :

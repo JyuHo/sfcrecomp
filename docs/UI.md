@@ -165,6 +165,43 @@ Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
   ROM (même dossier `<config>/recompiled/<stem>-<hash>/`), avec repli
   interpréteur et avertissement si le manifeste/la ROM ne correspond pas.
 
+## Fenêtre 4 — Viewers debug VRAM / OAM / CGRAM (F6)
+
+La touche **F6** ouvre (ou ferme) un panneau de debug indépendant de l'overlay
+F1, superposé au jeu qui continue à tourner ; les entrées de jeu et les
+raccourcis d'état (`F4`/`F5`/`F7`/`F8`/`F9`, slots `1-5`) sont suspendus
+pendant que le panneau est ouvert (`F11` reste actif, `Échap`/`F1`/`F6` ou la
+croix ferment). L'en-tête affiche la frame courante et les registres PPU
+(`BGMODE`, `TM`, `TS`, `INIDISP`, `OBSEL`, `SETINI`, marge). Un snapshot
+VRAM/CGRAM/OAM est recopié à chaque frame uniquement quand le panneau est
+ouvert — aucune modification du PPU ni des hashes.
+
+- **Onglets** (`Tab` ou clic) : `VRAM`, `OAM`, `CGRAM`.
+- **VRAM** : grille de 16×12 tuiles (192 par page, 16×16×3 px) lues dans la
+  VRAM, palette CGRAM directe, avec cadre de sélection, mots VRAM de la tuile
+  et dump hexadécimal. `↑↓←→` déplace la tuile (16 par ligne),
+  `PgUp`/`PgDn` change de page de 192 tuiles ; les touches `1`/`2`/`3`/`4`
+  choisissent le format : `2bpp planaire`, `4bpp planaire` (défaut),
+  `8bpp planaire`, `8bpp linéaire Mode 7` (1 024 tuiles de 32 mots).
+- **OAM** : tableau des 128 sprites (16 lignes visibles, défilement par la
+  sélection) : `IDX`, `X9` (coordonnée 9 bits brute), `Y`, `TILE` (numéro 9
+  bits, table 2 comprise), `PAL`, `PRI`, `TAILLE` (`OBSEL` + bit high OAM),
+  `FLIP` (`H`/`V`/`HV`). Panneau de détail : coordonnées, tuile, palette,
+  priorité, taille, miroirs, drapeaux et **aperçu du sprite sélectionné**
+  décodé en 4bpp depuis la VRAM avec la palette OBJ `128 + 8×pal`, miroirs
+  appliqués, table de noms/second banc `OBSEL` respectés. `↑↓←→`/`PgUp`/
+  `PgDn` déplacent la sélection (±1 / ±16).
+- **CGRAM** : grille 16×16 des 256 couleurs (BGR555 → RGB888), sélection
+  `↑↓←→`/`PgUp`/`PgDn` (±1/±16/±64), panneau de détail : palette, entrée,
+  mot BGR555, composantes RGB, hexadécimal et grand échantillon.
+- Variables de contrôle pour captures : `SFCRECOMP_UI_DEBUG_PAGE=vram|oam|cgram`,
+  `SFCRECOMP_UI_DEBUG_FORMAT=2bpp|4bpp|8bpp|mode7`,
+  `SFCRECOMP_UI_DEBUG_SEL=N` (sélection initiale).
+
+Limites : viewer en lecture seule (pas d'édition VRAM/OAM/CGRAM), aperçu
+sprite limité au 4bpp OBJ standard, pas encore de vue tilemap/scroll ni de
+désassembleur autour du PC.
+
 ## Backend graphique et shaders (GLSL multi-passes)
 
 - **OpenGL 3.3 core (défaut)** : contexte créé via `SDL_GL_CreateContext`
