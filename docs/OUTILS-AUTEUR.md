@@ -150,7 +150,9 @@ sfcrecomp run --headless --frames 120 --input "none:60 start:2 right:60" \
 `--input "boutons:frames ..."` applique le masque de boutons au port 1
 (`bus.joypad1`) avant chaque frame ; boutons `b` `y` `select` `start` `up`
 `down` `left` `right` `a` `x` `l` `r` combinables par `+`, `none`/`-` pour
-aucun, dernière entrée maintenue jusqu'à la fin. Un script plus long que
+aucun, dernière entrée maintenue jusqu'à la fin. Les commentaires `#` en fin
+de ligne ou sur une ligne entière sont ignorés (un fichier script peut être
+passé via `--input "$(cat script.txt)"`). Un script plus long que
 `--frames`, un bouton inconnu ou un segment à 0 frame échoue explicitement.
 L'option est réservée à `--headless` (`--input` en mode fenêtré → erreur) ;
 elle s'utilise avec `--save-state`, `--load-state`, `--widescreen`, `--bso`

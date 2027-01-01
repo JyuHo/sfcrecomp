@@ -562,6 +562,10 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   corrigée). Tests CLI d'intégration `run_options_cli::headless_input_script_drives_joypad`
   et `load_state_reapplies_widescreen_and_bso` (ROM synthétique pilotée par B,
   état 4:3 repris en wide W64 → 384×224), test unitaire alias de porte.
+  Validation réelle locale hors dépôt sur *Aladdin* : 2585 frames wide +
+  recompilé + profil local via `--input` (commentaires `#`), reprise d'un
+  état 4:3 frame 2480 avec `--widescreen --bso` → 100/100 hashes identiques
+  au run continu (aucun hash/asset commercial versionné).
 - **UI — shader GLSL et lancement C11 (2027-01-01)** : sélecteur `Shader
   GLSL` dans l'overlay F1 (onglet Vidéo, découverte récursive triée des
   `.glslp` sous `<config>/shaders/`, plafond 64, chargement à chaud,

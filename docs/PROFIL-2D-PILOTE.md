@@ -226,6 +226,12 @@ pixel via tableaux RGB et `tools/frame-diff.py` pour les contrôles 4:3) :
      `Frontend::run_with_state` ; test CLI
      `run_options_cli::load_state_reapplies_widescreen_and_bso`
      (`W64` → 384×224, 4:3 sans `--widescreen` → 256×239).
+   - Validation réelle locale hors dépôt (2027-01-01, binaire release,
+     profil/BSo/script locaux) : le script commenté (`#`) est accepté via
+     `--input "$(cat …)"` ; 2585 frames wide + recompilé + profil sortent en
+     352×224 ; un état sauvegardé à la frame 2480 en 4:3 puis repris avec
+     `--load-state … --widescreen --bso … --recompiled … --input …` donne
+     **100/100 hashes identiques** (frames 2481..2580) au run continu wide.
 5. **Nom de clé de porte (corrigé)** : `docs/OVERRIDES.md` documente la clé
    canonique `bg_mode` ; l'alias historique `bgmode` est accepté à la lecture
    (sérialisation en `bg_mode`) et testé. Le profil local peut utiliser

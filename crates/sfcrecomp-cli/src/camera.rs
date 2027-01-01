@@ -38,21 +38,25 @@ pub fn button_bit(name: &str) -> Result<u16, String> {
 /// long que `total_frames` est refusé.
 pub fn parse_input_script(script: &str, total_frames: u32) -> Result<Vec<u16>, String> {
     let mut segments: Vec<(u16, u32)> = Vec::new();
-    for token in script.split_whitespace() {
-        let (buttons_part, frames_part) = token.split_once(':').ok_or_else(|| {
-            format!("segment d'entrées invalide `{token}` (format `boutons:frames`)")
-        })?;
-        let frames = frames_part
-            .parse::<u32>()
-            .map_err(|_| format!("nombre de frames invalide `{frames_part}` dans `{token}`"))?;
-        if frames == 0 {
-            return Err(format!("segment `{token}` avec 0 frame"));
+    for raw_line in script.lines() {
+        // Commentaires `#` jusqu'à la fin de ligne (scripts d'auteur lisibles).
+        let line = raw_line.split('#').next().unwrap_or("");
+        for token in line.split_whitespace() {
+            let (buttons_part, frames_part) = token.split_once(':').ok_or_else(|| {
+                format!("segment d'entrées invalide `{token}` (format `boutons:frames`)")
+            })?;
+            let frames = frames_part
+                .parse::<u32>()
+                .map_err(|_| format!("nombre de frames invalide `{frames_part}` dans `{token}`"))?;
+            if frames == 0 {
+                return Err(format!("segment `{token}` avec 0 frame"));
+            }
+            let mut mask = 0u16;
+            for part in buttons_part.split('+') {
+                mask |= button_bit(part)?;
+            }
+            segments.push((mask, frames));
         }
-        let mut mask = 0u16;
-        for part in buttons_part.split('+') {
-            mask |= button_bit(part)?;
-        }
-        segments.push((mask, frames));
     }
     let total_script: u32 = segments.iter().map(|(_, n)| *n).sum();
     if total_script > total_frames {
@@ -283,6 +287,15 @@ mod tests {
             ]
         );
         assert_eq!(parse_input_script("", 3).unwrap(), vec![0, 0, 0]);
+        let commented =
+            parse_input_script("# boot\nnone:1 # attente\nright:1\n# fin\n", 4).unwrap();
+        assert_eq!(commented, vec![0, 1 << 7, 1 << 7, 1 << 7]);
+        assert!(
+            parse_input_script("# seulement un commentaire\n", 2)
+                .unwrap()
+                .iter()
+                .all(|&m| m == 0)
+        );
         assert!(parse_input_script("right:5", 3).is_err());
         assert!(parse_input_script("right:0", 3).is_err());
         assert!(parse_input_script("turbo:3", 3).is_err());
