@@ -608,6 +608,19 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **UI — sélection manuelle de projet C11 (2027-01-01)** : modale `PROJETS
+  RECOMPILES` (`P`) listant `Automatique`, `Interpréteur` et les projets de
+  `<config>/recompiled/` (manifeste lu sans dlopen : titre, hash court, blocs,
+  compatibilité ROM patchée via `rom_fnv1a64`/`rom_len`) ; application
+  persistée dans `library.conf` (`proj=<rom>\t<dossier>` ou valeur vide pour
+  l'interpréteur), `Jouer` attache le projet effectif avec repli interpréteur,
+  fiche `Statut AOT` (`Compilé`/`Manuel`/`Interpréteur forcé`), badge `C11`
+  effectif et journal du projet effectif. Tests unitaires
+  `project_manifest_summary_and_aot_status` et `prefs_roundtrip` (aller-retour
+  `proj=`, y compris valeur vide) ; capture de contrôle
+  `SFCRECOMP_UI_START=projects` sur ROM locale hors dépôt avec projet
+  compatible (badges `Actuel`/`Compatible`, pied de page compact avec
+  `P Projet`).
 - **UI — recompilation en arrière-plan et file d'attente (2027-01-01)** :
   fermer la modale pipeline (`X`/`Échap`) masque le job sans l'annuler
   (badge d'en-tête cliquable `AOT xx%` / `AOT xx% (+N)`, `R` sur la ROM en

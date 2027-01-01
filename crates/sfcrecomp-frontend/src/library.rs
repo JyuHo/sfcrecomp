@@ -8,7 +8,7 @@
 //! vectoriel par rectangles ; les jaquettes sont des illustrations SNES
 //! procédurales (aucune image copyrightée dans le dépôt).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -32,6 +32,7 @@ use super::{FRect, Frontend, InputDevice, SDL_EVENT_QUIT, glyph_rows};
 const SC_E: c_int = 8;
 const SC_F: c_int = 9;
 const SC_J: c_int = 13;
+const SC_P: c_int = 19;
 const SC_S: c_int = 22;
 const SC_T: c_int = 23;
 const SC_R: c_int = 21;
@@ -220,13 +221,26 @@ struct LibraryEntry {
 struct LibraryPrefs {
     dirs: Vec<PathBuf>,
     favorites: BTreeSet<String>,
+    /// Projets C11 choisis manuellement : clé = chemin ROM, valeur = dossier
+    /// du projet ou `""` pour forcer l'interpréteur.
+    projects: BTreeMap<String, String>,
 }
 
 impl LibraryPrefs {
     fn from_text(text: &str) -> Self {
         let mut prefs = Self::default();
-        for line in text.lines() {
-            let line = line.trim();
+        for raw in text.lines() {
+            // Les lignes `proj=` peuvent finir par une tabulation suivie d'une
+            // valeur vide (interpréteur forcé) : ne pas rogner la fin.
+            if let Some(v) = raw.strip_prefix("proj=") {
+                if let Some((rom, dir)) = v.split_once('\t') {
+                    if !rom.is_empty() {
+                        prefs.projects.insert(rom.to_string(), dir.to_string());
+                    }
+                }
+                continue;
+            }
+            let line = raw.trim();
             if let Some(v) = line.strip_prefix("dir=") {
                 if !v.is_empty() && !prefs.dirs.iter().any(|d| d == Path::new(v)) {
                     prefs.dirs.push(PathBuf::from(v));
@@ -250,6 +264,13 @@ impl LibraryPrefs {
         for f in &self.favorites {
             out.push_str("fav=");
             out.push_str(f);
+            out.push('\n');
+        }
+        for (rom, dir) in &self.projects {
+            out.push_str("proj=");
+            out.push_str(rom);
+            out.push('\t');
+            out.push_str(dir);
             out.push('\n');
         }
         out
@@ -466,6 +487,7 @@ struct DetailInfo {
     patch: String,
     patch_active: bool,
     aot_compiled: bool,
+    aot_label: String,
     error: Option<String>,
     seed: u64,
 }
@@ -554,10 +576,51 @@ fn compiled_project_dir(rom: &Path) -> Option<PathBuf> {
     Some(base.join(format!("{stem}-{h:08x}")))
 }
 
-fn has_compiled_project(rom: &Path) -> bool {
-    compiled_project_dir(rom)
-        .map(|d| d.join("manifest.json").is_file())
-        .unwrap_or(false)
+fn paths_equal(a: &Path, b: &Path) -> bool {
+    a == b
+        || match (a.canonicalize(), b.canonicalize()) {
+            (Ok(x), Ok(y)) => x == y,
+            _ => false,
+        }
+}
+
+fn rom_pref_key(rom: &Path) -> String {
+    rom.to_string_lossy().into_owned()
+}
+
+/// Projet C11 effectif pour cette ROM : choix manuel (dossier ou interpréteur
+/// forcé via `""`), sinon projet par défaut du pipeline s'il existe.
+fn effective_project_dir(rom: &Path, prefs: &LibraryPrefs) -> Option<PathBuf> {
+    let key = rom_pref_key(rom);
+    match prefs.projects.get(&key).map(String::as_str) {
+        Some("") => None,
+        Some(dir) => {
+            let path = PathBuf::from(dir);
+            path.join("manifest.json").is_file().then_some(path)
+        }
+        None => compiled_project_dir(rom).filter(|d| d.join("manifest.json").is_file()),
+    }
+}
+
+/// Étiquette et état de la ligne `Statut AOT` pour cette ROM.
+fn aot_status(rom: &Path, prefs: &LibraryPrefs) -> (bool, String) {
+    let key = rom_pref_key(rom);
+    if prefs.projects.get(&key).map(String::as_str) == Some("") {
+        return (false, "Interpréteur forcé".to_string());
+    }
+    if effective_project_dir(rom, prefs).is_some() {
+        if prefs.projects.contains_key(&key) {
+            (true, "Manuel (ABI v3)".to_string())
+        } else {
+            (true, "Compilé (ABI v3)".to_string())
+        }
+    } else {
+        (false, "Non compilé".to_string())
+    }
+}
+
+fn recompile_log_path_for(rom: &Path, prefs: &LibraryPrefs) -> Option<PathBuf> {
+    effective_project_dir(rom, prefs).map(|d| d.join("recompile.log"))
 }
 
 /// Écrit le journal de recompilation dans `<projet>/recompile.log`.
@@ -566,11 +629,6 @@ fn write_recompile_log(out_dir: &Path, logs: &[String]) -> std::io::Result<PathB
     let path = out_dir.join("recompile.log");
     fs::write(&path, format!("{}\n", logs.join("\n")))?;
     Ok(path)
-}
-
-/// Chemin du journal persistant d'un projet recompilé pour cette ROM.
-fn recompile_log_path(rom: &Path) -> Option<PathBuf> {
-    compiled_project_dir(rom).map(|d| d.join("recompile.log"))
 }
 
 /// Lit un journal de recompilation (plafonné aux 2000 dernières lignes).
@@ -604,6 +662,98 @@ fn recompile_badge_label(percent: u8, queued: usize) -> String {
     } else {
         format!("AOT {}%", percent.min(100))
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProjectSummary {
+    title: String,
+    hash: String,
+    rom_len: u64,
+    abi_version: u32,
+    blocks: usize,
+}
+
+fn json_string_field(text: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)?;
+    let rest = &text[start + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let rest = rest.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => return Some(out),
+            '\\' => match chars.next()? {
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => out.push(other),
+            },
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+fn json_u64_field(text: &str, key: &str) -> Option<u64> {
+    let needle = format!("\"{key}\"");
+    let start = text.find(&needle)?;
+    let rest = &text[start + needle.len()..];
+    let colon = rest.find(':')?;
+    let rest = rest[colon + 1..].trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn read_project_summary(dir: &Path) -> Option<ProjectSummary> {
+    let text = fs::read_to_string(dir.join("manifest.json")).ok()?;
+    let title = json_string_field(&text, "title").unwrap_or_else(|| "?".to_string());
+    let hash = json_string_field(&text, "rom_fnv1a64")?;
+    let rom_len = json_u64_field(&text, "rom_len")?;
+    let abi_version = json_u64_field(&text, "abi_version").unwrap_or(0) as u32;
+    let blocks = text.matches("\"function\"").count();
+    Some(ProjectSummary {
+        title,
+        hash,
+        rom_len,
+        abi_version,
+        blocks,
+    })
+}
+
+#[derive(Debug, Clone)]
+enum ProjectChoiceKind {
+    Auto,
+    Interpreter,
+    Project { dir: PathBuf, compatible: bool },
+}
+
+type ProjectBadge = (String, (u8, u8, u8), (u8, u8, u8));
+
+#[derive(Debug, Clone)]
+struct ProjectChoice {
+    label: String,
+    detail: String,
+    badge: Option<ProjectBadge>,
+    kind: ProjectChoiceKind,
+    current: bool,
+}
+
+struct ProjectPickerState {
+    rom: PathBuf,
+    title: String,
+    choices: Vec<ProjectChoice>,
+    selected: usize,
+    scroll: usize,
+    hits: Vec<Hit>,
+    hit_use: Option<Hit>,
+    hit_cancel: Option<Hit>,
+    hit_close: Option<Hit>,
 }
 
 struct LogViewerState {
@@ -722,6 +872,7 @@ struct LibraryState {
     hit_bso: Option<Hit>,
     hit_aot: Option<Hit>,
     log_viewer: Option<LogViewerState>,
+    project_picker: Option<ProjectPickerState>,
     /// Base d'identification locale optionnelle (`SFCRECOMP_DAT`).
     dat: Option<RomDatabase>,
     dat_note: String,
@@ -1011,6 +1162,7 @@ impl LibraryState {
             hit_bso: None,
             hit_aot: None,
             log_viewer: None,
+            project_picker: None,
             dat,
             dat_note,
             frames: 0,
@@ -2037,6 +2189,7 @@ impl Frontend {
             }
             None => (false, "Aucun".to_string()),
         };
+        let (aot_compiled, aot_label) = aot_status(&entry.path, &state.prefs);
         let mut detail = DetailInfo {
             title: entry.name_display.clone(),
             file_name: display_text(&file_name).to_ascii_uppercase(),
@@ -2055,7 +2208,8 @@ impl Frontend {
             bso_summary,
             patch: patch_summary,
             patch_active,
-            aot_compiled: has_compiled_project(&entry.path),
+            aot_compiled,
+            aot_label,
             error: None,
             seed: entry.seed,
         };
@@ -2418,6 +2572,7 @@ impl Frontend {
             && !state.pipeline_open
             && state.bso_editor.is_none()
             && state.log_viewer.is_none()
+            && state.project_picker.is_none()
         {
             self.draw_toast(&ui, state, main_x, det_x, lw, footer_top, det_w);
         }
@@ -2429,6 +2584,9 @@ impl Frontend {
         }
         if state.log_viewer.is_some() {
             self.draw_log_viewer_modal(&ui, state);
+        }
+        if state.project_picker.is_some() {
+            self.draw_project_picker_modal(&ui, state);
         }
     }
 
@@ -3383,7 +3541,7 @@ impl Frontend {
 
             // Badges (C11 / BSO pour les ROMs équipées, sinon région) + taille.
             let badge_y = y + card_h - 16.0 - 22.0;
-            let compiled = has_compiled_project(&entry.path);
+            let compiled = effective_project_dir(&entry.path, &state.prefs).is_some();
             let bso_present = discover_bso(&entry.path).is_some();
             if compiled || bso_present {
                 let mut bx = title_x;
@@ -3581,14 +3739,7 @@ impl Frontend {
             ("DAT", detail.dat.clone()),
             ("BSO Widescreen", detail.bso_summary.clone()),
             ("Patch", detail.patch.clone()),
-            (
-                "Statut AOT",
-                if detail.aot_compiled {
-                    "Compilé (ABI v3)".to_string()
-                } else {
-                    "Non compilé".to_string()
-                },
-            ),
+            ("Statut AOT", detail.aot_label.clone()),
         ];
         let mut bso_hit: Option<Hit> = None;
         let mut aot_hit: Option<Hit> = None;
@@ -3712,19 +3863,30 @@ impl Frontend {
                 }
                 "Statut AOT" => {
                     if detail.aot_compiled {
+                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
                         draw_badge_right(
                             ui,
                             value_right,
                             pill_y,
-                            "Compilé (ABI v3)",
+                            &fit,
                             (24, 60, 46),
                             (126, 222, 166),
+                        );
+                    } else if value.starts_with("Interpréteur") {
+                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        draw_badge_right(
+                            ui,
+                            value_right,
+                            pill_y,
+                            &fit,
+                            (74, 53, 30),
+                            (248, 186, 98),
                         );
                     } else {
                         ui.text_right(
                             value_right - 4.0,
                             text_y,
-                            "Non compilé",
+                            value,
                             STYLE_SMALL,
                             (140, 153, 174),
                         );
@@ -4033,11 +4195,14 @@ impl Frontend {
     ) {
         ui.fill(0.0, footer_top, lw, lh - footer_top, C_HEADER);
         ui.fill(0.0, footer_top, lw, 1.0, C_BORDER);
-        let has_log = state
-            .current_entry()
-            .and_then(|e| recompile_log_path(&e.path))
-            .map(|p| p.is_file())
-            .unwrap_or(false);
+        let has_log = {
+            let prefs = &state.prefs;
+            state
+                .current_entry()
+                .and_then(|e| recompile_log_path_for(&e.path, prefs))
+                .map(|p| p.is_file())
+                .unwrap_or(false)
+        };
         let hints: Vec<(&str, &str)> = if settings {
             vec![
                 ("arrows", "Choisir"),
@@ -4057,6 +4222,7 @@ impl Frontend {
             if has_log {
                 v.push(("J", "Journal"));
             }
+            v.push(("P", "Projet"));
             v.push(("S", "Réglages"));
             v.push(("Echap", "Quitter"));
             v
@@ -4072,7 +4238,7 @@ impl Frontend {
             let key_w = if *key == "arrows" || *key == "lr" {
                 32.0
             } else {
-                text_width(&display_text(key), STYLE_SMALL) + 16.0
+                text_width(&display_text(key), STYLE_SMALL) + 12.0
             };
             ui.rounded_border(
                 x,
@@ -4098,8 +4264,8 @@ impl Frontend {
                     (208, 218, 234),
                 );
             }
-            x += key_w + 8.0;
-            x += ui.text(x, label_y, label, STYLE_BODY, (176, 188, 208)) + 20.0;
+            x += key_w + 6.0;
+            x += ui.text(x, label_y, label, STYLE_BODY, (176, 188, 208)) + 12.0;
         }
     }
 
@@ -4164,11 +4330,419 @@ impl Frontend {
         }
     }
 
+    fn open_project_picker(&self, state: &mut LibraryState) {
+        let Some(entry) = state.current_entry().cloned() else {
+            return;
+        };
+        let expected = self.load_cartridge_for_rom(&entry.path).ok().map(|cart| {
+            (
+                format!("{:016x}", sfcrecomp_recomp::codegen::fnv1a64(&cart.rom)),
+                cart.rom.len() as u64,
+            )
+        });
+        let mut projects: Vec<(PathBuf, ProjectSummary)> = Vec::new();
+        if let Some(cfg) = crate::config_path() {
+            if let Some(parent) = cfg.parent() {
+                let base = parent.join("recompiled");
+                if let Ok(read) = fs::read_dir(&base) {
+                    for e in read.flatten() {
+                        let dir = e.path();
+                        if dir.is_dir() {
+                            if let Some(summary) = read_project_summary(&dir) {
+                                projects.push((dir, summary));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        projects.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
+        let auto_dir =
+            compiled_project_dir(&entry.path).filter(|d| d.join("manifest.json").is_file());
+        let auto_summary = auto_dir.as_deref().and_then(read_project_summary);
+        let key = rom_pref_key(&entry.path);
+        let manual = state.prefs.projects.get(&key).cloned();
+        let forced_interp = manual.as_deref() == Some("");
+        let manual_dir = manual
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from);
+        let auto_detail = match (&auto_dir, &auto_summary) {
+            (Some(dir), Some(summary)) => format!(
+                "Projet par défaut : {} — {} — {} blocs",
+                dir.file_name().and_then(|n| n.to_str()).unwrap_or("projet"),
+                summary.title,
+                summary.blocks
+            ),
+            (Some(dir), None) => format!("Projet par défaut : {}", dir.display()),
+            (None, _) => "Aucun projet par défaut (interpréteur)".to_string(),
+        };
+        let mut choices = vec![
+            ProjectChoice {
+                label: "Automatique".to_string(),
+                detail: auto_detail,
+                badge: None,
+                kind: ProjectChoiceKind::Auto,
+                current: manual.is_none(),
+            },
+            ProjectChoice {
+                label: "Interpréteur (sans projet C11)".to_string(),
+                detail: "Forcer le backend interpréteur pour cette ROM".to_string(),
+                badge: None,
+                kind: ProjectChoiceKind::Interpreter,
+                current: forced_interp,
+            },
+        ];
+        for (dir, summary) in projects {
+            let compatible = expected
+                .as_ref()
+                .map(|(h, l)| *h == summary.hash && *l == summary.rom_len)
+                .unwrap_or(false);
+            let name = dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("projet")
+                .to_string();
+            let title = if summary.title.trim().is_empty() || summary.title == "?" {
+                name.clone()
+            } else {
+                summary.title.clone()
+            };
+            let hash_short: String = summary.hash.chars().take(8).collect();
+            let abi = if summary.abi_version == 3 {
+                String::new()
+            } else {
+                format!(" — ABI v{}", summary.abi_version)
+            };
+            let detail = format!(
+                "{} — {}… — {} blocs{}",
+                title, hash_short, summary.blocks, abi
+            );
+            let badge = if compatible {
+                Some(("Compatible".to_string(), (24, 60, 46), (126, 222, 166)))
+            } else {
+                Some(("Incompatible".to_string(), (74, 53, 30), (248, 186, 98)))
+            };
+            let current = manual_dir
+                .as_ref()
+                .map(|m| paths_equal(m, &dir))
+                .unwrap_or(false);
+            choices.push(ProjectChoice {
+                label: name,
+                detail,
+                badge,
+                kind: ProjectChoiceKind::Project { dir, compatible },
+                current,
+            });
+        }
+        let selected = choices.iter().position(|c| c.current).unwrap_or(0);
+        state.project_picker = Some(ProjectPickerState {
+            rom: entry.path,
+            title: entry.name_display,
+            choices,
+            selected,
+            scroll: 0,
+            hits: Vec::new(),
+            hit_use: None,
+            hit_cancel: None,
+            hit_close: None,
+        });
+        state.status.clear();
+        state.status_until = None;
+    }
+
+    fn apply_project_picker(state: &mut LibraryState) {
+        let Some(choice) = state
+            .project_picker
+            .as_ref()
+            .and_then(|p| p.choices.get(p.selected))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(rom) = state.project_picker.as_ref().map(|p| p.rom.clone()) else {
+            return;
+        };
+        let key = rom_pref_key(&rom);
+        let msg = match choice.kind {
+            ProjectChoiceKind::Auto => {
+                state.prefs.projects.remove(&key);
+                "Projet C11 : automatique".to_string()
+            }
+            ProjectChoiceKind::Interpreter => {
+                state.prefs.projects.insert(key, String::new());
+                "Projet C11 : interpréteur forcé".to_string()
+            }
+            ProjectChoiceKind::Project { dir, compatible } => {
+                if !compatible {
+                    state.set_status(
+                        format!("Projet incompatible avec la ROM : {}", choice.label),
+                        true,
+                    );
+                    return;
+                }
+                let saved = dir.to_string_lossy().into_owned();
+                state.prefs.projects.insert(key, saved);
+                format!(
+                    "Projet C11 : {}",
+                    dir.file_name().and_then(|n| n.to_str()).unwrap_or("projet")
+                )
+            }
+        };
+        state.prefs.save();
+        state.project_picker = None;
+        state.detail_for = None;
+        state.set_status(msg, false);
+    }
+
+    fn draw_project_picker_modal(&self, ui: &Ui, state: &mut LibraryState) {
+        let (ww, wh) = self.ui_window_pixels();
+        let k = (wh as f32 / 734.0).max(0.35);
+        let lw = ww as f32 / k;
+        let lh = wh as f32 / k;
+        ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 132);
+        let panel_w = (lw - 180.0).clamp(680.0, 880.0);
+        let panel_h = (lh - 150.0).clamp(400.0, 520.0);
+        let px = ((lw - panel_w) * 0.5).max(12.0);
+        let py = ((lh - panel_h) * 0.5).max(16.0);
+        ui.rounded_alpha(
+            px + 3.0,
+            py + 8.0,
+            panel_w,
+            panel_h,
+            [20.0; 4],
+            (0, 0, 0),
+            120,
+        );
+        ui.rounded_border(
+            px,
+            py,
+            panel_w,
+            panel_h,
+            [16.0; 4],
+            1.4,
+            (58, 70, 94),
+            (18, 24, 35),
+        );
+        ui.text(
+            px + 28.0,
+            py + 20.0,
+            "PROJETS RECOMPILES",
+            STYLE_HEADING,
+            (246, 249, 255),
+        );
+        let close_cx = px + panel_w - 30.0;
+        let close_cy = py + 30.0;
+        ui.line(
+            close_cx - 5.0,
+            close_cy - 5.0,
+            close_cx + 5.0,
+            close_cy + 5.0,
+            1.8,
+            (158, 172, 194),
+        );
+        ui.line(
+            close_cx + 5.0,
+            close_cy - 5.0,
+            close_cx - 5.0,
+            close_cy + 5.0,
+            1.8,
+            (158, 172, 194),
+        );
+        let close_hit = Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0);
+        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (40, 49, 66));
+
+        let Some(picker) = state.project_picker.as_mut() else {
+            return;
+        };
+        picker.hit_close = Some(close_hit);
+        let subtitle = format!(
+            "{} — {} projet(s) dans <config>/recompiled",
+            picker.title,
+            picker.choices.len().saturating_sub(2)
+        );
+        let subtitle = Ui::fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
+        ui.text(
+            px + 28.0,
+            py + 52.0,
+            &subtitle,
+            STYLE_SMALL,
+            (132, 146, 168),
+        );
+
+        let body_x = px + 24.0;
+        let body_y = py + 88.0;
+        let body_w = panel_w - 48.0;
+        let body_h = panel_h - 88.0 - 70.0;
+        ui.rounded_border(
+            body_x,
+            body_y,
+            body_w,
+            body_h,
+            [10.0; 4],
+            1.0,
+            (39, 47, 64),
+            (13, 18, 28),
+        );
+        let row_h = 44.0;
+        let rows = (((body_h - 8.0) / row_h).floor() as usize).max(1);
+        let total = picker.choices.len();
+        if picker.selected < picker.scroll {
+            picker.scroll = picker.selected;
+        }
+        if picker.selected >= picker.scroll + rows {
+            picker.scroll = picker.selected + 1 - rows;
+        }
+        let max_scroll = total.saturating_sub(rows);
+        picker.scroll = picker.scroll.min(max_scroll);
+        picker.hits.clear();
+        for i in 0..rows {
+            let idx = picker.scroll + i;
+            if idx >= total {
+                break;
+            }
+            let row_y = body_y + 4.0 + i as f32 * row_h;
+            let choice = &picker.choices[idx];
+            let selected = idx == picker.selected;
+            let bg = if selected { (30, 40, 62) } else { (22, 29, 43) };
+            let border = if selected { C_ACCENT } else { (43, 52, 70) };
+            ui.rounded_border(
+                body_x + 4.0,
+                row_y,
+                body_w - 8.0,
+                row_h - 4.0,
+                [8.0; 4],
+                1.2,
+                border,
+                bg,
+            );
+            let badge_text = if choice.current {
+                if matches!(
+                    choice.kind,
+                    ProjectChoiceKind::Project {
+                        compatible: false,
+                        ..
+                    }
+                ) {
+                    Some((
+                        "Actuel · incompatible".to_string(),
+                        (74, 53, 30),
+                        (248, 186, 98),
+                    ))
+                } else {
+                    Some(("Actuel".to_string(), (34, 44, 68), (190, 204, 255)))
+                }
+            } else {
+                choice.badge.clone()
+            };
+            let badge_w = badge_text
+                .as_ref()
+                .map(|(t, _, _)| text_width(&display_text(t), STYLE_SMALL) + 18.0)
+                .unwrap_or(0.0);
+            let text_w = body_w - 8.0 - 24.0 - badge_w - 12.0;
+            let label = Ui::fit_text(&choice.label, STYLE_BODY, text_w);
+            ui.text(
+                body_x + 16.0,
+                row_y + 6.0,
+                &label,
+                STYLE_BODY,
+                if selected {
+                    (242, 247, 255)
+                } else {
+                    (214, 224, 238)
+                },
+            );
+            let detail = Ui::fit_text(&choice.detail, STYLE_SMALL, text_w);
+            ui.text(
+                body_x + 16.0,
+                row_y + 25.0,
+                &detail,
+                STYLE_SMALL,
+                (132, 146, 168),
+            );
+            if let Some((text, bg, fg)) = badge_text {
+                draw_badge_right(ui, body_x + body_w - 16.0, row_y + 9.0, &text, bg, fg);
+            }
+            picker.hits.push(Hit::new(
+                body_x + 4.0,
+                row_y,
+                body_w - 8.0,
+                row_h - 4.0,
+                idx,
+            ));
+        }
+        if total > rows {
+            let track_x = body_x + body_w - 8.0;
+            let track_y = body_y + 8.0;
+            let track_h = body_h - 16.0;
+            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (28, 34, 48));
+            let thumb_h = ((rows as f32 / total as f32) * track_h).max(22.0);
+            let t = if max_scroll > 0 {
+                picker.scroll as f32 / max_scroll as f32
+            } else {
+                0.0
+            };
+            let thumb_y = track_y + t.clamp(0.0, 1.0) * (track_h - thumb_h);
+            ui.rounded(track_x, thumb_y, 4.0, thumb_h, [2.0; 4], C_ACCENT);
+        }
+
+        let btn_y = py + panel_h - 46.0;
+        let use_label = "Utiliser";
+        let use_w = text_width(&display_text(use_label), STYLE_SMALL) + 28.0;
+        let use_x = px + panel_w - 24.0 - use_w;
+        ui.gradient_h(
+            use_x,
+            btn_y,
+            use_w,
+            32.0,
+            [8.0; 4],
+            (78, 126, 252),
+            (110, 101, 246),
+            10,
+        );
+        ui.text_center(
+            use_x + use_w * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            use_label,
+            STYLE_SMALL,
+            (255, 255, 255),
+        );
+        picker.hit_use = Some(Hit::new(use_x, btn_y, use_w, 32.0, 0));
+        let cancel_label = "Fermer (Échap)";
+        let cancel_w = text_width(&display_text(cancel_label), STYLE_SMALL) + 28.0;
+        let cancel_x = use_x - 10.0 - cancel_w;
+        ui.rounded_border(
+            cancel_x,
+            btn_y,
+            cancel_w,
+            32.0,
+            [8.0; 4],
+            1.1,
+            (56, 67, 88),
+            (32, 39, 54),
+        );
+        ui.text_center(
+            cancel_x + cancel_w * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            cancel_label,
+            STYLE_SMALL,
+            (224, 231, 243),
+        );
+        picker.hit_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
+        ui.text(
+            px + 28.0,
+            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            "Flèches : choisir — Entrée : utiliser",
+            STYLE_SMALL,
+            (112, 125, 147),
+        );
+    }
+
     fn open_log_viewer(&self, state: &mut LibraryState) {
         let Some(entry) = state.current_entry().cloned() else {
             return;
         };
-        let Some(path) = recompile_log_path(&entry.path) else {
+        let Some(path) = recompile_log_path_for(&entry.path, &state.prefs) else {
             state.set_status("Aucun journal de recompilation pour ce jeu", true);
             return;
         };
@@ -4720,6 +5294,7 @@ impl Frontend {
             SC_END,
             SC_F11,
             SC_J,
+            SC_P,
         ];
         let mut mask = 0u32;
         for (bit, sc) in keys.iter().enumerate() {
@@ -4753,6 +5328,7 @@ impl Frontend {
         const B_END: u32 = 1 << 16;
         const B_F11: u32 = 1 << 17;
         const B_J: u32 = 1 << 18;
+        const B_P: u32 = 1 << 19;
 
         let pads = self.poll_gamepads();
         let pad = pads[0];
@@ -4777,6 +5353,79 @@ impl Frontend {
         let back = edges & B_ESCAPE != 0 || pad_back;
 
         let typed = std::mem::take(&mut state.pending_text);
+
+        if state.project_picker.is_some() {
+            if let Some((mx, my)) = state.pending_click.take() {
+                let k = state.ui_k.max(0.1);
+                let vx = mx / k;
+                let vy = my / k;
+                let (close_click, use_click, rows) = {
+                    let p = state.project_picker.as_ref()?;
+                    (
+                        p.hit_close.map(|h| h.contains(vx, vy)).unwrap_or(false)
+                            || p.hit_cancel.map(|h| h.contains(vx, vy)).unwrap_or(false),
+                        p.hit_use.map(|h| h.contains(vx, vy)).unwrap_or(false),
+                        p.hits.clone(),
+                    )
+                };
+                if close_click {
+                    state.project_picker = None;
+                    return None;
+                }
+                if use_click {
+                    Self::apply_project_picker(state);
+                    return None;
+                }
+                for hit in rows {
+                    if hit.contains(vx, vy) {
+                        if let Some(p) = state.project_picker.as_mut() {
+                            p.selected = hit.idx;
+                        }
+                        break;
+                    }
+                }
+                return None;
+            }
+            let n = state
+                .project_picker
+                .as_ref()
+                .map(|p| p.choices.len())
+                .unwrap_or(0);
+            let mut apply = false;
+            let mut close = false;
+            if let Some(p) = state.project_picker.as_mut() {
+                if up && p.selected > 0 {
+                    p.selected -= 1;
+                }
+                if down && p.selected + 1 < n {
+                    p.selected += 1;
+                }
+                if edges & B_HOME != 0 {
+                    p.selected = 0;
+                }
+                if edges & B_END != 0 {
+                    p.selected = n.saturating_sub(1);
+                }
+                if edges & B_PAGEUP != 0 {
+                    p.selected = p.selected.saturating_sub(5);
+                }
+                if edges & B_PAGEDOWN != 0 {
+                    p.selected = (p.selected + 5).min(n.saturating_sub(1));
+                }
+                if confirm {
+                    apply = true;
+                }
+                if back || edges & B_P != 0 {
+                    close = true;
+                }
+            }
+            if apply {
+                Self::apply_project_picker(state);
+            } else if close {
+                state.project_picker = None;
+            }
+            return None;
+        }
 
         if state.log_viewer.is_some() {
             if let Some((mx, my)) = state.pending_click.take() {
@@ -5028,6 +5677,10 @@ impl Frontend {
         }
         if hotkeys_allowed && edges & B_J != 0 {
             self.open_log_viewer(state);
+            return None;
+        }
+        if hotkeys_allowed && edges & B_P != 0 {
+            self.open_project_picker(state);
             return None;
         }
 
@@ -5771,7 +6424,11 @@ impl Frontend {
         }
     }
 
-    fn launch_library_game(&mut self, rom: &Path) -> Result<(), String> {
+    fn launch_library_game(
+        &mut self,
+        rom: &Path,
+        project_dir: Option<&Path>,
+    ) -> Result<(), String> {
         let cart = self.load_cartridge_for_rom(rom)?;
         let mut snes = Snes::new(cart, None);
         snes.set_port_device(0, InputDevice::Standard);
@@ -5794,18 +6451,15 @@ impl Frontend {
                 }
             }
         }
-        // Backend C11 : si un projet compile existe deja pour cette ROM
-        // (meme repertoire que le pipeline AOT), l'utiliser ; en cas de
-        // manifeste/ROM invalide, repli interpreter avec avertissement.
-        if has_compiled_project(rom) {
-            if let Some(dir) = compiled_project_dir(rom) {
-                match sfcrecomp_recomp::attach_recompiled(&mut snes, &dir) {
-                    Ok(()) => eprintln!("sfcrecomp: backend recompilé actif ({})", dir.display()),
-                    Err(e) => eprintln!(
-                        "sfcrecomp: projet recompilé {} ignoré, repli interpréteur : {e}",
-                        dir.display()
-                    ),
-                }
+        // Backend C11 : projet effectif (choix manuel ou projet par défaut
+        // du pipeline) ; en cas de manifeste/ROM invalide, repli interpréteur.
+        if let Some(dir) = project_dir {
+            match sfcrecomp_recomp::attach_recompiled(&mut snes, dir) {
+                Ok(()) => eprintln!("sfcrecomp: backend recompilé actif ({})", dir.display()),
+                Err(e) => eprintln!(
+                    "sfcrecomp: projet recompilé {} ignoré, repli interpréteur : {e}",
+                    dir.display()
+                ),
             }
         }
         self.set_state_dir_for_rom(rom);
@@ -5847,6 +6501,9 @@ impl Frontend {
         if start_mode.eq_ignore_ascii_case("log") {
             self.open_log_viewer(&mut state);
         }
+        if start_mode.eq_ignore_ascii_case("projects") {
+            self.open_project_picker(&mut state);
+        }
         let auto_pipeline = start_mode.eq_ignore_ascii_case("pipeline");
         self.quit = false;
         self.window_close = false;
@@ -5886,7 +6543,8 @@ impl Frontend {
             };
             if let Some(path) = launch {
                 state.search_focused = false;
-                if let Err(e) = self.launch_library_game(&path) {
+                let project_dir = effective_project_dir(&path, &state.prefs);
+                if let Err(e) = self.launch_library_game(&path, project_dir.as_deref()) {
                     state.set_status(e, true);
                     eprintln!("sfcrecomp: {}", state.status);
                 }
@@ -6164,11 +6822,67 @@ mod tests {
         let prefs = LibraryPrefs {
             dirs: vec![PathBuf::from("/tmp/roms"), PathBuf::from("/home/x/jeux")],
             favorites: BTreeSet::from(["/tmp/roms/a.sfc".to_string()]),
+            projects: BTreeMap::from([
+                ("/tmp/roms/a.sfc".to_string(), "/proj/a".to_string()),
+                ("/tmp/roms/b.sfc".to_string(), String::new()),
+            ]),
         };
         let text = prefs.to_text();
         let parsed = LibraryPrefs::from_text(&text);
         assert_eq!(parsed.dirs, prefs.dirs);
         assert_eq!(parsed.favorites, prefs.favorites);
+        assert_eq!(parsed.projects, prefs.projects);
+    }
+
+    #[test]
+    fn project_manifest_summary_and_aot_status() {
+        let dir =
+            std::env::temp_dir().join(format!("sfcrecomp_project_picker_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = r#"{
+  "format_version": 1,
+  "abi_version": 3,
+  "title": "Jeu \"Test\"",
+  "rom_fnv1a64": "0123456789abcdef",
+  "rom_len": 32768,
+  "blocks": [
+    {"function": "a"},
+    {"function": "b"}
+  ]
+}"#;
+        fs::write(dir.join("manifest.json"), manifest).unwrap();
+        let summary = read_project_summary(&dir).expect("manifeste");
+        assert_eq!(summary.title, "Jeu \"Test\"");
+        assert_eq!(summary.hash, "0123456789abcdef");
+        assert_eq!(summary.rom_len, 32768);
+        assert_eq!(summary.abi_version, 3);
+        assert_eq!(summary.blocks, 2);
+
+        let rom = PathBuf::from("/tmp/rom-test.sfc");
+        let key = rom_pref_key(&rom);
+        let prefs = LibraryPrefs {
+            projects: BTreeMap::from([(key.clone(), dir.to_string_lossy().into_owned())]),
+            ..LibraryPrefs::default()
+        };
+        assert_eq!(
+            effective_project_dir(&rom, &prefs).as_deref(),
+            Some(dir.as_path())
+        );
+        assert_eq!(
+            aot_status(&rom, &prefs),
+            (true, "Manuel (ABI v3)".to_string())
+        );
+        let forced = LibraryPrefs {
+            projects: BTreeMap::from([(key, String::new())]),
+            ..LibraryPrefs::default()
+        };
+        assert_eq!(effective_project_dir(&rom, &forced), None);
+        assert_eq!(
+            aot_status(&rom, &forced),
+            (false, "Interpréteur forcé".to_string())
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

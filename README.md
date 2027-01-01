@@ -58,9 +58,10 @@ Interface graphique (option A, UI maison SDL3 en Rust) :
   taille, CRC32, DAT local optionnel via `SFCRECOMP_DAT`, BSO widescreen,
   patch, statut AOT), boutons `Jouer (Entrée)` et `Recompiler (C11)` ;
   `Jouer` utilise automatiquement le backend C11 si un projet compilé existe
-  pour la ROM (repli interpréteur sinon) ; éditeur `.bso` par jeu (`E` ou clic
-  sur `BSO Widescreen`), clés `o`/`p`/ratio appliquées à l'affichage
-  (recadrage 216/224 lignes, PAR 8:7, bandes centrées hors 16:9) ;
+  pour la ROM (repli interpréteur sinon), sélection manuelle du projet C11
+  (`P`) ; éditeur `.bso` par jeu (`E` ou clic sur `BSO Widescreen`), clés
+  `o`/`p`/ratio appliquées à l'affichage (recadrage 216/224 lignes, PAR 8:7,
+  bandes centrées hors 16:9) ;
 - **overlay F1 en jeu** translucide à 5 onglets (Vidéo, Entrées, Audio,
   Recompilateur, Raccourcis) : résolution/filtre/aspect, mode sprites BSO,
   ports manette/souris/multitap/SuperScope, audio, télémétrie IPS ;

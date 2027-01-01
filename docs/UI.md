@@ -42,6 +42,20 @@ du nom de fichier, aucune image copyrightée).
   format IPS/BPS), `Statut AOT` (`Compilé (ABI v3)` si un projet C11 existe
   dans le dossier de config, cliquable pour ouvrir le journal). Boutons
   `Jouer (Entrée)` (dégradé bleu-violet) et `Recompiler (C11)`.
+- **Projets C11 (`P`)** : modale `PROJETS RECOMPILES` listant les projets de
+  `<config>/recompiled/` (manifeste lu sans charger la bibliothèque) pour la
+  ROM sélectionnée : `Automatique` (projet par défaut du pipeline ou
+  interpréteur), `Interpréteur` (force le backend interpréteur), puis chaque
+  projet avec titre, empreinte courte, nombre de blocs et badge
+  `Compatible`/`Incompatible` (comparaison `rom_fnv1a64`/`rom_len` avec la ROM
+  patchée). `↑`/`↓`/`PgUp`/`PgDn`/`Début`/`Fin`, `Entrée`/`Utiliser` applique,
+  `Échap`/`Fermer`/croix annule ; un projet incompatible est refusé avec
+  message. Le choix est persisté dans `library.conf` (`proj=<rom>\t<dossier>`,
+  valeur vide = interpréteur) et `Jouer` attache ce projet (repli interpréteur
+  avec avertissement si le chargement échoue). La fiche affiche `Statut AOT`
+  `Compilé (ABI v3)`, `Manuel (ABI v3)` ou `Interpréteur forcé` ; le badge
+  `C11` des cartes suit le projet effectif. `Statut AOT` reste cliquable pour
+  ouvrir le journal du projet effectif.
 - **Journal de recompilation (`J` ou clic sur `Statut AOT`)**, disponible dès
   qu'un projet compilé possède un `recompile.log` : modale
   `JOURNAL DE RECOMPILATION` (titre, chemin du projet, lignes colorées
@@ -234,7 +248,8 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 - `library.conf` (à côté de `settings.conf` dans
   `~/.config/sfcrecomp/`, `%APPDATA%\sfcrecomp\`,
   `~/Library/Application Support/sfcrecomp/`) : `dir=<chemin>`,
-  `fav=<chemin>`.
+  `fav=<chemin>`, `proj=<chemin ROM>\t<dossier projet>` (valeur vide =
+  interpréteur forcé pour cette ROM ; absence = projet automatique).
 - `settings.conf` : réglages vidéo globaux + `ws_sprites` (0 safe, 1 unsafe,
   2 clip), `audio_enabled` (0/1) et `shader=<chemin .glslp>` optionnel
   (relatif au dossier de configuration).
@@ -261,10 +276,10 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
     `SFCRECOMP_UI_SCREENSHOT_FRAME=N` (défaut 2) : capture BMP du tampon
     (via `SDL_RenderReadPixels`/`SDL_SaveBMP`, symboles optionnels) pour la
     bibliothèque et pour la session de jeu/overlay ;
-  - `SFCRECOMP_UI_START=settings|pipeline|bso|log` : démarre sur la page
-    Réglages, ouvre le pipeline et lance la recompilation, ouvre l'éditeur
-    BSO ou le journal de recompilation de la première ROM sélectionnée
-    (captures de contrôle) ;
+  - `SFCRECOMP_UI_START=settings|pipeline|bso|log|projects` : démarre sur la
+    page Réglages, ouvre le pipeline et lance la recompilation, ouvre
+    l'éditeur BSO, le journal de recompilation ou la modale des projets C11
+    de la première ROM sélectionnée (captures de contrôle) ;
   - `SFCRECOMP_UI_MENU_OPEN=1`, `SFCRECOMP_UI_MENU_TAB=0..4`,
     `SFCRECOMP_UI_MENU_ROW=N` : ouvre l'overlay F1 sur un onglet/ligne donnés
     (captures de contrôle).
@@ -298,7 +313,7 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 | UI-1 | Bibliothèque virtualisée, scan/import dossier, recherche/filtres/tri/favoris, réglages globaux, lancement jeu, souris/clavier/manette | ✅ |
 | Refonte maquettes | Bibliothèque + inspecteur C11 (badges, BSO/Patch/AOT), overlay F1 5 onglets, modale Pipeline AOT | ✅ |
 | UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés | partiel (overlay vidéo/entrées/audio/sprites/shader + inspecteur + éditeur BSO complet + affichage `o`/`p`/ratio du `.bso`) |
-| UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | partiel (bouton + pipeline + progression/logs/annulation + file/arrière-plan + lancement C11 automatique depuis `Jouer` + journal consultable + DAT local) |
+| UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | ✅ (pipeline + progression/logs/annulation, arrière-plan + file, journal consultable, DAT local, sélection manuelle de projet C11) |
 | UI-4 | Finitions HiDPI, icônes, retours visuels, packaging Linux/Windows/macOS (SDL3 embarqué), tests manuels | à faire |
 
 ## Limites actuelles
@@ -307,8 +322,9 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   ajout des dossiers par la CLI `library DIR` (dossiers persistés).
 - Le bouton `Jouer` utilise le backend C11 compilé s'il existe pour la ROM
   (sinon l'interpréteur) ; le chemin CLI `run --recompiled <dir>` reste
-  disponible pour forcer un projet précis. Pas encore de sélection manuelle
-  d'un autre projet compilé dans l'UI.
+  disponible pour forcer un projet précis. La sélection manuelle (`P`) liste
+  les projets présents sous `<config>/recompiled/` (pas encore de parcours
+  arbitraire du disque sans boîte de dialogue native).
 - Pas de jaquettes téléchargées, de tri par date ni de section « Récents » ;
   les visuels de cartouches sont générés procéduralement.
 - Les réglages par jeu restent portés par les fichiers `.bso`/`.overrides.json` :
