@@ -35,6 +35,14 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 sed "s/^local MAX_FRAMES = 60$/local MAX_FRAMES = ${FRAMES}/" \
   "$SCRIPT_DIR/mesen/hash_frames.lua" > "$TMP_DIR/hash_frames.lua"
 
+# Configuration jetable : sans elle, MesenCE recharge la SRAM laissée par une
+# exécution précédente (ou parallèle) d'une ROM de même nom.
+MESEN_HOME="${XDG_CONFIG_HOME:-$HOME/.config}/MesenCE"
+mkdir "$TMP_DIR/MesenCE"
+[ -f "$MESEN_HOME/settings.json" ] && cp "$MESEN_HOME/settings.json" "$TMP_DIR/MesenCE/"
+[ -d "$MESEN_HOME/Firmware" ] && ln -s "$MESEN_HOME/Firmware" "$TMP_DIR/MesenCE/Firmware"
+export XDG_CONFIG_HOME="$TMP_DIR"
+
 # --snes.DisableFrameSkipping=true est indispensable : sans lui, le mode
 # testrunner saute des rendus de frames en avance rapide et les hashes ne
 # correspondent plus aux frames émulées. RamPowerOnState=AllZeros fige l'état
