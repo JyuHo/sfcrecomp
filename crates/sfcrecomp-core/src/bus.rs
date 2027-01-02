@@ -3272,12 +3272,12 @@ mod tests {
         let mut bus = Bus::new(dsp1_cart(DspTestBoard::LoRomSmall), Region::Ntsc);
         assert!(bus.dsp1.is_some());
         // Statut prêt (bit7) dans la fenêtre SR et son miroir $A0.
-        assert_eq!(bus.cpu_read(0x20_C000), 0x80);
-        assert_eq!(bus.cpu_read(0x20_FFFF), 0x80);
-        assert_eq!(bus.cpu_read(0xA0_C123), 0x80);
+        assert_eq!(bus.cpu_read(0x20_C000), 0x84);
+        assert_eq!(bus.cpu_read(0x20_FFFF), 0x84);
+        assert_eq!(bus.cpu_read(0xA0_C123), 0x84);
         // SR en lecture seule : une écriture n'altère pas le statut.
         bus.cpu_write(0x20_C000, 0x00);
-        assert_eq!(bus.cpu_read(0x20_C000), 0x80);
+        assert_eq!(bus.cpu_read(0x20_C000), 0x84);
 
         // Commande 0x00 (multiply) : 0x4000 * 0x4000 = 0x2000.
         dsp1_write_words(&mut bus, 0x20_8000, &[0x00, 0x00, 0x40, 0x00, 0x40]);
@@ -3286,11 +3286,7 @@ mod tests {
         assert_eq!(bus.cpu_read(0x20_BFFF), 0x80, "sentinelle de fin");
         assert_eq!(
             bus.dsp1.as_ref().unwrap().phase(),
-            crate::dsp1::Dsp1Phase::WaitingCommand
-        );
-        assert_eq!(
-            bus.dsp1.as_ref().unwrap().fault(),
-            crate::dsp1::Dsp1Fault::None
+            crate::dsp1::Dsp1Phase::Idle
         );
 
         // Commande 0x04 (triangle) via le miroir $B0 : 0x0000, 0x7FFF.
@@ -3310,8 +3306,8 @@ mod tests {
     fn dsp1_hirom_and_lorom_large_windows() {
         // HiROM : DR $00-$1F:$6000-$6FFF, SR $7000-$7FFF (miroirs $80-$9F).
         let mut hi = Bus::new(dsp1_cart(DspTestBoard::HiRom), Region::Ntsc);
-        assert_eq!(hi.cpu_read(0x00_7000), 0x80);
-        assert_eq!(hi.cpu_read(0x80_7FFF), 0x80);
+        assert_eq!(hi.cpu_read(0x00_7000), 0x84);
+        assert_eq!(hi.cpu_read(0x80_7FFF), 0x84);
         dsp1_write_words(&mut hi, 0x00_6000, &[0x00, 0x00, 0x40, 0x00, 0x40]);
         assert_eq!(dsp1_read_bytes(&mut hi, 0x00_6000, 2), vec![0x00, 0x20]);
         assert_eq!(hi.cpu_read(0x80_6000), 0x80);
@@ -3321,8 +3317,8 @@ mod tests {
 
         // LoROM 2 Mio : DR $60-$6F:$0000-$3FFF, SR $4000-$7FFF.
         let mut large = Bus::new(dsp1_cart(DspTestBoard::LoRomLarge), Region::Ntsc);
-        assert_eq!(large.cpu_read(0x60_4000), 0x80);
-        assert_eq!(large.cpu_read(0xE0_7FFF), 0x80);
+        assert_eq!(large.cpu_read(0x60_4000), 0x84);
+        assert_eq!(large.cpu_read(0xE0_7FFF), 0x84);
         dsp1_write_words(&mut large, 0x60_0000, &[0x00, 0x00, 0x40, 0x00, 0x40]);
         assert_eq!(dsp1_read_bytes(&mut large, 0x60_0000, 2), vec![0x00, 0x20]);
         assert_eq!(large.cpu_read(0xE0_0000), 0x80);
@@ -3331,46 +3327,15 @@ mod tests {
     }
 
     #[test]
-    fn dsp1_reset_and_fail_closed_port_behaviour() {
+    fn dsp1_reset_abandons_the_transaction() {
         let mut bus = Bus::new(dsp1_cart(DspTestBoard::LoRomSmall), Region::Ntsc);
-        // Commande non couverte -> erreur, sortie $80, pas de commande inventée.
-        bus.cpu_write(0x20_8000, 0x06);
-        assert_eq!(
-            bus.dsp1.as_ref().unwrap().fault(),
-            crate::dsp1::Dsp1Fault::UnsupportedCommand(0x06)
-        );
-        assert_eq!(bus.cpu_read(0x20_8000), 0x80);
-        // Reset matériel : remet le protocole DSP à zéro.
-        bus.reset_machine();
-        assert_eq!(
-            bus.dsp1.as_ref().unwrap().fault(),
-            crate::dsp1::Dsp1Fault::None
-        );
-        assert_eq!(
-            bus.dsp1.as_ref().unwrap().phase(),
-            crate::dsp1::Dsp1Phase::WaitingCommand
-        );
-        // Transaction partielle puis reset : pas de fuite d'état.
         dsp1_write_words(&mut bus, 0x20_8000, &[0x00, 0x12]);
-        assert_eq!(
-            bus.dsp1.as_ref().unwrap().phase(),
-            crate::dsp1::Dsp1Phase::Collecting
-        );
+        assert_eq!(bus.cpu_read(0x20_C000), 0x90, "octet haut attendu");
         bus.reset_machine();
-        assert_eq!(
-            bus.dsp1.as_ref().unwrap().phase(),
-            crate::dsp1::Dsp1Phase::WaitingCommand
-        );
-        // Nouvelle transaction complète après reset.
+        assert_eq!(bus.cpu_read(0x20_C000), 0x84);
+        assert_eq!(bus.cpu_read(0x20_8000), 0x80);
         dsp1_write_words(&mut bus, 0x20_8000, &[0x00, 0x00, 0x40, 0x00, 0x40]);
         assert_eq!(dsp1_read_bytes(&mut bus, 0x20_8000, 2), vec![0x00, 0x20]);
-        // Une écriture DR pendant OutputReady est fail-closed (faute).
-        dsp1_write_words(&mut bus, 0x20_8000, &[0x00, 0x00, 0x40, 0x00, 0x40, 0x00]);
-        assert_eq!(
-            bus.dsp1.as_ref().unwrap().phase(),
-            crate::dsp1::Dsp1Phase::Error
-        );
-        assert_eq!(bus.cpu_read(0x20_8000), 0x80);
     }
 
     #[test]

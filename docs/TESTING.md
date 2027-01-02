@@ -640,6 +640,11 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   `snes-test-roms`, 120 frames, vidéo + audio identiques. Les campagnes
   antérieures sans entrées ne pouvaient pas détecter ce défaut : toute campagne
   interpréteur/recompilé doit désormais utiliser `--input`.
+- **DSP-1 sans firmware (2027-01-02)** : `dsp1::tests` compare chaque commande à
+  des réponses relevées sur un DSP-1B. Validation locale contre la puce émulée
+  avec firmware (calculs et protocole), contre MesenCE et entre interpréteur et
+  recompilé — voir `docs/DSP1.md`. Pour tester ce moteur malgré un firmware
+  installé, pointer `SFCRECOMP_FIRMWARE_DIR` vers un dossier vide.
 - **M6-A1 DSP-1 HLE et save states v2 (2027-01-01, commit `0f2d755`)** :
   détection cartouche header `$03..=$05` + surcharge explicite, mappings
   LoROM/HiROM DR/SR, protocole hôte et commandes mathématiques entières sans

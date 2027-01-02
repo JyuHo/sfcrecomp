@@ -39,7 +39,7 @@ Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèl
 support au cas par cas.
 
 **Statut (2027-01-01) :** M0–M4 livrés ; **M5 livré** (widescreen/BSO,
-pipeline patches/DAT, overrides, profils 2D/C5, save states v4, UI-2/UI-3,
+pipeline patches/DAT, overrides, profils 2D/C5, save states v5, UI-2/UI-3,
 replays, cheats, viewers debug, désassembleur/breakpoints, packaging
 Linux/Windows, quirks de précision) — restent la performance et les
 finitions UI-4/macOS ; **M6 ouvert** avec **M6-A1 DSP-1 HLE livré**
@@ -59,7 +59,7 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
 | Étape | Contenu | Terminé quand | État |
 |---|---|---|---|
 | 1. Filet de sécurité | Campagnes de parité et matrice de compatibilité (`tools/campagne.py`) | une commande donne un rapport par jeu | livré |
-| 2. Famille DSP | µPD77C25 avec firmware utilisateur, puis HLE DSP-1 complet sans firmware | *Super Mario Kart* et *Pilotwings* jouables | firmware livré, HLE à faire |
+| 2. Famille DSP | µPD77C25 avec firmware utilisateur, puis HLE DSP-1 complet sans firmware | *Super Mario Kart* et *Pilotwings* jouables | livré |
 | 3. Performance | LTO, profilage par composant, chemins rapides PPU/APU, accès ROM/WRAM directs depuis le C | recompilé au moins 25 % plus rapide (objectif à confirmer par le profilage) | à faire |
 | 4. Version 0.2 | finitions UI-4, SDL3 embarqué, migration des save states | installation et jeu sans terminal, Linux et Windows | à faire |
 | 5. SA-1 | second 65816, interprété puis recompilé | *Super Mario RPG*, *Kirby Super Star* jouables | à faire |
@@ -70,6 +70,10 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
 Ce plan fixe les priorités ; les jalons M0 à M6 ci-dessous gardent le détail.
 
 ### Points d'arrêt récents (à relire rapidement)
+
+- **2027-01-02 — DSP-1 sans firmware** : les 32 commandes réécrites, réponses
+  identiques à celles d'un DSP-1B ; *Super Mario Kart* et *Pilotwings* jouables
+  sans firmware, save states v5 — voir `docs/DSP1.md`.
 
 - **2027-01-02 — DSP-1/2/3/4 avec firmware utilisateur** : interpréteur
   µPD77C25, 11 jeux sur 11 identiques à MesenCE (600 frames), save states v4,
@@ -591,7 +595,7 @@ outil utilisable au quotidien.
 
 - Mappings exotiques : ExHiROM, cartouches à tailles/miroirs particuliers.
 - Coprocesseurs, par ordre effort/valeur :
-  1. DSP-1/2/3/4 (livrés avec firmware utilisateur ; HLE DSP-1 à compléter),
+  1. DSP-1/2/3/4 (livrés ; DSP-1 aussi sans firmware),
   2. CX4, ST010/ST011, OBC-1, MSX,
   3. S-DD1, SPC7110 (décompression),
   4. SuperFX (GSU : véritable second CPU à interpréter puis recompiler),

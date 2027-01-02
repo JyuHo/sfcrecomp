@@ -6,11 +6,11 @@ puce à l'autre. sfcrecomp propose deux moteurs :
 | Moteur | Condition | Précision | Puces |
 |---|---|---|---|
 | µPD77C25 (`necdsp.rs`) | firmware fourni par l'utilisateur | exécute le vrai programme | DSP-1/1B, DSP-2, DSP-3, DSP-4 |
-| HLE ([DSP1.md](DSP1.md)) | aucun firmware | partielle : projection et raster Mode 7 absents | DSP-1 seulement |
+| HLE ([DSP1.md](DSP1.md)) | aucun firmware | calculs identiques au DSP-1B, réponses immédiates | DSP-1 seulement |
 
-Sans firmware, *Super Mario Kart* n'affiche donc pas son circuit, et les jeux
-DSP-2/3/4 ne fonctionnent pas. Le programme affiche le moteur retenu au
-lancement.
+Les jeux DSP-1 (*Super Mario Kart*, *Pilotwings*…) fonctionnent donc sans
+firmware ; les jeux DSP-2/3/4 en exigent un. Le programme affiche le moteur
+retenu au lancement.
 
 ## Installer les firmwares
 
@@ -47,7 +47,7 @@ ports DR/SR sont décrits dans [DSP1.md](DSP1.md#2-mappings-mémoire-exposés).
 
 ## Save states
 
-Le format v4 enregistre le moteur et l'état complet de la puce, sans le
+Le save state enregistre le moteur et l'état complet de la puce, sans le
 firmware. Un état créé avec firmware exige un firmware au chargement, et
 inversement.
 

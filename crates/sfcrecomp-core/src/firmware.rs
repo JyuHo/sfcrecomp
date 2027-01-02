@@ -118,7 +118,7 @@ pub fn attach_and_describe(cart: &mut Cartridge) -> Option<String> {
         Err(e) => e,
     };
     let fallback = if chip == Coprocessor::Dsp1 {
-        "émulation HLE partielle"
+        "émulation intégrée"
     } else {
         "jeu non jouable"
     };

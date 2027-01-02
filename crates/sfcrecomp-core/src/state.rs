@@ -19,7 +19,8 @@
 //! APU/SPC700/S-DSP (ARAM, registres, timers, moniteur IPL, voix, écho,
 //! échantillons en attente), état protocole du DSP-1 HLE (version 2) et, en
 //! version 3, open bus internes PPU1/PPU2 (`$213E`/`$213F`/`$213B`/`$213C-D`).
-//! La version 4 ajoute le moteur du coprocesseur (HLE ou µPD77C25).
+//! La version 4 ajoute le moteur du coprocesseur (HLE ou µPD77C25) ; la version 5
+//! change l'état du HLE DSP-1.
 //!
 //! Le backend recompilé (`Snes::recompiled`) n'est pas sérialisé : après
 //! restauration, il reste rattaché à la machine et continue de s'exécuter sur
@@ -38,9 +39,9 @@ use crate::system::Snes;
 /// Magie d'en-tête d'un save state.
 pub const STATE_MAGIC: &[u8; 8] = b"SFCSTATE";
 /// Version courante du format de save state.
-pub const STATE_VERSION: u16 = 4;
-/// Plus ancienne version relue : le payload v3 est identique à v4, sauf pour
-/// les cartouches à coprocesseur, dont les états v3 sont refusés.
+pub const STATE_VERSION: u16 = 5;
+/// Plus ancienne version relue. Sans coprocesseur, le payload n'a pas changé
+/// depuis la v3 ; la v4 est aussi relue avec un firmware DSP.
 pub const STATE_VERSION_MIN: u16 = 3;
 /// Taille de l'en-tête binaire.
 pub const STATE_HEADER_LEN: usize = 8 + 2 + 4 + 8;
@@ -407,7 +408,12 @@ impl Snes {
     /// et le backend recompilé reste attaché.
     pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
         let (version, payload) = decode_envelope(data)?;
-        if version < 4 && self.bus.cart.coprocessor != Coprocessor::None {
+        let minimum = match self.bus.cart.coprocessor {
+            Coprocessor::None => STATE_VERSION_MIN,
+            _ if self.bus.dsp1.is_some() => 5,
+            _ => 4,
+        };
+        if version < minimum {
             return Err(format!(
                 "version d'état non supportée : {version} pour une cartouche à coprocesseur (attendu {STATE_VERSION})"
             ));
@@ -1136,17 +1142,19 @@ mod tests {
     }
 
     #[test]
-    fn state_version_4_reads_v3_rejects_v2_and_roundtrips_dsp1_protocol() {
-        assert_eq!(STATE_VERSION, 4);
+    fn state_version_5_reads_v3_rejects_v2_and_roundtrips_dsp1_protocol() {
+        assert_eq!(STATE_VERSION, 5);
         let mut base = Snes::new(rich_lorom(), None);
         base.reset();
         let base_state = base.save_state().unwrap();
-        assert_eq!(u16::from_le_bytes([base_state[8], base_state[9]]), 4);
-        // Sans coprocesseur, le payload v3 est identique : il reste lisible.
-        let mut v3 = base_state.clone();
-        v3[8..10].copy_from_slice(&3u16.to_le_bytes());
-        base.load_state(&v3).unwrap();
-        for old_version in [1u16, 2, 5] {
+        assert_eq!(u16::from_le_bytes([base_state[8], base_state[9]]), 5);
+        // Sans coprocesseur, les payloads v3 et v4 sont identiques : lisibles.
+        for version in [3u16, 4] {
+            let mut old = base_state.clone();
+            old[8..10].copy_from_slice(&version.to_le_bytes());
+            base.load_state(&old).unwrap();
+        }
+        for old_version in [1u16, 2, 6] {
             let mut old = base_state.clone();
             old[8..10].copy_from_slice(&old_version.to_le_bytes());
             let err = base.load_state(&old).unwrap_err();
@@ -1163,20 +1171,23 @@ mod tests {
         }
         assert_eq!(
             a.bus.dsp1.as_ref().unwrap().phase(),
-            crate::dsp1::Dsp1Phase::Collecting
+            crate::dsp1::Dsp1Phase::Input
         );
         let saved = a.save_state().unwrap();
 
         let mut b = Snes::new(dsp1_state_cart(), None);
         b.reset();
-        let mut v3 = saved.clone();
-        v3[8..10].copy_from_slice(&3u16.to_le_bytes());
-        assert!(b.load_state(&v3).unwrap_err().contains("coprocesseur"));
+        // L'état du HLE a changé en v5.
+        for version in [3u16, 4] {
+            let mut old = saved.clone();
+            old[8..10].copy_from_slice(&version.to_le_bytes());
+            assert!(b.load_state(&old).unwrap_err().contains("coprocesseur"));
+        }
         b.load_state(&saved).unwrap();
         assert_eq!(b.save_state().unwrap(), saved, "save->load->save canonique");
         assert_eq!(
             b.bus.dsp1.as_ref().unwrap().phase(),
-            crate::dsp1::Dsp1Phase::Collecting
+            crate::dsp1::Dsp1Phase::Input
         );
 
         // Termine la transaction sur les deux machines et compare les sorties.
@@ -1232,7 +1243,10 @@ mod tests {
         }
         let saved = a.save_state().unwrap();
         let mut b = machine(true);
-        b.load_state(&saved).unwrap();
+        // Avec firmware, la v4 reste relue.
+        let mut v4 = saved.clone();
+        v4[8..10].copy_from_slice(&4u16.to_le_bytes());
+        b.load_state(&v4).unwrap();
         assert_eq!(b.save_state().unwrap(), saved);
         for machine in [&mut a, &mut b] {
             machine.bus.cpu_write(0x20_8000, 0x40);

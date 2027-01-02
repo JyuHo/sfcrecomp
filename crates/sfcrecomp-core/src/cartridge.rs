@@ -74,7 +74,7 @@ impl From<std::io::Error> for CartridgeError {
 pub enum Coprocessor {
     #[default]
     None,
-    /// DSP-1/1A/1B : firmware utilisateur si présent, sinon HLE partiel.
+    /// DSP-1/1A/1B : firmware utilisateur si présent, sinon HLE.
     Dsp1,
     /// DSP-2 (*Dungeon Master*), firmware requis.
     Dsp2,
