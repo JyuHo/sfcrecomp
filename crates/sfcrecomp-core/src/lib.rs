@@ -22,6 +22,7 @@ pub mod necdsp;
 pub mod ppu;
 pub mod replay;
 pub mod rom_patch;
+pub mod sa1;
 pub mod state;
 pub mod system;
 pub mod widescreen;

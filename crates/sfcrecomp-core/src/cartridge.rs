@@ -29,6 +29,8 @@ pub enum Mapping {
     /// *Sound Novel Tsukuru*) : le troisième Mio est en `$80-$9F`.
     LoRomSatellaview,
     ExHiRom,
+    /// Super MMC du SA-1, décrit ici avec ses banques de mise sous tension.
+    Sa1,
 }
 
 impl fmt::Display for Mapping {
@@ -39,6 +41,7 @@ impl fmt::Display for Mapping {
             Mapping::ExLoRom => write!(f, "ExLoROM"),
             Mapping::LoRomSatellaview => write!(f, "LoROM Satellaview"),
             Mapping::ExHiRom => write!(f, "ExHiROM"),
+            Mapping::Sa1 => write!(f, "SA-1"),
         }
     }
 }
@@ -73,7 +76,7 @@ impl From<std::io::Error> for CartridgeError {
     }
 }
 
-/// Coprocesseur cartouche détecté (famille NEC DSP-1/2/3/4).
+/// Coprocesseur cartouche détecté.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Coprocessor {
     #[default]
@@ -86,6 +89,8 @@ pub enum Coprocessor {
     Dsp3,
     /// DSP-4 (*Top Gear 3000*), firmware requis.
     Dsp4,
+    /// SA-1 (*Super Mario RPG*, *Kirby Super Star*), voir [`crate::sa1`].
+    Sa1,
 }
 
 impl Coprocessor {
@@ -97,9 +102,16 @@ impl Coprocessor {
         let map = map_mode & !0x10;
         if matches!(rom_type, 0x03..=0x05) && matches!(map, 0x20 | 0x21) {
             Self::Dsp1
+        } else if rom_type >> 4 == 3 && map == 0x23 {
+            Self::Sa1
         } else {
             Self::None
         }
+    }
+
+    /// Vrai pour les puces NEC, émulées avec un firmware de l'utilisateur.
+    pub fn is_nec_dsp(self) -> bool {
+        matches!(self, Self::Dsp1 | Self::Dsp2 | Self::Dsp3 | Self::Dsp4)
     }
 
     /// Distingue DSP-2/3/4 par le titre interne : une seule cartouche (et ses
@@ -120,6 +132,7 @@ impl Coprocessor {
             Self::Dsp2 => "DSP-2",
             Self::Dsp3 => "DSP-3",
             Self::Dsp4 => "DSP-4",
+            Self::Sa1 => "SA-1",
         }
     }
 }
@@ -312,6 +325,9 @@ impl Cartridge {
             _ => {}
         }
         let coprocessor = Coprocessor::from_header(rom_type, map_mode).refine_by_title(&title);
+        if coprocessor == Coprocessor::Sa1 {
+            mapping = Mapping::Sa1;
+        }
 
         Ok(Self {
             rom: data,
@@ -358,12 +374,12 @@ impl Cartridge {
     /// [`Self::sram_size`]/[`Self::sram_offset`] ; la DRAM interne du
     /// coprocesseur (256 mots) n'est pas mappée côté CPU.
     pub fn dsp1_mapping(&self) -> Option<Dsp1Mapping> {
-        if self.coprocessor == Coprocessor::None {
+        if !self.coprocessor.is_nec_dsp() {
             return None;
         }
         let board = match self.mapping {
             Mapping::HiRom | Mapping::ExHiRom => Dsp1Board::HiRom,
-            Mapping::LoRom | Mapping::ExLoRom | Mapping::LoRomSatellaview => {
+            _ => {
                 if self.rom.len() > 0x10_0000 {
                     Dsp1Board::LoRomLarge
                 } else {
@@ -396,7 +412,9 @@ impl Cartridge {
 
     /// Vrai si la cartouche est déclarée à batterie (SRAM persistante).
     pub fn has_battery(&self) -> bool {
-        self.rom_type & 0x02 != 0
+        // ROM+RAM+pile, puis avec coprocesseur : avec RAM, sans RAM, et les
+        // deux variantes des cartes SuperFX et S-RTC.
+        matches!(self.rom_type & 0x0F, 0x02 | 0x05 | 0x06 | 0x09 | 0x0A)
     }
 
     /// Vecteur reset (mode émulation) lu dans le header interne.
@@ -463,6 +481,16 @@ impl Cartridge {
                 let second = (0x40..=0x7D).contains(&bank) || bank <= 0x3F;
                 Some(if second { 0x40_0000 + base } else { base })
             }
+            Mapping::Sa1 => {
+                if bank >= 0xC0 {
+                    return Some((((bank & 0x3F) as u32) << 16) | addr as u32);
+                }
+                if bank & 0x40 != 0 || addr < 0x8000 {
+                    return None;
+                }
+                let block = ((bank >> 6 & 2) | (bank >> 5 & 1)) as u32;
+                Some(block << 20 | ((bank & 0x1F) as u32) << 15 | (addr as u32 & 0x7FFF))
+            }
         }
     }
 
@@ -501,11 +529,16 @@ impl Cartridge {
                 }
                 None
             }
+            Mapping::Sa1 => {
+                let off = ((bank & 0x03) as u32) << 16 | addr as u32;
+                (bank & 0xF0 == 0x40).then(|| mirror_offset(off, len))
+            }
         }
     }
 }
 
-fn mirror_offset(offset: u32, len: u32) -> usize {
+/// Replie un offset sur une ROM ou une RAM de `len` octets (non nul).
+pub(crate) fn mirror_offset(offset: u32, len: u32) -> usize {
     if len.is_power_of_two() {
         (offset & (len - 1)) as usize
     } else {
@@ -675,6 +708,31 @@ mod tests {
         h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
         h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
         rom
+    }
+
+    #[test]
+    fn battery_follows_the_chipset_code() {
+        // (type de cartouche, pile) : avec et sans coprocesseur.
+        for (rom_type, battery) in [
+            (0x00, false),
+            (0x01, false),
+            (0x02, true),
+            (0x03, false),
+            (0x04, false),
+            (0x05, true), // DSP-1 : Super Mario Kart
+            (0x06, true),
+            (0x1A, true), // SuperFX
+            (0x32, true),
+            (0x34, false),
+            (0x35, true), // SA-1
+            (0x55, true), // S-RTC
+            (0xF3, false),
+        ] {
+            let mut rom = make_lorom(&[]);
+            rom[0x7FC0 + 0x16] = rom_type;
+            let cart = Cartridge::from_bytes(rom).unwrap();
+            assert_eq!(cart.has_battery(), battery, "type {rom_type:#04X}");
+        }
     }
 
     #[test]
@@ -899,6 +957,9 @@ mod tests {
         assert_eq!(Coprocessor::from_header(0x03, 0x20), Coprocessor::Dsp1);
         assert_eq!(Coprocessor::from_header(0x04, 0x21), Coprocessor::Dsp1);
         assert_eq!(Coprocessor::from_header(0x05, 0x31), Coprocessor::Dsp1); // FastROM
+        assert_eq!(Coprocessor::from_header(0x35, 0x23), Coprocessor::Sa1);
+        assert_eq!(Coprocessor::from_header(0x32, 0x23), Coprocessor::Sa1);
+        assert_eq!(Coprocessor::from_header(0x35, 0x20), Coprocessor::None);
         assert_eq!(Coprocessor::from_header(0x02, 0x20), Coprocessor::None);
         assert_eq!(Coprocessor::from_header(0x06, 0x20), Coprocessor::None);
         assert_eq!(Coprocessor::from_header(0x03, 0x22), Coprocessor::None);

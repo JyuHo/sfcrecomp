@@ -9,12 +9,13 @@ use std::ops::Range;
 
 use crate::Region;
 use crate::apu::Apu;
-use crate::cartridge::{Cartridge, Coprocessor, Dsp1Port};
+use crate::cartridge::{Cartridge, Coprocessor, Dsp1Port, mirror_offset};
 use crate::cheats::CheatSet;
 use crate::cpu::CpuBus;
 use crate::dsp1::Dsp1;
 use crate::necdsp::NecDsp;
 use crate::ppu::Ppu;
+use crate::sa1::Sa1;
 use crate::state::{
     StateReader, StateWriter, coprocessor_from_u8, coprocessor_to_u8, fnv1a64, mapping_from_u8,
     mapping_to_u8, region_from_u8, region_to_u8,
@@ -250,6 +251,7 @@ pub(crate) struct BusState {
     apu: Apu,
     dsp1: Option<Dsp1>,
     necdsp: Option<NecDsp>,
+    sa1: Option<Sa1>,
     wram: Box<[u8; WRAM_SIZE]>,
     sram: Vec<u8>,
     sram_dirty: bool,
@@ -342,6 +344,10 @@ pub struct Bus {
     pub dsp1: Option<Dsp1>,
     /// µPD77C25 exécutant le firmware fourni par l'utilisateur.
     pub necdsp: Option<NecDsp>,
+    /// SA-1 (cartouches à second 65816).
+    pub sa1: Option<Sa1>,
+    /// Ligne IRQ pilotée par le SA-1, recalculée après chaque exécution.
+    sa1_irq: bool,
     pub wram: Box<[u8; WRAM_SIZE]>,
     pub sram: Vec<u8>,
     pub sram_dirty: bool,
@@ -415,11 +421,11 @@ pub struct Bus {
     pub region: Region,
     pub master_cycles: u64,
     pub frames: u64,
-    /// Fin de frame atteinte pendant un bloc recompilé (non sérialisé : remis
-    /// à zéro à chaque entrée de bloc).
-    recomp_frame_end: bool,
+    /// Le bloc recompilé courant doit rendre la main à la prochaine
+    /// instruction : fin de frame, ou banque ROM du SA-1 remplacée.
+    recomp_exit: bool,
     /// Drapeau lu par le code recompilé à chaque frontière d'instruction :
-    /// `need_nmi || recomp_frame_end` (non sérialisé, dérivé).
+    /// `need_nmi || recomp_exit` (non sérialisé, dérivé).
     recomp_attention: bool,
     pub v_line: u16,
     pub h_dot: u16,
@@ -476,7 +482,7 @@ impl Bus {
         w.u8(self.cart.version);
         w.u8(region_to_u8(self.cart.region));
         w.u8(coprocessor_to_u8(self.cart.coprocessor));
-        // Moteur du coprocesseur (v4) : 0 absent, 1 HLE, 2 µPD77C25.
+        // Moteur du coprocesseur (v4) : 0 absent, 1 HLE, 2 µPD77C25, 3 SA-1 (v6).
         if self.cart.coprocessor != Coprocessor::None {
             if let Some(dsp) = &self.necdsp {
                 w.u8(2);
@@ -484,6 +490,9 @@ impl Bus {
             } else if let Some(dsp1) = &self.dsp1 {
                 w.u8(1);
                 dsp1.write_state(w);
+            } else if let Some(sa1) = &self.sa1 {
+                w.u8(3);
+                sa1.write_state(w);
             } else {
                 w.u8(0);
             }
@@ -642,10 +651,11 @@ impl Bus {
                 cart.coprocessor
             ));
         }
-        let (mut dsp1, mut necdsp) = (None, None);
+        let (mut dsp1, mut necdsp, mut sa1) = (None, None, None);
         if coprocessor != Coprocessor::None {
             let engine = r.u8()?;
             let expected = match &cart.firmware {
+                _ if coprocessor == Coprocessor::Sa1 => 3,
                 Some(_) => 2,
                 None if coprocessor == Coprocessor::Dsp1 => 1,
                 None => 0,
@@ -658,6 +668,7 @@ impl Bus {
                 ));
             }
             match &cart.firmware {
+                _ if engine == 3 => sa1 = Some(Sa1::read_state(r, region)?),
                 Some(firmware) => necdsp = Some(NecDsp::read_state(r, firmware.clone())?),
                 None if engine == 1 => dsp1 = Some(Dsp1::read_state(r)?),
                 None => {}
@@ -792,6 +803,7 @@ impl Bus {
             apu,
             dsp1,
             necdsp,
+            sa1,
             wram,
             sram,
             sram_dirty,
@@ -884,6 +896,8 @@ impl Bus {
         self.apu = st.apu;
         self.dsp1 = st.dsp1;
         self.necdsp = st.necdsp;
+        self.sa1_irq = st.sa1.as_ref().is_some_and(Sa1::snes_irq);
+        self.sa1 = st.sa1;
         self.wram = st.wram;
         self.sram = st.sram;
         self.sram_dirty = st.sram_dirty;
@@ -972,8 +986,9 @@ impl Bus {
 
     pub fn new(cart: Cartridge, region: Region) -> Self {
         let sram_size = cart.sram_size();
+        let sa1 = (cart.coprocessor == Coprocessor::Sa1).then(|| Sa1::new(region));
         let necdsp = match (&cart.firmware, cart.coprocessor) {
-            (None, _) | (_, Coprocessor::None) => None,
+            (None, _) | (_, Coprocessor::None | Coprocessor::Sa1) => None,
             (Some(firmware), _) => Some(NecDsp::new(firmware.clone())),
         };
         let dsp1 = (necdsp.is_none() && cart.coprocessor == Coprocessor::Dsp1).then(Dsp1::new);
@@ -984,6 +999,8 @@ impl Bus {
             ppu,
             dsp1,
             necdsp,
+            sa1,
+            sa1_irq: false,
             wram: Box::new([0u8; WRAM_SIZE]),
             sram: vec![0u8; sram_size],
             sram_dirty: false,
@@ -1043,7 +1060,7 @@ impl Bus {
             region,
             master_cycles: 0,
             frames: 0,
-            recomp_frame_end: false,
+            recomp_exit: false,
             recomp_attention: false,
             v_line: 0,
             h_dot: 0,
@@ -1109,6 +1126,10 @@ impl Bus {
         if let Some(dsp1) = &mut self.dsp1 {
             dsp1.reset();
         }
+        if let Some(sa1) = &mut self.sa1 {
+            sa1.reset();
+        }
+        self.sa1_irq = false;
         if let Some(dsp) = &mut self.necdsp {
             dsp.reset();
         }
@@ -1193,22 +1214,36 @@ impl Bus {
     pub fn take_need_nmi(&mut self) -> bool {
         let p = self.need_nmi;
         self.need_nmi = false;
-        self.recomp_attention = self.recomp_frame_end;
+        self.recomp_attention = self.recomp_exit;
         p
+    }
+
+    /// Vrai si la banque montre la ROM pour laquelle le code a été recompilé :
+    /// toujours, sauf si le Super MMC d'un SA-1 a changé de banque.
+    pub fn recomp_bank_valid(&self, bank: u8) -> bool {
+        match &self.sa1 {
+            Some(sa1) => {
+                let len = self.cart.rom.len() as u32;
+                let current = sa1.rom_offset(bank, 0x8000).map(|o| mirror_offset(o, len));
+                current == self.cart.rom_offset(bank, 0x8000)
+            }
+            None => true,
+        }
     }
 
     /// Vrai si une frame s'est terminée depuis l'entrée dans le bloc recompilé
     /// courant : le bloc doit rendre la main comme l'interpréteur, sinon les
     /// entrées de la frame suivante arrivent après l'auto-lecture des joypads.
-    pub fn recomp_frame_end(&self) -> bool {
-        self.recomp_frame_end
+    /// Vrai aussi après un changement de banque ROM par le SA-1.
+    pub fn recomp_exit(&self) -> bool {
+        self.recomp_exit
     }
 
     /// Pointeurs bruts (octets 0/1) vers les drapeaux NMI ou fin de frame / IRQ
     /// lus par le code recompilé à chaque frontière d'instruction. À appeler à
     /// chaque entrée de bloc (réarme la détection de fin de frame).
     pub fn recomp_interrupt_pointers(&mut self) -> (*mut u8, *mut u8) {
-        self.recomp_frame_end = false;
+        self.recomp_exit = false;
         self.recomp_attention = self.need_nmi;
         (
             (&mut self.recomp_attention as *mut bool) as *mut u8,
@@ -1246,14 +1281,15 @@ impl Bus {
                 } else {
                     self.nmi_flag_counter = 1;
                     self.need_nmi = false;
-                    self.recomp_attention = self.recomp_frame_end;
+                    self.recomp_attention = self.recomp_exit;
                 }
             }
         }
         if !self.irq_lock {
             let irq_masked = self.cpu_irq_masked();
-            self.prev_irq = self.irq_source && !irq_masked;
-            if self.irq_source {
+            let irq = self.irq_source || self.sa1_irq;
+            self.prev_irq = irq && !irq_masked;
+            if irq {
                 // WAI se termine même si I est à 1 (sans saut vers le handler).
                 self.wai_over = true;
             }
@@ -1265,7 +1301,7 @@ impl Bus {
     /// Condition de `SnesCpu::IdleOrRead` (Mesen) : l'état IRQ/NMI est
     /// évalué sur le cycle précédent (irq_lock, prev_irq, compteur NMI).
     fn idle_or_read_pending(&self) -> bool {
-        (!self.irq_lock && ((self.irq_source || self.prev_irq) && !self.cpu_i_flag))
+        (!self.irq_lock && ((self.irq_source || self.sa1_irq || self.prev_irq) && !self.cpu_i_flag))
             || self.nmi_flag_counter == 1
             || self.need_nmi
     }
@@ -1375,6 +1411,29 @@ impl Bus {
             self.advance_stepwise(delta);
         }
         self.run_apu();
+        if let Some(sa1) = &mut self.sa1
+            && sa1.clock() < self.master_cycles
+        {
+            let fast = self.cpu_speed == 6;
+            sa1.run_until(self.master_cycles, fast, &self.cart.rom, &mut self.sram);
+            self.sa1_changed();
+        }
+    }
+
+    /// Signale la donnée que le SNES échange sur le bus A. Sa mémoire reste
+    /// occupée jusqu'à l'échange suivant, cycles internes compris.
+    fn sa1_access(&mut self, addr: u32) {
+        if let Some(sa1) = &mut self.sa1 {
+            sa1.set_snes_access(addr);
+        }
+    }
+
+    /// Reporte vers la console les effets d'un accès ou d'une exécution du SA-1.
+    fn sa1_changed(&mut self) {
+        if let Some(sa1) = &mut self.sa1 {
+            self.sa1_irq = sa1.snes_irq();
+            self.sram_dirty |= sa1.take_bwram_dirty();
+        }
     }
 
     /// Avance l'horloge master de `delta` clocks en pas de 2 clocks comme
@@ -1631,7 +1690,7 @@ impl Bus {
         self.ppu.vblank = true;
         self.ppu.on_vblank_start();
         self.frames = self.frames.wrapping_add(1);
-        self.recomp_frame_end = true;
+        self.recomp_exit = true;
         self.recomp_attention = true;
         if self.record_hashes {
             let h = self.ppu.frame_hash();
@@ -2228,6 +2287,9 @@ impl Bus {
 
     fn dma_read(&mut self, addr: u32, for_bus_a: bool) -> u8 {
         self.advance_master(4);
+        if for_bus_a {
+            self.sa1_access(addr);
+        }
         let a = addr & 0x00FF_FFFF;
         let bank = (a >> 16) as u8;
         let off = a as u16;
@@ -2250,6 +2312,9 @@ impl Bus {
 
     fn dma_write(&mut self, addr: u32, value: u8, for_bus_a: bool) {
         self.advance_master(4);
+        if for_bus_a {
+            self.sa1_access(addr);
+        }
         let a = addr & 0x00FF_FFFF;
         let bank = (a >> 16) as u8;
         let off = a as u16;
@@ -2620,6 +2685,11 @@ impl Bus {
                 (None, _) => 0x80,
             };
         }
+        if let Some(sa1) = &mut self.sa1
+            && let Some(v) = sa1.snes_read(addr, self.open_bus, &self.cart.rom, &mut self.sram)
+        {
+            return v;
+        }
         match bank {
             0x7E => self.wram[off as usize],
             0x7F => self.wram[0x10000 + off as usize],
@@ -2665,6 +2735,16 @@ impl Bus {
                 if let Some(dsp1) = &mut self.dsp1 {
                     dsp1.write_data(value);
                 }
+            }
+            return;
+        }
+        if let Some(sa1) = &mut self.sa1
+            && sa1.snes_write(addr, value, &self.cart.rom, &mut self.sram)
+        {
+            self.sa1_changed();
+            if bank & 0x40 == 0 && matches!(off, 0x2220..=0x2223) {
+                self.recomp_exit = true;
+                self.recomp_attention = true;
             }
             return;
         }
@@ -2740,6 +2820,7 @@ impl CpuBus for Bus {
         if cost > 4 {
             self.advance_master(cost - 4);
         }
+        self.sa1_access(addr);
         self.access_advanced = true;
         let v = self.read_byte(addr);
         // Seuls les handlers hors registres CPU ($4200-$5FFF) mettent à jour
@@ -2764,6 +2845,7 @@ impl CpuBus for Bus {
         self.cpu_speed = cost as u8;
         self.cpu_cycle_start();
         self.advance_master(cost);
+        self.sa1_access(addr);
         self.access_advanced = true;
         self.write_byte(addr, value);
     }
@@ -2821,6 +2903,7 @@ mod tests {
                 h[0x1E..0x20].copy_from_slice(&checksum.to_le_bytes());
                 h[0x3C..0x3E].copy_from_slice(&0x8000u16.to_le_bytes());
             }
+            Mapping::Sa1 => unreachable!("voir sa1::tests"),
             Mapping::HiRom | Mapping::ExHiRom => {
                 let h = &mut rom[0xFFC0..0x10000];
                 h[0x15] = if mapping == Mapping::ExHiRom {

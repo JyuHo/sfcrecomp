@@ -24,7 +24,7 @@ frontend »).
 | Offset | Taille | Contenu |
 |---|---|---|
 | 0 | 8 | Magie ASCII `SFCSTATE` |
-| 8 | 2 | Version du format (`u16` LE), actuellement `STATE_VERSION = 5` |
+| 8 | 2 | Version du format (`u16` LE), actuellement `STATE_VERSION = 6` |
 | 10 | 4 | Longueur du payload en octets (`u32` LE) |
 | 14 | 8 | Checksum FNV-1a 64 du payload (`u64` LE) |
 | 22 | N | Payload (little-endian, ordre canonique) |
@@ -45,15 +45,18 @@ L'ordre des sections est fixe pour une version donnée :
 3. **Bus, PPU et APU** :
    - **Identité de cartouche** : FNV-1a 64 des octets ROM, longueur ROM
      (`u64`), mapping (`u8` : 0 LoROM, 1 HiROM, 2 ExLoROM, 3 ExHiROM,
-     4 LoROM Satellaview), offset
+     4 LoROM Satellaview, 5 SA-1), offset
      d'en-tête (`u32`), checksum (`u16`), version (`u8`), région cartouche
      (`u8`). La ROM elle-même n'est **pas** recopiée dans le snapshot.
-   - **Coprocesseur (v2, v4, v5)** : discriminant `Coprocessor` (`u8` : `0` aucun,
-     `1` à `4` pour DSP-1 à DSP-4), comparé à `cart.coprocessor` au chargement ;
-     s'il y en a un, moteur (`u8`, v4 : `0` absent, `1` HLE, `2` µPD77C25).
+   - **Coprocesseur (v2, v4, v5, v6)** : discriminant `Coprocessor` (`u8` : `0` aucun,
+     `1` à `4` pour DSP-1 à DSP-4, `5` pour SA-1), comparé à `cart.coprocessor` au chargement ;
+     s'il y en a un, moteur (`u8`, v4 : `0` absent, `1` HLE, `2` µPD77C25,
+     `3` SA-1).
      Moteur µPD77C25 : RAM, pile, registres et cycles. Moteur HLE
      (`Dsp1`, v5) : phase, commande, registre de données, entrées, sorties et
      position, matrices et caméra ; la cohérence du transfert est validée.
+     Moteur SA-1 (v6) : second 65816, horloges, registres et I-RAM ; la BW-RAM est
+     la SRAM de la cartouche.
    - **SRAM** : longueur (`u32`) + octets. La longueur doit correspondre à
      `cart.sram_size()`.
    - **Open bus PPU (v3)** : latches internes PPU1/PPU2, sérialisés avec la
@@ -203,8 +206,8 @@ sfcrecomp run --headless --frames 60 --load-state avant_boss.state --hash-frames
 
 - Pas de compression ni de déduplication : chaque slot occupe ~3,2 Mo.
   Toute modification du layout doit incrémenter `STATE_VERSION`. Sans
-  coprocesseur, les v3 et v4 sont relues, leur payload étant identique ; la v4
-  l'est aussi avec un firmware DSP. Il n'existe pas de migrateur général.
+  coprocesseur, les v3 à v5 sont relues, leur payload étant identique ; la v4
+  l'est aussi avec un firmware DSP, et la v5 avec tout DSP. Il n'existe pas de migrateur général.
 - Un vrai backend recompilé (`run --recompiled`) produit en fin de frame un
   état octet pour octet identique à l'interpréteur, vérifié en CI par
   `recompiled_inputs_match_interpreter_at_frame_boundaries` (`--save-state`).
@@ -239,9 +242,11 @@ Les tests unitaires de `crates/sfcrecomp-core/src/state.rs` couvrent :
 - aller-retour des états `WAI` (halt) et des périphériques souris/Super Scope ;
 - **v4 / µPD77C25** : `state_roundtrips_nec_dsp_and_refuses_engine_mismatch`
   (reprise au milieu d'une transaction, refus si le firmware manque) ;
+- **v6 / SA-1** : `sa1::tests::save_state_resumes_identically` et
+  `sa1::tests::invalid_state_is_rejected` ;
 - **v5 / DSP-1 HLE** :
-  `state_version_5_reads_v3_rejects_v2_and_roundtrips_dsp1_protocol`
-  (version 5, lecture v3/v4 sans coprocesseur, refus v1/v2, round-trip `save → load → save` canonique au milieu
+  `state_reads_v3_rejects_v2_and_roundtrips_dsp1_protocol`
+  (lecture v3 à v5 sans coprocesseur, refus v1/v2, round-trip `save → load → save` canonique au milieu
   d'une collecte DSP-1, sorties identiques après reprise, refus d'un état
   DSP-1 sur cartouche sans coprocesseur sans mutation) ;
 - **v3 / open bus PPU** :

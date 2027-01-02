@@ -89,7 +89,7 @@ unsafe extern "C" fn cb_boundary(ctx: *mut c_void, state_ptr: *mut CpuState) -> 
     };
     let Some((vn, ve)) = vectors else {
         // Fin de frame : rendre la main à la même instruction que l'interpréteur.
-        return bus.recomp_frame_end() as u8;
+        return bus.recomp_exit() as u8;
     };
     let mut tmp = Cpu::new();
     tmp.state = *state;
@@ -549,7 +549,9 @@ impl RecompiledBackend for RecompiledProgram {
         let m16 = cpu.state.p & FLAG_M == 0;
         let x16 = cpu.state.p & FLAG_X == 0;
         let mode = (cpu.state.e & 1) as u32 | ((m16 as u32) << 1) | ((x16 as u32) << 2);
-        if self.bank_modes[cpu.state.pbr as usize] & (1u8 << (mode & 7)) == 0 {
+        if self.bank_modes[cpu.state.pbr as usize] & (1u8 << (mode & 7)) == 0
+            || !bus.recomp_bank_valid(cpu.state.pbr)
+        {
             self.misses += 1;
             if self.stats {
                 *self.miss_pcs.entry(pc24).or_insert(0) += 1;

@@ -61,7 +61,7 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
 | 1. Filet de sécurité | Campagnes de parité et matrice de compatibilité (`tools/campagne.py`) | une commande donne un rapport par jeu | livré |
 | 2. Famille DSP | µPD77C25 avec firmware utilisateur, puis HLE DSP-1 complet sans firmware | *Super Mario Kart* et *Pilotwings* jouables | livré |
 | 3. Performance | LTO, PPU par portions de ligne, horloge par blocs, réveil différé de l'APU | recompilé au moins 25 % plus rapide | livré (×2,0 à ×2,7) |
-| 4. SA-1 | second 65816, interprété puis recompilé | *Super Mario RPG*, *Kirby Super Star* jouables | à faire |
+| 4. SA-1 | second 65816 interprété, code SNES recompilé | *Super Mario RPG*, *Kirby Super Star* jouables | livré |
 | 5. Version 0.2 | finitions UI-4, SDL3 embarqué, migration des save states | installation et jeu sans terminal, Linux et Windows | à faire |
 | 6. SuperFX | GSU interprété puis recompilé | *Star Fox*, *Yoshi's Island* jouables | à faire |
 | 7. Petites puces | CX4, S-DD1, OBC-1, ST010, SPC7110 | un jeu validé par puce | à faire |
@@ -71,6 +71,10 @@ Ce plan fixe les priorités ; les jalons M0 à M6 ci-dessous gardent le détail.
 
 ### Points d'arrêt récents (à relire rapidement)
 
+- **2027-01-02 — SA-1** : puce complète, accès mémoire calés au cycle sur MesenCE
+  (37 ROMs locales sur 39 identiques sur 600 images), jeux recompilables, save
+  states v6. Les cartouches à pile et coprocesseur (*Super Mario Kart*, SA-1)
+  sauvegardent enfin leur SRAM — voir `docs/SA1.md`.
 - **2027-01-02 — performance** : interpréteur et recompilé 2,0 à 2,7 fois plus
   rapides, sortie et save states identiques bit à bit — voir
   `docs/PERFORMANCE.md`.
@@ -123,7 +127,7 @@ Ce plan fixe les priorités ; les jalons M0 à M6 ci-dessous gardent le détail.
   divergentes sur 700 avec entrées). ABI v3 et C généré inchangés ; 16/16 ROMs
   locales identiques **avec entrées manette**.
 - **En cours / prochain** : finitions UI-4 (HiDPI/icônes/dialogues natifs/macOS) et optimisations
-  avancées ; prochains coprocesseurs selon le plan directeur (CX4/ST010, S-DD1/SPC7110, SuperFX, SA-1).
+  avancées ; prochains coprocesseurs selon le plan directeur (SuperFX, puis CX4/ST010, S-DD1/SPC7110).
 - **Reste M5** : finitions UI-4 et paquet macOS/SDL3 embarqué.
 
 ---
@@ -605,7 +609,7 @@ outil utilisable au quotidien.
   2. CX4, ST010/ST011, OBC-1, MSX,
   3. S-DD1, SPC7110 (décompression),
   4. SuperFX (GSU : véritable second CPU à interpréter puis recompiler),
-  5. SA-1 (second 65816 + MMC + timers).
+  5. SA-1 (livré ; son propre programme reste interprété).
 - Support des cas particuliers : Satellaview/BS-X, périphériques exotiques.
 - Matrice de compatibilité générée automatiquement à partir d'un DAT (boot, en jeu,
   son, sauvegarde), publiée dans le dépôt sans ROMs.

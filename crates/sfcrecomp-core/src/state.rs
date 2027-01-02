@@ -39,7 +39,7 @@ use crate::system::Snes;
 /// Magie d'en-tête d'un save state.
 pub const STATE_MAGIC: &[u8; 8] = b"SFCSTATE";
 /// Version courante du format de save state.
-pub const STATE_VERSION: u16 = 5;
+pub const STATE_VERSION: u16 = 6;
 /// Plus ancienne version relue. Sans coprocesseur, le payload n'a pas changé
 /// depuis la v3 ; la v4 est aussi relue avec un firmware DSP.
 pub const STATE_VERSION_MIN: u16 = 3;
@@ -71,6 +71,7 @@ pub(crate) fn coprocessor_to_u8(coprocessor: Coprocessor) -> u8 {
         Coprocessor::Dsp2 => 2,
         Coprocessor::Dsp3 => 3,
         Coprocessor::Dsp4 => 4,
+        Coprocessor::Sa1 => 5,
     }
 }
 
@@ -82,6 +83,7 @@ pub(crate) fn coprocessor_from_u8(v: u8) -> Result<Coprocessor, String> {
         2 => Ok(Coprocessor::Dsp2),
         3 => Ok(Coprocessor::Dsp3),
         4 => Ok(Coprocessor::Dsp4),
+        5 => Ok(Coprocessor::Sa1),
         other => Err(format!("état invalide : coprocesseur inconnu ({other})")),
     }
 }
@@ -93,6 +95,7 @@ pub(crate) fn mapping_to_u8(mapping: Mapping) -> u8 {
         Mapping::HiRom => 1,
         Mapping::ExLoRom => 2,
         Mapping::LoRomSatellaview => 4,
+        Mapping::Sa1 => 5,
         Mapping::ExHiRom => 3,
     }
 }
@@ -104,6 +107,7 @@ pub(crate) fn mapping_from_u8(v: u8) -> Result<Mapping, String> {
         1 => Ok(Mapping::HiRom),
         2 => Ok(Mapping::ExLoRom),
         4 => Ok(Mapping::LoRomSatellaview),
+        5 => Ok(Mapping::Sa1),
         3 => Ok(Mapping::ExHiRom),
         _ => Err(format!("état invalide : mapping cartouche inconnu ({v})")),
     }
@@ -412,6 +416,7 @@ impl Snes {
         let (version, payload) = decode_envelope(data)?;
         let minimum = match self.bus.cart.coprocessor {
             Coprocessor::None => STATE_VERSION_MIN,
+            Coprocessor::Sa1 => 6,
             _ if self.bus.dsp1.is_some() => 5,
             _ => 4,
         };
@@ -1144,19 +1149,17 @@ mod tests {
     }
 
     #[test]
-    fn state_version_5_reads_v3_rejects_v2_and_roundtrips_dsp1_protocol() {
-        assert_eq!(STATE_VERSION, 5);
+    fn state_reads_v3_rejects_v2_and_roundtrips_dsp1_protocol() {
         let mut base = Snes::new(rich_lorom(), None);
         base.reset();
         let base_state = base.save_state().unwrap();
-        assert_eq!(u16::from_le_bytes([base_state[8], base_state[9]]), 5);
-        // Sans coprocesseur, les payloads v3 et v4 sont identiques : lisibles.
-        for version in [3u16, 4] {
+        // Sans coprocesseur, le payload n'a pas changé depuis la v3 : lisible.
+        for version in STATE_VERSION_MIN..STATE_VERSION {
             let mut old = base_state.clone();
             old[8..10].copy_from_slice(&version.to_le_bytes());
             base.load_state(&old).unwrap();
         }
-        for old_version in [1u16, 2, 6] {
+        for old_version in [1, 2, STATE_VERSION + 1] {
             let mut old = base_state.clone();
             old[8..10].copy_from_slice(&old_version.to_le_bytes());
             let err = base.load_state(&old).unwrap_err();

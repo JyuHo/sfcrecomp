@@ -611,7 +611,7 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
 - **Matrice de démarrage de la ludothèque (2027-01-02)** : un dump par titre, 600
   frames sans entrées, soit 3 031 titres : 2 761 animés, 256 à l'image fixe, 14
   BIOS de copieurs refusés. Parmi les 256, 55 exigent un matériel non émulé
-  (SA-1, SuperFX, S-DD1, SPC7110, S-RTC…). Les autres, comparés à MesenCE, sont
+  (SuperFX, S-DD1, SPC7110, S-RTC… et le SA-1, émulé depuis). Les autres, comparés à MesenCE, sont
   identiques (écran fixe aussi sur la référence) sauf :
   - *Popeye*, *Derby Stallion 96* et *Sound Novel Tsukuru*, corrigés (mapping) ;
   - quatre titres Satellaview, matériel que MesenCE émule et pas sfcrecomp ;
@@ -631,6 +631,14 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   sont mis en cache (`~/.cache/sfcrecomp/campagne`) et régénérés quand la ROM ou
   le générateur change. `boot` signale `FIGÉ` au plus deux images distinctes :
   c'est un indice à vérifier, pas un verdict. Les rapports restent hors dépôt.
+- **SA-1 (2027-01-02)** : 39 ROMs comparées à MesenCE, puis cinq projets
+  recompilés comparés à l'interpréteur avec entrées — voir `docs/SA1.md`.
+- **SRAM isolée dans le harnais MesenCE (2027-01-02)** : `run-mesen-harness.sh`
+  utilise une configuration jetable. Auparavant, MesenCE rechargeait la SRAM
+  laissée par une ROM de même nom, et deux exécutions parallèles se gênaient.
+- **Cartouches à pile et coprocesseur (2027-01-02)** : les types `$x5`, `$x9` et
+  `$xA` sont reconnus comme sauvegardés. *Super Mario Kart* n'écrivait pas son
+  `.srm`. Test `battery_follows_the_chipset_code`.
 - **Retour au moniteur IPL (2027-01-02)** : un programme SPC700 peut revenir à
   `$FFC0` ou `$FFC9`, ou lire le vecteur `$FFFE`, pour recharger du code. Sans
   cela, *Suzuka 8 Hours* et *Super Bases Loaded 2* restaient sur un écran noir.

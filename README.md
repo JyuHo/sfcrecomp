@@ -53,6 +53,8 @@ SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
   [docs/DSP1.md](docs/DSP1.md) ; émulation du µPD77C25 pour DSP-1/2/3/4 avec un
   firmware fourni par l'utilisateur — voir
   [docs/DSP-FIRMWARE.md](docs/DSP-FIRMWARE.md) ;
+- SA-1 (*Super Mario RPG*, *Kirby Super Star*…), sans firmware — voir
+  [docs/SA1.md](docs/SA1.md) ;
 - outil `tools/compare-audio.py` pour comparer deux WAV PCM16 échantillon par
   échantillon. Voir [docs/ROADMAP.md](docs/ROADMAP.md) et
   [docs/TESTING.md](docs/TESTING.md).

@@ -37,7 +37,7 @@ pub fn default_dir() -> Option<PathBuf> {
 /// erreurs du DSP-1 et le remplace dans tous les jeux.
 fn name_prefixes(coprocessor: Coprocessor) -> &'static [&'static str] {
     match coprocessor {
-        Coprocessor::None => &[],
+        Coprocessor::None | Coprocessor::Sa1 => &[],
         Coprocessor::Dsp1 => &["dsp1b", "dsp1"],
         Coprocessor::Dsp2 => &["dsp2"],
         Coprocessor::Dsp3 => &["dsp3"],
@@ -93,7 +93,7 @@ pub fn attach_from(cart: &mut Cartridge, dir: &Path) -> Result<Option<PathBuf>, 
 
 /// [`attach_from`] avec le dossier par défaut.
 pub fn attach_default(cart: &mut Cartridge) -> Result<Option<PathBuf>, String> {
-    if cart.coprocessor == Coprocessor::None {
+    if !cart.coprocessor.is_nec_dsp() {
         return Ok(None);
     }
     match default_dir() {
@@ -106,7 +106,7 @@ pub fn attach_default(cart: &mut Cartridge) -> Result<Option<PathBuf>, String> {
 /// coprocesseur). L'absence de firmware n'empêche pas le chargement.
 pub fn attach_and_describe(cart: &mut Cartridge) -> Option<String> {
     let chip = cart.coprocessor;
-    if chip == Coprocessor::None {
+    if !chip.is_nec_dsp() {
         return None;
     }
     let problem = match attach_default(cart) {
