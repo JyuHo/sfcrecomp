@@ -181,9 +181,9 @@ les pixels du plan et la position horizontale des sprites concernés.
 
 - **Repérage.** Lignes dont le plan ne défile pas, et sprites immobiles pendant
   presque toutes les images. Ils sont regroupés en blocs voisins.
-- **Placement centré.** Tous les blocs gardent leur écart d'origine, au milieu de
+- **Placement centré (option).** Tous les blocs gardent leur écart d'origine, au milieu de
   l'image large.
-- **Placement aux bords.** Les blocs de gauche et de droite rejoignent les bords ;
+- **Placement aux bords (par défaut).** Les blocs de gauche et de droite rejoignent les bords ;
   les blocs du centre, les barres larges et les messages restent au milieu.
 - **Largeur d'origine.** Image identique avec ou sans recalage (vérifié sur deux
   jeux, 237 images chacun).
