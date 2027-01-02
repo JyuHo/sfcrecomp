@@ -63,7 +63,7 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
 | 2. Famille DSP | µPD77C25 avec firmware utilisateur, puis HLE DSP-1 complet sans firmware | *Super Mario Kart* et *Pilotwings* jouables | livré |
 | 3. Performance | LTO, PPU par portions de ligne, horloge par blocs, réveil différé de l'APU | recompilé au moins 25 % plus rapide | livré (×2,0 à ×2,7) |
 | 4. SA-1 | second 65816 interprété, code SNES recompilé | *Super Mario RPG*, *Kirby Super Star* jouables | livré |
-| 5. Version 0.2 | nouvelle interface (maquette validée le 2027-01-02) : police vectorielle, thèmes, bibliothèque, réglages, menu en jeu, premier lancement ; SDL3 embarqué, migration des save states | installation, réglages et jeu sans terminal, Linux et Windows | en cours |
+| 5. Version 0.2 | nouvelle interface (maquette validée le 2027-01-02) : police vectorielle, thèmes, bibliothèque, réglages, menu en jeu, premier lancement ; AppImage Linux avec SDL3 embarqué, migration des save states | installation, réglages et jeu sans terminal, Linux et Windows | en cours |
 | 6. Version 0.3 | aperçus en direct, vérification automatique après compilation, variantes d'un projet C (M7-R1), export « Désassembler » (M7-D1) | deux variantes d'un jeu coexistent ; export réassemblé en ROM identique | à faire |
 | 7. SuperFX | GSU interprété puis recompilé | *Star Fox*, *Yoshi's Island* jouables | à faire |
 | 8. Petites puces | CX4, S-DD1, OBC-1, ST010, SPC7110 | un jeu validé par puce | à faire |
@@ -76,10 +76,13 @@ Ce plan fixe les priorités ; les jalons M0 à M7 ci-dessous gardent le détail.
 
 ### Points d'arrêt récents (à relire rapidement)
 
+- **2027-01-02 — version 0.2, étape 2** : thèmes sombre et clair, nouvel écran
+  Bibliothèque (filtres, récents, tri, ajout de dossier, fiche du jeu, choix du
+  moteur, manette) — voir `docs/UI.md`. Suite : réglages complets, écran de
+  recompilation, fiche par jeu, menu en jeu, premier lancement.
 - **2027-01-02 — version 0.2, étape 1** : texte vectoriel (Inter et Rubik
   embarquées, accents complets) et formes lissées dans toute l'interface — voir
-  `docs/UI.md`. Suite : thèmes, puis bibliothèque, réglages, menu en jeu et
-  premier lancement selon la maquette.
+  `docs/UI.md`.
 - **2027-01-02 — SA-1** : puce complète, accès mémoire calés au cycle sur MesenCE
   (37 ROMs locales sur 39 identiques sur 600 images), jeux recompilables, save
   states v6. Les cartouches à pile et coprocesseur (*Super Mario Kart*, SA-1)

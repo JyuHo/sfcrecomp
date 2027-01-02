@@ -23,6 +23,7 @@ mod gl;
 mod library;
 mod shader;
 mod text;
+mod theme;
 
 use libloading::Library;
 use sfcrecomp_core::cpu::HaltState;
@@ -328,6 +329,9 @@ type FnGlDestroyContext = unsafe extern "C" fn(*mut c_void);
 type FnGlMakeCurrent = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8;
 type FnGlSetSwapInterval = unsafe extern "C" fn(c_int) -> u8;
 type FnGlSwapWindow = unsafe extern "C" fn(*mut c_void) -> u8;
+type FnDialogCallback = unsafe extern "C" fn(*mut c_void, *const *const c_char, c_int);
+type FnShowOpenFolderDialog =
+    unsafe extern "C" fn(FnDialogCallback, *mut c_void, *mut c_void, *const c_char, bool);
 type FnGlGetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
 
 struct Sdl {
@@ -387,6 +391,7 @@ struct Sdl {
     gl_set_swap_interval: Option<FnGlSetSwapInterval>,
     gl_swap_window: Option<FnGlSwapWindow>,
     gl_get_proc_address: Option<FnGlGetProcAddress>,
+    show_open_folder_dialog: Option<FnShowOpenFolderDialog>,
 }
 
 impl Sdl {
@@ -464,6 +469,8 @@ impl Sdl {
             .map(|p| unsafe { std::mem::transmute::<*const (), FnGlSwapWindow>(p) });
         let gl_get_proc_address = opt(b"SDL_GL_GetProcAddress\0")
             .map(|p| unsafe { std::mem::transmute::<*const (), FnGlGetProcAddress>(p) });
+        let show_open_folder_dialog = opt(b"SDL_ShowOpenFolderDialog\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnShowOpenFolderDialog>(p) });
         let sdl = Self {
             init: sym!(b"SDL_Init\0": FnInit),
             init_subsystem: sym!(b"SDL_InitSubSystem\0": FnInitSubSystem),
@@ -520,6 +527,7 @@ impl Sdl {
             gl_set_swap_interval,
             gl_swap_window,
             gl_get_proc_address,
+            show_open_folder_dialog,
             _lib: lib,
         };
         Ok(sdl)
@@ -554,9 +562,9 @@ impl FilterMode {
     #[allow(dead_code)]
     fn label(self) -> &'static str {
         match self {
-            FilterMode::Nearest => "NEAREST",
-            FilterMode::Linear => "LINEAIRE",
-            FilterMode::Scanlines => "SCANLINES",
+            FilterMode::Nearest => "Net",
+            FilterMode::Linear => "Lissé",
+            FilterMode::Scanlines => "Lignes CRT",
         }
     }
 
@@ -613,9 +621,9 @@ impl AspectMode {
     #[allow(dead_code)]
     fn label(self) -> &'static str {
         match self {
-            AspectMode::Widescreen16x9 => "16:9 ACTIF",
+            AspectMode::Widescreen16x9 => "16:9",
             AspectMode::Classic4x3 => "4:3",
-            AspectMode::Native => "NATIF",
+            AspectMode::Native => "Natif",
         }
     }
 
@@ -684,6 +692,7 @@ struct Settings {
     /// Preset de shader GLSL RetroArch (`.glslp`) à charger au démarrage
     /// (relatif au dossier du fichier de configuration).
     shader: Option<String>,
+    theme: theme::ThemeMode,
 }
 
 impl Default for Settings {
@@ -698,6 +707,7 @@ impl Default for Settings {
             ws_sprites: 0,
             audio_enabled: true,
             shader: None,
+            theme: theme::ThemeMode::default(),
         }
     }
 }
@@ -736,6 +746,9 @@ impl Settings {
                 "audio_enabled" => {
                     s.audio_enabled = !matches!(v, "0" | "false" | "non" | "no");
                 }
+                "theme" => {
+                    s.theme = theme::ThemeMode::from_config(v).unwrap_or_default();
+                }
                 "shader" => {
                     let v = v.trim();
                     s.shader = if v.is_empty() {
@@ -752,7 +765,7 @@ impl Settings {
 
     fn serialize(&self) -> String {
         let mut out = format!(
-            "internal_res={}\nfilter={}\nwindow_preset={}\naspect={}\nfullscreen={}\nshow_ips={}\nws_sprites={}\naudio_enabled={}\n",
+            "internal_res={}\nfilter={}\nwindow_preset={}\naspect={}\nfullscreen={}\nshow_ips={}\nws_sprites={}\naudio_enabled={}\ntheme={}\n",
             self.internal_res,
             self.filter.config_value(),
             self.window_preset,
@@ -760,7 +773,8 @@ impl Settings {
             if self.fullscreen { 1 } else { 0 },
             if self.show_ips { 1 } else { 0 },
             self.ws_sprites,
-            if self.audio_enabled { 1 } else { 0 }
+            if self.audio_enabled { 1 } else { 0 },
+            self.theme.config_value()
         );
         if let Some(shader) = &self.shader {
             if !shader.is_empty() {
@@ -922,6 +936,31 @@ fn discover_shader_presets() -> Vec<ShaderPresetEntry> {
         return Vec::new();
     };
     scan_shader_presets_in(&parent.join("shaders"))
+}
+
+/// Dossier choisi dans la fenêtre du système, en attente de lecture.
+static CHOSEN_FOLDER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Appelée par SDL, parfois depuis un autre fil ; liste nulle en cas d'erreur
+/// et vide en cas d'annulation.
+unsafe extern "C" fn folder_chosen(_: *mut c_void, files: *const *const c_char, _: c_int) {
+    if files.is_null() {
+        return;
+    }
+    let first = unsafe { *files };
+    if first.is_null() {
+        return;
+    }
+    let path = unsafe { CStr::from_ptr(first) }
+        .to_string_lossy()
+        .into_owned();
+    if let Ok(mut slot) = CHOSEN_FOLDER.lock() {
+        *slot = Some(PathBuf::from(path));
+    }
+}
+
+fn take_chosen_folder() -> Option<PathBuf> {
+    CHOSEN_FOLDER.lock().ok()?.take()
 }
 
 /// Fenêtre SDL3 + texture de rendu + entrées clavier/manette.
@@ -1310,6 +1349,24 @@ impl Frontend {
         self.state_dir
             .as_ref()
             .map(|d| d.join(format!("slot{}.state", slot + 1)))
+    }
+
+    /// Ouvre le choix de dossier du système ; la réponse arrive plus tard dans
+    /// [`take_chosen_folder`].
+    fn ask_folder(&self) -> bool {
+        let Some(show) = self.sdl.show_open_folder_dialog else {
+            return false;
+        };
+        unsafe {
+            show(
+                folder_chosen,
+                std::ptr::null_mut(),
+                self.window,
+                std::ptr::null(),
+                false,
+            );
+        }
+        true
     }
 
     fn show_game_toast(&mut self, msg: impl Into<String>) {
@@ -3294,6 +3351,34 @@ mod tests {
         content_rect_in_canvas, display_content_rect, display_source_rect, fit_aspect_in,
         normalize_joypad, pointer_to_framebuffer_rect, preset_dims, scan_shader_presets_in,
     };
+    use super::{PathBuf, folder_chosen, take_chosen_folder, theme};
+    use std::ffi::{CString, c_char};
+
+    #[test]
+    fn folder_dialog_answers_are_read_once() {
+        let path = CString::new("/jeux/été").unwrap();
+        let files = [path.as_ptr(), std::ptr::null()];
+        let empty = [std::ptr::null::<c_char>()];
+        unsafe {
+            folder_chosen(std::ptr::null_mut(), std::ptr::null(), 0);
+            folder_chosen(std::ptr::null_mut(), empty.as_ptr(), 0);
+        }
+        assert_eq!(take_chosen_folder(), None);
+        unsafe { folder_chosen(std::ptr::null_mut(), files.as_ptr(), 0) };
+        assert_eq!(take_chosen_folder(), Some(PathBuf::from("/jeux/été")));
+        assert_eq!(take_chosen_folder(), None);
+    }
+
+    #[test]
+    fn theme_setting_roundtrips() {
+        let text = Settings {
+            theme: theme::ThemeMode::Light,
+            ..Settings::default()
+        }
+        .serialize();
+        assert_eq!(Settings::parse(&text).theme, theme::ThemeMode::Light);
+        assert_eq!(Settings::parse("theme=?").theme, theme::ThemeMode::Dark);
+    }
 
     #[test]
     fn settings_parse_serialize_round_trip() {

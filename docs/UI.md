@@ -22,29 +22,34 @@ traits et cercles sont lissés par un shader. Le repli `SDL_Renderer` garde le
 texte lissé et dessine les arrondis par segments. Icônes et jaquettes de
 cartouches sont dessinées par le programme, sans aucune image copyrightée.
 
-## Fenêtre 1 — Bibliothèque et inspecteur C11
+## Fenêtre 1 — Bibliothèque
 
-- **Barre supérieure** : logo, titre « Bibliothèque », recherche
-  (`Rechercher parmi N ROMs...`), compteur de ROMs, icônes utilisateur et
-  réglages.
-- **Barre latérale** : `Tous`, `USA`, `Europe`, `Japon`, `Autres`, `Favoris`
-  avec icônes et compteurs, séparateur, `Réglages (S)`.
-- **Grille virtualisée** : scan récursif `.sfc`/`.smc`, seules les cartes
-  visibles sont dessinées ; cartes avec illustration cartouche procédurale,
-  titre sur 2 lignes, badge région (ou badges `C11` / `BSO 16:9` si un projet
-  compilé / un `.bso` existe) et taille. La sélection a un halo bleu.
-- **Tri** : pilule cliquable `Tri : A-Z (T)` / `Tri : Taille (T)`.
-- **Inspecteur C11 (panneau droit)** : aperçu cartouche, titre, nom de fichier,
-  puis `Mapping` (pill), `Checksum` (badge vert `Valide` / orange `Invalide`),
-  `Taille`, `Région`, `CRC32` de la ROM (patchée si `.ips`/`.bps` découvert),
-  `DAT` (jeu correspondant en badge vert si `SFCRECOMP_DAT` pointe vers un
-  DAT local No-Intro/Redump/TSV, sinon `Non configuré`/`Aucune
-  correspondance`/`DAT illisible`), `BSO Widescreen` (résumé du `.bso` : mode
-  + géométrie, ex. `Mode 7 (16:9)`, ratios décimaux `W1609`→`16:9`,
-  `W2109`→`21:9`, cliquable pour ouvrir l'éditeur BSO), `Patch` (nom +
-  format IPS/BPS), `Statut AOT` (`Compilé (ABI v3)` si un projet C11 existe
-  dans le dossier de config, cliquable pour ouvrir le journal). Boutons
-  `Jouer (Entrée)` (dégradé bleu-violet) et `Recompiler (C11)`.
+Écran refait pour la version 0.2 d'après la maquette validée le 2027-01-02
+(modules `theme` et `library/home.rs`).
+
+- **En-tête** : onglets `Bibliothèque` et `Réglages`, avancement de la
+  recompilation en cours, état de la manette.
+- **Filtres** (colonne de gauche, avec compteurs) : tous les jeux, récents,
+  favoris, recompilés, écran large (un `.bso` existe), puis USA, Europe,
+  Japon et autres. `Tab` passe au filtre suivant.
+- **Ajouter un dossier** : ouvre le choix de dossier du système
+  (`SDL_ShowOpenFolderDialog`). Les dossiers et fichiers liés sont suivis.
+- **Grille** : sous-dossiers compris, seules les cartes visibles sont
+  dessinées. Jaquettes dessinées par le programme, région, badge
+  `Recompilé` ou `Interprété`, étoile des favoris. La molette fait défiler.
+- **Tri** (bouton ou `T`) : nom, dernière partie, taille.
+- **Fiche du jeu** : région, taille, mapping et puce ; `Jouer` ; choix du
+  moteur `Recompilé` ou `Interpréteur` ; `Recompiler ce jeu` ; dernière
+  partie, écran large, patch `.ips`/`.bps`, somme de contrôle, et nom du DAT
+  local si `SFCRECOMP_DAT` est défini ; boutons `Écran large` (éditeur BSO)
+  et `Projets C`. Une puce non émulée est signalée par son nom.
+- **Manette** : `A` jouer, `X` écran large, `Y` favori, `L`/`R` filtres, `B`
+  quitter. Le pied de page montre les touches de la manette ou du clavier.
+- **Thème** : `Sombre` (défaut) ou `Clair`, clé `theme=sombre|clair` de
+  `settings.conf`. Les fenêtres pas encore refaites (recompilation, projets,
+  éditeur BSO, journal, F1) restent sombres dans les deux thèmes.
+- Les parties récentes sont gardées dans `library.conf`
+  (`recent=<date Unix>\t<rom>`).
 - **Triches** : chargées depuis `<rom>.cheats` au lancement (ou `--cheat` /
   `--cheat-file` en CLI) ; pas encore d'édition/toggle dans l'overlay F1 ou la
   bibliothèque — voir [CHEATS.md](CHEATS.md).
@@ -58,18 +63,16 @@ cartouches sont dessinées par le programme, sans aucune image copyrightée.
   `Échap`/`Fermer`/croix annule ; un projet incompatible est refusé avec
   message. Le choix est persisté dans `library.conf` (`proj=<rom>\t<dossier>`,
   valeur vide = interpréteur) et `Jouer` attache ce projet (repli interpréteur
-  avec avertissement si le chargement échoue). La fiche affiche `Statut AOT`
-  `Compilé (ABI v3)`, `Manuel (ABI v3)` ou `Interpréteur forcé` ; le badge
-  `C11` des cartes suit le projet effectif. `Statut AOT` reste cliquable pour
-  ouvrir le journal du projet effectif.
-- **Journal de recompilation (`J` ou clic sur `Statut AOT`)**, disponible dès
+  avec avertissement si le chargement échoue). Le badge `Recompilé` des cartes
+  et le choix du moteur dans la fiche suivent le projet effectif.
+- **Journal de recompilation (`J`)**, disponible dès
   qu'un projet compilé possède un `recompile.log` : modale
   `JOURNAL DE RECOMPILATION` (titre, chemin du projet, lignes colorées
   succès/erreur/annulation, barre de défilement), `↑`/`↓` ligne par ligne,
   `PgUp`/`PgDn` page, `Début`/`Fin`, `Échap`/`Entrée`/`J` ou clic sur la
   croix pour fermer ; plafond 2000 dernières lignes lues. Le pied de page
   affiche `J Journal` uniquement si un journal existe pour la sélection.
-- **Éditeur BSO (`E` ou clic sur `BSO Widescreen`)** : voir aussi le guide
+- **Éditeur BSO (`E` ou bouton `Écran large`)** : voir aussi le guide
   illustré [REGLAGES-BSO.md](REGLAGES-BSO.md) (effet et exemples côte à côte
   de chaque clé). Modale d'édition du
   `.bso` de la ROM sélectionnée (créé videmment à côté de la ROM si absent) :
@@ -92,18 +95,18 @@ cartouches sont dessinées par le programme, sans aucune image copyrightée.
   casse/aux accents. Cliquer dans le champ (ou taper directement, sauf si le
   premier caractère est un raccourci `F`/`S`/`T`) active la recherche ;
   `Retour arrière` efface, `Échap` vide puis quitte. `Tab` cycle les filtres.
-- **Lançement d'un jeu** : `Entrée`, double-clic sur une carte ou clic sur
+- **Lancement d'un jeu** : `Entrée`, double-clic sur une carte ou clic sur
   `Jouer` ; patch `.bps`/`.ips`, `.bso` et fichier de triches `<rom>.cheats`
   (formats Game Genie / Pro Action Replay, voir [CHEATS.md](CHEATS.md))
   découverts automatiquement, SRAM `.srm` persistée, retour bibliothèque sur
   `Échap` (la fermeture de fenêtre quitte l'application).
-- **Réglages globaux** (touche `S` ou icône engrenage) : page dédiée reprenant
+- **Réglages globaux** (touche `S` ou onglet `Réglages`) : page dédiée reprenant
   les réglages vidéo existants (résolution interne, filtre, aspect, taille de
   fenêtre, plein écran, IPS) avec navigation clavier/souris.
 - **Page Réglages bibliothèque** : réglages globaux (résolution interne,
-  filtre, aspect, taille de fenêtre, plein écran, affichage IPS et
-  `Shader GLSL` avec les mêmes presets `.glslp` que l'overlay F1),
-  persistés dans `settings.conf` (`ws_sprites`/`audio_enabled` restent
+  filtre, aspect, taille de fenêtre, plein écran, affichage IPS, shader GLSL
+  avec les mêmes presets `.glslp` que l'overlay F1, et thème), enregistrés à
+  chaque changement dans `settings.conf` (`ws_sprites`/`audio_enabled` restent
   réglables dans l'overlay en jeu).
 
 ## Fenêtre 2 — Overlay Réglages en jeu (F1)
@@ -349,7 +352,9 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
     de la première ROM sélectionnée (captures de contrôle) ;
   - `SFCRECOMP_UI_MENU_OPEN=1`, `SFCRECOMP_UI_MENU_TAB=0..4`,
     `SFCRECOMP_UI_MENU_ROW=N` : ouvre l'overlay F1 sur un onglet/ligne donnés
-    (captures de contrôle).
+    (captures de contrôle) ;
+  - `SFCRECOMP_UI_CLICKS="x,y;x,y"` : rejoue des clics dans la bibliothèque,
+    en pixels de la fenêtre, un toutes les trois images.
 - `SFCRECOMP_UI_FRAMES` et les captures ne sont pas nécessaires en usage
   normal.
 

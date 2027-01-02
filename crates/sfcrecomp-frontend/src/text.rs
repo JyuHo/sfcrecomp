@@ -36,11 +36,6 @@ impl TextStyle {
     pub(super) fn cap(self) -> f32 {
         self.size * cap_ratio(self.face)
     }
-
-    /// Largeur moyenne d'un caractère, pour estimer une césure.
-    pub(super) fn average(self) -> f32 {
-        self.size * 0.56
-    }
 }
 
 fn cap_ratio(face: Face) -> f32 {
@@ -102,6 +97,28 @@ pub(super) fn fit_text(text: &str, style: TextStyle, max_width: f32) -> String {
     out.truncate(out.trim_end().len());
     out.push('…');
     out
+}
+
+/// Répartit un texte sur `max_lines` lignes au plus, par mots entiers ; la
+/// dernière ligne est tronquée si tout ne tient pas.
+pub(super) fn wrap_text(text: &str, style: TextStyle, width: f32, max_lines: usize) -> Vec<String> {
+    let clean = display_text(text);
+    let mut lines: Vec<String> = Vec::new();
+    for word in clean.split_whitespace() {
+        if let Some(last) = lines.last_mut() {
+            let joined = format!("{last} {word}");
+            if text_width(&joined, style) <= width {
+                *last = joined;
+                continue;
+            }
+        }
+        lines.push(word.to_string());
+    }
+    if lines.len() > max_lines {
+        let rest = lines.split_off(max_lines - 1).join(" ");
+        lines.push(rest);
+    }
+    lines.iter().map(|l| fit_text(l, style, width)).collect()
 }
 
 const ATLAS: usize = 1024;
@@ -296,6 +313,19 @@ mod tests {
             );
         }
         assert!(text_width("iiii", BODY) < text_width("MMMM", BODY));
+    }
+
+    #[test]
+    fn wrapping_keeps_whole_words() {
+        let wrap = |w, n| wrap_text("Le château des brumes éternelles", BODY, w, n);
+        assert_eq!(wrap(1000.0, 2), ["Le château des brumes éternelles"]);
+        let two = wrap(160.0, 2);
+        assert_eq!(two.len(), 2);
+        assert!(two[1].ends_with('…') || two.join(" ").ends_with("éternelles"));
+        for line in wrap(120.0, 3) {
+            assert!(text_width(&line, BODY) <= 120.0, "{line}");
+        }
+        assert!(wrap_text("", BODY, 100.0, 2).is_empty());
     }
 
     #[test]

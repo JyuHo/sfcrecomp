@@ -281,6 +281,24 @@ pub struct Cartridge {
 }
 
 impl Cartridge {
+    /// Nom de la puce de la cartouche si le cœur ne sait pas encore l'émuler.
+    pub fn unsupported_chip(&self) -> Option<&'static str> {
+        if self.coprocessor != Coprocessor::None || self.rom_type & 0x0F < 3 {
+            return None;
+        }
+        // Le quartet haut du type de ROM donne la famille de la puce ; `$F`
+        // regroupe les puces propres à un éditeur.
+        match self.rom_type >> 4 {
+            0x1 => Some("SuperFX"),
+            0x2 => Some("OBC-1"),
+            0x3 => Some("SA-1"),
+            0x4 => Some("S-DD1"),
+            0x5 => Some("S-RTC"),
+            0xF => Some("spéciale"),
+            _ => None,
+        }
+    }
+
     /// Charge une cartouche depuis un fichier.
     pub fn from_file(path: impl AsRef<Path>) -> Result<Self, CartridgeError> {
         let data = fs::read(path)?;
@@ -918,6 +936,20 @@ mod tests {
             Cartridge::from_bytes(vec![0; 1024]),
             Err(CartridgeError::TooSmall(1024))
         ));
+    }
+
+    #[test]
+    fn chips_without_emulation_are_named() {
+        let chip = |rom_type: u8| {
+            let mut cart = Cartridge::from_bytes(dsp_lorom(0x80000, rom_type)).unwrap();
+            cart.coprocessor = Coprocessor::from_header(rom_type, 0x20);
+            cart.unsupported_chip()
+        };
+        assert_eq!(chip(0x02), None);
+        assert_eq!(chip(0x05), None);
+        assert_eq!(chip(0x15), Some("SuperFX"));
+        assert_eq!(chip(0x43), Some("S-DD1"));
+        assert_eq!(chip(0xF5), Some("spéciale"));
     }
 
     fn dsp_lorom(rom_size: usize, rom_type: u8) -> Vec<u8> {

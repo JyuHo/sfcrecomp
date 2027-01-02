@@ -17,7 +17,7 @@ use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use sfcrecomp_core::Snes;
-use sfcrecomp_core::cartridge::Cartridge;
+use sfcrecomp_core::cartridge::{Cartridge, Coprocessor};
 use sfcrecomp_core::hash_db::{RomDatabase, RomIdentity, crc32};
 use sfcrecomp_core::rom_patch::{apply_patch, discover_patch};
 use sfcrecomp_core::widescreen::{
@@ -25,6 +25,9 @@ use sfcrecomp_core::widescreen::{
     parse_bso,
 };
 
+mod home;
+
+use self::home::{ADD_FOLDER, FILTERS, Filter, Sort};
 use super::gl::Shape;
 use super::text::{Face, TextStyle, display_text, fit_text, text_width};
 use super::{DebugPage, DebugVramFormat, FRect, Frontend, InputDevice, SDL_EVENT_QUIT};
@@ -53,6 +56,7 @@ const SC_UP: c_int = 82;
 
 const SDL_EVENT_TEXT_INPUT: u32 = 0x303;
 const SDL_EVENT_MOUSE_BUTTON_DOWN: u32 = 0x401;
+const SDL_EVENT_MOUSE_WHEEL: u32 = 0x403;
 
 #[repr(C)]
 struct UiTextInputEvent {
@@ -80,22 +84,24 @@ struct UiMouseButtonEvent {
 }
 
 // Palette de l'interface (sombre, proche de la maquette validée).
-const C_BG: (u8, u8, u8) = (13, 17, 24);
-const C_HEADER: (u8, u8, u8) = (17, 21, 30);
-const C_SIDEBAR: (u8, u8, u8) = (15, 19, 27);
-const C_BORDER: (u8, u8, u8) = (31, 38, 51);
-const C_PANEL: (u8, u8, u8) = (19, 24, 35);
-const C_PANEL_BORDER: (u8, u8, u8) = (36, 44, 60);
-const C_CARD: (u8, u8, u8) = (23, 28, 40);
-const C_CARD_HOVER: (u8, u8, u8) = (27, 34, 48);
-const C_MUTED: (u8, u8, u8) = (142, 154, 174);
-const C_DIM: (u8, u8, u8) = (108, 121, 142);
-const C_ACCENT: (u8, u8, u8) = (86, 126, 255);
-const C_GOLD: (u8, u8, u8) = (247, 197, 92);
+const C_ACCENT: (u8, u8, u8) = (245, 197, 66);
 
 const STYLE_BODY: TextStyle = TextStyle::new(18.0, Face::Regular);
 const STYLE_HEADING: TextStyle = TextStyle::new(24.0, Face::Title);
 const STYLE_SMALL: TextStyle = TextStyle::new(15.5, Face::Regular);
+
+/// Hauteur logique de la fenêtre : l'interface suit la taille réelle.
+const UI_HEIGHT: f32 = 800.0;
+
+fn ui_scale(window_h: i32) -> f32 {
+    (window_h as f32 / UI_HEIGHT).max(0.35)
+}
+
+fn epoch_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
 
 type PipelineCard = (&'static str, String, &'static str, (u8, u8, u8));
 
@@ -114,11 +120,6 @@ fn fold_ascii(c: char) -> char {
         c if c.is_ascii_graphic() || c == ' ' => c.to_ascii_uppercase(),
         _ => '?',
     }
-}
-
-/// Convertit un texte en ASCII majuscule affichable par la police bitmap.
-fn ascii_display(s: &str) -> String {
-    s.chars().map(fold_ascii).collect()
 }
 
 fn search_key(s: &str) -> String {
@@ -163,8 +164,6 @@ fn region_from_name(name: &str) -> &'static str {
 #[derive(Debug, Clone)]
 struct LibraryEntry {
     path: PathBuf,
-    #[allow(dead_code)]
-    name_ascii: String,
     name_display: String,
     search_key: String,
     region: &'static str,
@@ -179,6 +178,8 @@ struct LibraryPrefs {
     /// Projets C11 choisis manuellement : clé = chemin ROM, valeur = dossier
     /// du projet ou `""` pour forcer l'interpréteur.
     projects: BTreeMap<String, String>,
+    /// Dernière partie de chaque jeu (secondes depuis 1970).
+    recent: BTreeMap<String, u64>,
 }
 
 impl LibraryPrefs {
@@ -191,6 +192,14 @@ impl LibraryPrefs {
                 if let Some((rom, dir)) = v.split_once('\t') {
                     if !rom.is_empty() {
                         prefs.projects.insert(rom.to_string(), dir.to_string());
+                    }
+                }
+                continue;
+            }
+            if let Some(v) = raw.strip_prefix("recent=") {
+                if let Some((at, rom)) = v.split_once('\t') {
+                    if let Ok(at) = at.parse() {
+                        prefs.recent.insert(rom.to_string(), at);
                     }
                 }
                 continue;
@@ -227,6 +236,9 @@ impl LibraryPrefs {
             out.push('\t');
             out.push_str(dir);
             out.push('\n');
+        }
+        for (rom, at) in &self.recent {
+            out.push_str(&format!("recent={at}\t{rom}\n"));
         }
         out
     }
@@ -275,7 +287,7 @@ fn walk_roms(dir: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
                 continue;
             }
             walk_roms(&path, depth + 1, out);
-        } else if ft.is_file() {
+        } else if ft.is_file() || (ft.is_symlink() && path.is_file()) {
             let ext = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -313,7 +325,6 @@ fn scan_library(dirs: &[PathBuf]) -> Vec<LibraryEntry> {
                 .to_string();
             let region = region_from_name(&stem);
             Some(LibraryEntry {
-                name_ascii: ascii_display(&stem),
                 name_display: display_text(&stem),
                 search_key: search_key(&stem),
                 seed: path_seed(&path),
@@ -353,96 +364,41 @@ fn format_count(n: usize) -> String {
     out
 }
 
-#[allow(dead_code)]
-fn wrap_title(name: &str, max_chars: usize) -> (String, String) {
-    let chars: Vec<char> = name.chars().collect();
-    if chars.len() <= max_chars {
-        return (chars.into_iter().collect(), String::new());
-    }
-    if chars.len() <= max_chars * 2 {
-        let l1: String = chars[..max_chars].iter().collect();
-        let l2: String = chars[max_chars..].iter().collect();
-        return (l1, l2);
-    }
-    let l1: String = chars[..max_chars].iter().collect();
-    let mut l2: String = chars[max_chars..max_chars * 2 - 1].iter().collect();
-    l2.push('.');
-    (l1, l2)
+/// État d'un jeu affiché dans la grille, calculé hors du dessin.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EntryFlags {
+    /// Un projet C existe et sera utilisé.
+    compiled: bool,
+    /// Un projet C existe, même si l'interpréteur est choisi.
+    available: bool,
+    /// Un réglage d'écran large est présent.
+    wide: bool,
 }
 
-/// Découpe un titre en plusieurs lignes (mots entiers), avec ellipse sur la
-/// dernière ligne si nécessaire.
-fn wrap_words(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
-    let max_chars = max_chars.max(3);
-    let mut lines: Vec<String> = Vec::new();
-    let mut current = String::new();
-    let push_word = |word: &str, lines: &mut Vec<String>, current: &mut String| {
-        if word.is_empty() {
-            return;
-        }
-        let candidate_len = if current.is_empty() {
-            word.chars().count()
-        } else {
-            current.chars().count() + 1 + word.chars().count()
-        };
-        if candidate_len <= max_chars {
-            if !current.is_empty() {
-                current.push(' ');
-            }
-            current.push_str(word);
-        } else {
-            if !current.is_empty() {
-                lines.push(std::mem::take(current));
-            }
-            if word.chars().count() <= max_chars {
-                *current = word.to_string();
-            } else {
-                // Mot trop long : découpe dure.
-                let mut rest = word;
-                while let Some((cut, _)) = rest.char_indices().nth(max_chars) {
-                    lines.push(rest[..cut].to_string());
-                    rest = &rest[cut..];
-                }
-                *current = rest.to_string();
-            }
-        }
-    };
-    for word in text.split_whitespace() {
-        push_word(word, &mut lines, &mut current);
+fn entry_flags(rom: &Path, prefs: &LibraryPrefs) -> EntryFlags {
+    let compiled = effective_project_dir(rom, prefs).is_some();
+    EntryFlags {
+        compiled,
+        available: compiled
+            || compiled_project_dir(rom).is_some_and(|d| d.join("manifest.json").is_file()),
+        wide: discover_bso(rom).is_some(),
     }
-    if !current.is_empty() {
-        lines.push(current);
-    }
-    if lines.len() > max_lines {
-        lines.truncate(max_lines);
-        if let Some(last) = lines.last_mut() {
-            while last.chars().count() + 3 > max_chars && last.chars().count() > 1 {
-                last.pop();
-            }
-            *last = last.trim_end().to_string();
-            last.push_str("...");
-        }
-    }
-    lines
 }
 
 #[derive(Debug, Default)]
 struct DetailInfo {
     title: String,
-    file_name: String,
     mapping: String,
-    region: String,
     checksum: String,
     crc32: String,
     dat: String,
-    dat_matched: bool,
     bso: bool,
     bso_summary: String,
     patch: String,
-    patch_active: bool,
-    aot_compiled: bool,
-    aot_label: String,
-    error: Option<String>,
+    /// Puce de la cartouche, prise en charge ou non.
+    chip: Option<String>,
+    /// Raison pour laquelle le jeu ne peut pas être lancé.
+    problem: Option<String>,
     seed: u64,
 }
 
@@ -553,23 +509,6 @@ fn effective_project_dir(rom: &Path, prefs: &LibraryPrefs) -> Option<PathBuf> {
             path.join("manifest.json").is_file().then_some(path)
         }
         None => compiled_project_dir(rom).filter(|d| d.join("manifest.json").is_file()),
-    }
-}
-
-/// Étiquette et état de la ligne `Statut AOT` pour cette ROM.
-fn aot_status(rom: &Path, prefs: &LibraryPrefs) -> (bool, String) {
-    let key = rom_pref_key(rom);
-    if prefs.projects.get(&key).map(String::as_str) == Some("") {
-        return (false, "Interpréteur forcé".to_string());
-    }
-    if effective_project_dir(rom, prefs).is_some() {
-        if prefs.projects.contains_key(&key) {
-            (true, "Manuel (ABI v3)".to_string())
-        } else {
-            (true, "Compilé (ABI v3)".to_string())
-        }
-    } else {
-        (false, "Non compilé".to_string())
     }
 }
 
@@ -744,6 +683,11 @@ impl Hit {
         }
     }
 
+    /// Indice de la zone sous le pointeur.
+    fn find(hits: &[Hit], x: f32, y: f32) -> Option<usize> {
+        hits.iter().find(|h| h.contains(x, y)).map(|h| h.idx)
+    }
+
     fn contains(&self, x: f32, y: f32) -> bool {
         x >= self.x0 && x < self.x1 && y >= self.y0 && y < self.y1
     }
@@ -788,8 +732,11 @@ struct LibraryState {
     search_display: String,
     search_focused: bool,
     pending_text: String,
-    filter: usize, // 0 Tous, 1 USA, 2 Europe, 3 Japon, 4 Autres, 5 Favoris
-    sort_by_size: bool,
+    /// Indice dans [`FILTERS`].
+    filter: usize,
+    sort: Sort,
+    /// Un élément par entrée de `entries`.
+    flags: Vec<EntryFlags>,
     view: LibView,
     settings_selected: usize,
     status: String,
@@ -803,10 +750,9 @@ struct LibraryState {
     hit_recompile: Option<Hit>,
     hit_sort: Option<Hit>,
     hit_search: Option<Hit>,
-    hit_settings_icon: Option<Hit>,
+    hit_tabs: Vec<Hit>,
     hit_settings_rows: Vec<Hit>,
     ui_k: f32,
-    ui_w: f32,
     grid_cols: usize,
     grid_rows: usize,
     pending_click: Option<(f32, f32)>,
@@ -821,10 +767,10 @@ struct LibraryState {
     hit_pipeline_close: Option<Hit>,
     hit_pipeline_cancel: Option<Hit>,
     hit_pipeline_logs: Option<Hit>,
-    hit_pipeline_badge: Option<Hit>,
     bso_editor: Option<BsoEditorState>,
     hit_bso: Option<Hit>,
-    hit_aot: Option<Hit>,
+    hit_projects: Option<Hit>,
+    hit_engine: [Option<Hit>; 2],
     log_viewer: Option<LogViewerState>,
     project_picker: Option<ProjectPickerState>,
     /// Base d'identification locale optionnelle (`SFCRECOMP_DAT`).
@@ -1068,6 +1014,10 @@ fn bso_editor_save(editor: &BsoEditorState) -> Result<PathBuf, String> {
 impl LibraryState {
     fn new(prefs: LibraryPrefs, entries: Vec<LibraryEntry>) -> Self {
         let (dat, dat_note) = load_local_dat();
+        let flags = entries
+            .iter()
+            .map(|e| entry_flags(&e.path, &prefs))
+            .collect();
         let mut st = Self {
             prefs,
             entries,
@@ -1079,7 +1029,8 @@ impl LibraryState {
             search_focused: false,
             pending_text: String::new(),
             filter: 0,
-            sort_by_size: false,
+            sort: Sort::default(),
+            flags,
             view: LibView::Library,
             settings_selected: 0,
             status: String::new(),
@@ -1093,10 +1044,9 @@ impl LibraryState {
             hit_recompile: None,
             hit_sort: None,
             hit_search: None,
-            hit_settings_icon: None,
+            hit_tabs: Vec::new(),
             hit_settings_rows: Vec::new(),
             ui_k: 1.0,
-            ui_w: 1312.0,
             grid_cols: 3,
             grid_rows: 2,
             pending_click: None,
@@ -1111,10 +1061,10 @@ impl LibraryState {
             hit_pipeline_close: None,
             hit_pipeline_cancel: None,
             hit_pipeline_logs: None,
-            hit_pipeline_badge: None,
             bso_editor: None,
             hit_bso: None,
-            hit_aot: None,
+            hit_projects: None,
+            hit_engine: [None; 2],
             log_viewer: None,
             project_picker: None,
             dat,
@@ -1125,6 +1075,16 @@ impl LibraryState {
         st
     }
 
+    /// Onglets de l'en-tête : bibliothèque, réglages, recompilation en cours.
+    fn open_tab(&mut self, tab: usize) {
+        self.search_focused = false;
+        match tab {
+            0 => self.view = LibView::Library,
+            1 => self.view = LibView::Settings,
+            _ => self.pipeline_open = true,
+        }
+    }
+
     fn set_status(&mut self, msg: impl Into<String>, error: bool) {
         self.status = msg.into();
         self.status_error = error;
@@ -1132,37 +1092,20 @@ impl LibraryState {
     }
 
     fn rebuild(&mut self) {
-        let region = match self.filter {
-            1 => Some("USA"),
-            2 => Some("EUROPE"),
-            3 => Some("JAPON"),
-            4 => Some("AUTRES"),
-            _ => None,
-        };
-        let fav_only = self.filter == 5;
-        let favs = &self.prefs.favorites;
-        let mut filtered: Vec<usize> = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| {
-                if let Some(r) = region {
-                    if e.region != r {
-                        return false;
-                    }
-                }
-                if fav_only && !favs.contains(&e.path.to_string_lossy().into_owned()) {
-                    return false;
-                }
-                if !self.search.is_empty() && !e.search_key.contains(&self.search) {
-                    return false;
-                }
-                true
-            })
-            .map(|(i, _)| i)
+        let filter = FILTERS[self.filter].0;
+        let mut filtered: Vec<usize> = (0..self.entries.len())
+            .filter(|&i| self.matches(i, filter))
+            .filter(|&i| self.entries[i].search_key.contains(&self.search))
             .collect();
-        if self.sort_by_size {
-            filtered.sort_by_key(|&i| std::cmp::Reverse(self.entries[i].size));
+        let played = |i: usize| {
+            let key = rom_pref_key(&self.entries[i].path);
+            self.prefs.recent.get(&key).copied().unwrap_or(0)
+        };
+        match self.sort {
+            // « Récents » n'a de sens que dans l'ordre des parties.
+            Sort::Name if filter != Filter::Recent => {}
+            Sort::Size => filtered.sort_by_key(|&i| std::cmp::Reverse(self.entries[i].size)),
+            _ => filtered.sort_by_key(|&i| std::cmp::Reverse(played(i))),
         }
         self.filtered = filtered;
         if self.selected >= self.filtered.len() {
@@ -1178,17 +1121,115 @@ impl LibraryState {
             .and_then(|&i| self.entries.get(i))
     }
 
-    fn region_counts(&self) -> [usize; 4] {
-        let mut counts = [0usize; 4];
-        for e in &self.entries {
-            match e.region {
-                "USA" => counts[0] += 1,
-                "EUROPE" => counts[1] += 1,
-                "JAPON" => counts[2] += 1,
-                _ => counts[3] += 1,
+    fn matches(&self, index: usize, filter: Filter) -> bool {
+        let entry = &self.entries[index];
+        match filter {
+            Filter::All => true,
+            Filter::Recent => self.prefs.recent.contains_key(&rom_pref_key(&entry.path)),
+            Filter::Favorites => self.is_favorite(&entry.path),
+            Filter::Compiled => self.flags[index].compiled,
+            Filter::Wide => self.flags[index].wide,
+            Filter::Region(region) => entry.region == region,
+        }
+    }
+
+    fn count(&self, filter: Filter) -> usize {
+        (0..self.entries.len())
+            .filter(|&i| self.matches(i, filter))
+            .count()
+    }
+
+    /// Relit les dossiers de jeux, en gardant la sélection si possible.
+    fn rescan(&mut self) {
+        let current = self.current_entry().map(|e| e.path.clone());
+        self.entries = scan_library(&self.prefs.dirs);
+        self.refresh_flags();
+        self.rebuild();
+        if let Some(path) = current {
+            if let Some(pos) = self
+                .filtered
+                .iter()
+                .position(|&i| self.entries[i].path == path)
+            {
+                self.selected = pos;
             }
         }
-        counts
+    }
+
+    fn refresh_flags(&mut self) {
+        self.flags = self
+            .entries
+            .iter()
+            .map(|e| entry_flags(&e.path, &self.prefs))
+            .collect();
+    }
+
+    /// Ajoute un dossier de jeux choisi par l'utilisateur.
+    fn add_folder(&mut self, dir: PathBuf) {
+        if self.prefs.dirs.contains(&dir) {
+            self.set_status("Ce dossier est déjà dans la bibliothèque.", false);
+            return;
+        }
+        let before = self.entries.len();
+        self.prefs.dirs.push(dir);
+        self.prefs.save();
+        self.rescan();
+        match self.entries.len().saturating_sub(before) {
+            0 => self.set_status("Aucun jeu .sfc ou .smc trouvé dans ce dossier.", true),
+            1 => self.set_status("1 jeu ajouté.", false),
+            n => self.set_status(format!("{} jeux ajoutés.", format_count(n)), false),
+        }
+    }
+
+    /// Choisit le moteur du jeu sélectionné : code C ou interpréteur.
+    fn choose_engine(&mut self, compiled: bool) {
+        let Some(&idx) = self.filtered.get(self.selected) else {
+            return;
+        };
+        if compiled && !self.flags[idx].available {
+            self.set_status("Recompilez d’abord ce jeu pour utiliser son code C.", false);
+            return;
+        }
+        if compiled == self.flags[idx].compiled {
+            return;
+        }
+        let key = rom_pref_key(&self.entries[idx].path);
+        if compiled {
+            self.prefs.projects.remove(&key);
+        } else {
+            self.prefs.projects.insert(key, String::new());
+        }
+        self.prefs.save();
+        self.detail_for = None;
+    }
+
+    fn toggle_favorite(&mut self) {
+        let Some(key) = self.current_entry().map(|e| rom_pref_key(&e.path)) else {
+            return;
+        };
+        if !self.prefs.favorites.remove(&key) {
+            self.prefs.favorites.insert(key);
+        }
+        self.prefs.save();
+        if FILTERS[self.filter].0 == Filter::Favorites {
+            self.rebuild();
+        }
+    }
+
+    /// Déplace la sélection de `rows` lignes (molette).
+    fn scroll_by(&mut self, rows: isize) {
+        let modal = self.pipeline_open || self.project_picker.is_some();
+        if let Some(log) = self.log_viewer.as_mut() {
+            log.scroll = log.scroll.saturating_add_signed(rows * 3);
+        } else if !modal && self.bso_editor.is_none() && self.view == LibView::Library {
+            let last = self.filtered.len().saturating_sub(1);
+            let step = rows * self.grid_cols.max(1) as isize;
+            let target = self.selected.saturating_add_signed(step);
+            if rows != 0 && target <= last && self.selected as isize + step >= 0 {
+                self.selected = target;
+                self.detail_for = None;
+            }
+        }
     }
 
     fn is_favorite(&self, path: &Path) -> bool {
@@ -1553,102 +1594,6 @@ impl<'a> Ui<'a> {
         );
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn gradient_v(
-        &self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        radii: [f32; 4],
-        top: (u8, u8, u8),
-        bottom: (u8, u8, u8),
-        steps: usize,
-    ) {
-        let steps = steps.max(1);
-        let r = clamp_radii(w, h, radii);
-        let rows = h.ceil().max(1.0) as i32;
-        let mut buckets: Vec<Vec<FRect>> = (0..steps).map(|_| Vec::new()).collect();
-        for row in 0..rows {
-            let y0 = row as f32;
-            let y1 = ((row + 1) as f32).min(h);
-            if y1 <= y0 {
-                continue;
-            }
-            let cy = (y0 + y1) * 0.5;
-            let il = corner_inset(r[0], cy).max(corner_inset(r[3], h - cy));
-            let ir = corner_inset(r[1], cy).max(corner_inset(r[2], h - cy));
-            let x0 = x + il;
-            let x1 = x + w - ir;
-            if x1 <= x0 {
-                continue;
-            }
-            let t = (cy / h.max(1.0)).clamp(0.0, 0.999);
-            let idx = ((t * steps as f32) as usize).min(steps - 1);
-            buckets[idx].push(FRect {
-                x: x0,
-                y: y + y0,
-                w: x1 - x0,
-                h: y1 - y0,
-            });
-        }
-        for (i, rects) in buckets.iter().enumerate() {
-            if rects.is_empty() {
-                continue;
-            }
-            let t = (i as f32 + 0.5) / steps as f32;
-            self.fill_logical(rects, lerp_color(top, bottom, t), 255);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn gradient_h(
-        &self,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        radii: [f32; 4],
-        left: (u8, u8, u8),
-        right: (u8, u8, u8),
-        steps: usize,
-    ) {
-        let steps = steps.max(1);
-        let r = clamp_radii(w, h, radii);
-        let cols = w.ceil().max(1.0) as i32;
-        let mut buckets: Vec<Vec<FRect>> = (0..steps).map(|_| Vec::new()).collect();
-        for col in 0..cols {
-            let x0 = col as f32;
-            let x1 = ((col + 1) as f32).min(w);
-            if x1 <= x0 {
-                continue;
-            }
-            let cx = (x0 + x1) * 0.5;
-            let top_inset = corner_inset(r[0], cx).max(corner_inset(r[1], w - cx));
-            let bot_inset = corner_inset(r[3], cx).max(corner_inset(r[2], w - cx));
-            let y0 = y + top_inset;
-            let y1 = y + h - bot_inset;
-            if y1 <= y0 {
-                continue;
-            }
-            let t = (cx / w.max(1.0)).clamp(0.0, 0.999);
-            let idx = ((t * steps as f32) as usize).min(steps - 1);
-            buckets[idx].push(FRect {
-                x: x + x0,
-                y: y0,
-                w: x1 - x0,
-                h: y1 - y0,
-            });
-        }
-        for (i, rects) in buckets.iter().enumerate() {
-            if rects.is_empty() {
-                continue;
-            }
-            let t = (i as f32 + 0.5) / steps as f32;
-            self.fill_logical(rects, lerp_color(left, right, t), 255);
-        }
-    }
-
     fn circle(&self, cx: f32, cy: f32, r: f32, color: (u8, u8, u8)) {
         self.rounded(cx - r, cy - r, 2.0 * r, 2.0 * r, [r; 4], color);
     }
@@ -1769,115 +1714,9 @@ impl<'a> Ui<'a> {
 // Icônes et illustrations procédurales
 // ---------------------------------------------------------------------------
 
-fn icon_logo(ui: &Ui, x: f32, y: f32) {
-    ui.gradient_h(
-        x + 9.0,
-        y,
-        15.0,
-        15.0,
-        [3.5; 4],
-        (255, 138, 172),
-        (255, 196, 133),
-        6,
-    );
-    ui.gradient_h(
-        x,
-        y + 8.0,
-        16.0,
-        16.0,
-        [3.5; 4],
-        (108, 208, 255),
-        (108, 118, 255),
-        6,
-    );
-    ui.circle(x + 8.0, y + 16.0, 2.6, (20, 28, 48));
-}
-
 fn icon_search(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
     ui.ring(cx, cy, 7.0, 1.8, color);
     ui.line(cx + 4.6, cy + 4.6, cx + 9.0, cy + 9.0, 2.0, color);
-}
-
-fn icon_gear(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
-    for i in 0..8 {
-        let a = i as f32 * std::f32::consts::TAU / 8.0;
-        let (s, c) = a.sin_cos();
-        ui.line(
-            cx + c * 6.0,
-            cy + s * 6.0,
-            cx + c * 9.2,
-            cy + s * 9.2,
-            2.2,
-            color,
-        );
-    }
-    ui.ring(cx, cy, 6.8, 2.0, color);
-}
-
-fn icon_user(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8), bg: (u8, u8, u8)) {
-    ui.ring(cx, cy - 5.0, 4.2, 1.8, color);
-    ui.ring(cx, cy + 8.0, 8.0, 2.0, color);
-    ui.fill(cx - 9.0, cy - 2.0, 18.0, 9.0, bg);
-}
-
-fn icon_grid(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
-    for (dx, dy) in [(-7.0, -7.0), (1.0, -7.0), (-7.0, 1.0), (1.0, 1.0)] {
-        ui.rounded_border(cx + dx, cy + dy, 6.5, 6.5, [1.8; 4], 1.6, color, C_SIDEBAR);
-    }
-}
-
-fn icon_globe(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
-    ui.ring(cx, cy, 8.2, 1.6, color);
-    ui.line(cx - 7.4, cy, cx + 7.4, cy, 1.4, color);
-    ui.line(cx, cy - 8.0, cx, cy + 8.0, 1.4, color);
-    ui.line(cx - 4.2, cy - 5.0, cx + 4.2, cy - 5.0, 1.2, color);
-    ui.line(cx - 4.2, cy + 5.0, cx + 4.2, cy + 5.0, 1.2, color);
-}
-
-fn icon_eu(ui: &Ui, cx: f32, cy: f32) {
-    ui.rounded(cx - 10.0, cy - 6.5, 20.0, 13.0, [2.5; 4], (46, 86, 196));
-    for i in 0..5 {
-        let a = i as f32 * std::f32::consts::TAU / 5.0 - std::f32::consts::FRAC_PI_2;
-        let (s, c) = a.sin_cos();
-        ui.circle(cx + c * 4.4, cy + s * 3.2, 1.05, (255, 226, 92));
-    }
-}
-
-fn icon_jp(ui: &Ui, cx: f32, cy: f32) {
-    ui.rounded_border(
-        cx - 10.0,
-        cy - 6.5,
-        20.0,
-        13.0,
-        [2.5; 4],
-        1.4,
-        (200, 208, 220),
-        (240, 243, 248),
-    );
-    ui.circle(cx, cy, 3.4, (224, 72, 78));
-}
-
-fn icon_folder(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
-    let mut rects = Vec::new();
-    rounded_spans(
-        cx - 9.5,
-        cy - 5.0,
-        8.0,
-        5.0,
-        [2.0, 2.0, 0.0, 0.0],
-        &mut rects,
-    );
-    ui.fill_logical(&rects, color, 255);
-    ui.rounded_border(
-        cx - 10.0,
-        cy - 3.0,
-        20.0,
-        11.5,
-        [2.5; 4],
-        1.7,
-        color,
-        C_SIDEBAR,
-    );
 }
 
 fn star_points(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
@@ -1888,25 +1727,6 @@ fn star_points(cx: f32, cy: f32, r: f32) -> Vec<(f32, f32)> {
         pts.push((cx + a.cos() * rr, cy + a.sin() * rr));
     }
     pts
-}
-
-fn icon_star(
-    ui: &Ui,
-    cx: f32,
-    cy: f32,
-    r: f32,
-    filled: bool,
-    color: (u8, u8, u8),
-    bg: (u8, u8, u8),
-) {
-    let outer = star_points(cx, cy, r);
-    if filled {
-        ui.polygon(&outer, color);
-    } else {
-        ui.polygon(&outer, color);
-        let inner = star_points(cx, cy, r * 0.66);
-        ui.polygon(&inner, bg);
-    }
 }
 
 fn icon_play(ui: &Ui, cx: f32, cy: f32, size: f32, color: (u8, u8, u8)) {
@@ -1922,26 +1742,6 @@ fn icon_play(ui: &Ui, cx: f32, cy: f32, size: f32, color: (u8, u8, u8)) {
     );
 }
 
-fn icon_code(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
-    let s = 5.2;
-    ui.line(cx - s - 1.0, cy - s, cx - s - 6.0, cy, 1.8, color);
-    ui.line(cx - s - 6.0, cy, cx - s - 1.0, cy + s, 1.8, color);
-    ui.line(cx + 1.5, cy - 6.5, cx - 1.5, cy + 6.5, 1.8, color);
-    ui.line(cx + s + 1.0, cy - s, cx + s + 6.0, cy, 1.8, color);
-    ui.line(cx + s + 6.0, cy, cx + s + 1.0, cy + s, 1.8, color);
-}
-
-fn icon_sort(ui: &Ui, x: f32, cy: f32, color: (u8, u8, u8)) {
-    ui.line(x, cy - 5.0, x + 12.0, cy - 5.0, 1.8, color);
-    ui.line(x, cy - 0.5, x + 9.0, cy - 0.5, 1.8, color);
-    ui.line(x, cy + 4.0, x + 5.5, cy + 4.0, 1.8, color);
-}
-
-fn icon_chevron_down(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
-    ui.line(cx - 4.0, cy - 2.0, cx, cy + 2.5, 1.8, color);
-    ui.line(cx, cy + 2.5, cx + 4.0, cy - 2.0, 1.8, color);
-}
-
 fn icon_chevron_left(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
     ui.line(cx + 2.0, cy - 4.0, cx - 2.5, cy, 1.8, color);
     ui.line(cx - 2.5, cy, cx + 2.0, cy + 4.0, 1.8, color);
@@ -1950,224 +1750,6 @@ fn icon_chevron_left(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
 fn icon_chevron_right(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
     ui.line(cx - 2.0, cy - 4.0, cx + 2.5, cy, 1.8, color);
     ui.line(cx + 2.5, cy, cx - 2.0, cy + 4.0, 1.8, color);
-}
-
-fn icon_arrows(ui: &Ui, cx: f32, cy: f32, color: (u8, u8, u8)) {
-    // Flèche haut + flèche bas côte à côte.
-    ui.polygon(
-        &[(cx - 5.0, cy), (cx - 1.5, cy - 4.5), (cx + 2.0, cy)],
-        color,
-    );
-    ui.polygon(
-        &[(cx - 2.0, cy), (cx + 1.5, cy + 4.5), (cx + 5.0, cy)],
-        color,
-    );
-}
-
-fn art_palette(seed: u64) -> [(u8, u8, u8); 5] {
-    const PALETTES: [[(u8, u8, u8); 5]; 8] = [
-        [
-            (56, 104, 190),
-            (168, 208, 248),
-            (52, 138, 76),
-            (240, 218, 96),
-            (22, 32, 54),
-        ],
-        [
-            (244, 146, 64),
-            (252, 218, 134),
-            (116, 56, 110),
-            (255, 236, 170),
-            (48, 22, 54),
-        ],
-        [
-            (24, 122, 152),
-            (126, 224, 224),
-            (26, 78, 110),
-            (250, 214, 86),
-            (12, 34, 52),
-        ],
-        [
-            (86, 58, 162),
-            (196, 152, 250),
-            (40, 44, 108),
-            (252, 160, 208),
-            (24, 18, 48),
-        ],
-        [
-            (108, 160, 52),
-            (212, 238, 144),
-            (40, 92, 52),
-            (250, 232, 122),
-            (18, 42, 28),
-        ],
-        [
-            (190, 64, 72),
-            (250, 168, 150),
-            (84, 32, 56),
-            (250, 226, 140),
-            (42, 16, 32),
-        ],
-        [
-            (32, 88, 204),
-            (120, 200, 255),
-            (24, 52, 132),
-            (255, 190, 80),
-            (12, 24, 62),
-        ],
-        [
-            (54, 150, 120),
-            (188, 240, 200),
-            (38, 82, 86),
-            (248, 202, 98),
-            (16, 36, 42),
-        ],
-    ];
-    let p = &PALETTES[(seed as usize) % PALETTES.len()];
-    *p
-}
-
-fn draw_cartridge(ui: &Ui, cx: f32, cy: f32, w: f32, h: f32, seed: u64) {
-    let palette = art_palette(seed);
-    let x = cx - w * 0.5;
-    let y = cy - h * 0.5;
-    // Ombre portée.
-    ui.rounded_alpha(
-        x - w * 0.04,
-        y + h * 0.06,
-        w * 1.08,
-        h * 1.02,
-        [w * 0.07; 4],
-        (0, 0, 0),
-        70,
-    );
-    // Corps de cartouche SNES stylisé.
-    ui.rounded_border(
-        x,
-        y,
-        w,
-        h,
-        [w * 0.075; 4],
-        (w * 0.012).clamp(1.0, 2.5),
-        (78, 84, 96),
-        (190, 195, 204),
-    );
-    ui.gradient_v(
-        x + w * 0.045,
-        y + h * 0.05,
-        w * 0.91,
-        h * 0.90,
-        [w * 0.05; 4],
-        (226, 229, 234),
-        (166, 171, 181),
-        10,
-    );
-    // Rainures du haut.
-    ui.rounded(
-        x + w * 0.18,
-        y + h * 0.09,
-        w * 0.64,
-        h * 0.10,
-        [2.0; 4],
-        (128, 134, 145),
-    );
-    ui.rounded(
-        x + w * 0.25,
-        y + h * 0.115,
-        w * 0.50,
-        h * 0.035,
-        [1.5; 4],
-        (176, 181, 190),
-    );
-    // Étiquette illustrée (scène procédurale, aucune image tierce).
-    let lx = x + w * 0.16;
-    let ly = y + h * 0.25;
-    let lw = w * 0.68;
-    let lh = h * 0.56;
-    ui.rounded_border(
-        lx,
-        ly,
-        lw,
-        lh,
-        [2.5; 4],
-        (1.5f32).clamp(1.0, 2.0),
-        (58, 63, 74),
-        palette[0],
-    );
-    let ix = lx + 1.5;
-    let iy = ly + 1.5;
-    let iw = lw - 3.0;
-    let ih = lh - 3.0;
-    ui.gradient_v(ix, iy, iw, ih, [1.5; 4], palette[0], palette[1], 8);
-    // Soleil / lune.
-    let sun_x = ix + iw * (0.68 + ((seed >> 8) & 3) as f32 * 0.04);
-    let sun_y = iy + ih * 0.28;
-    ui.circle(sun_x, sun_y, (iw * 0.10).min(ih * 0.16), palette[3]);
-    // Montagnes / relief.
-    let horizon = iy + ih * 0.58;
-    ui.polygon(
-        &[
-            (ix, horizon),
-            (ix + iw * 0.24, iy + ih * 0.34),
-            (ix + iw * 0.42, horizon),
-            (ix + iw * 0.58, iy + ih * 0.30),
-            (ix + iw * 0.80, horizon),
-            (ix + iw, iy + ih * 0.44),
-            (ix + iw, iy + ih),
-            (ix, iy + ih),
-        ],
-        palette[2],
-    );
-    ui.fill(ix, iy + ih * 0.74, iw, ih * 0.26, palette[2]);
-    // Détails façon tuiles/plateformes.
-    let tile = (iw * 0.10).max(3.0);
-    let cols = ((iw - 12.0) / (tile + 2.0)).floor().max(1.0) as usize;
-    let mut bits = seed.rotate_left(17) ^ 0x9e37_79b9_7f4a_7c15;
-    for c in 0..cols.min(5) {
-        bits = bits.wrapping_mul(6364136223846793005).wrapping_add(1);
-        let h_tiles = 1 + (bits >> 40) as usize % 2;
-        let tx = ix + 4.0 + c as f32 * (tile + 2.5);
-        for t in 0..h_tiles {
-            let ty = iy + ih - 4.0 - (t + 1) as f32 * (tile * 0.55 + 1.5);
-            ui.rounded_border(
-                tx,
-                ty,
-                tile,
-                tile * 0.55,
-                [1.0; 4],
-                1.0,
-                palette[4],
-                palette[3],
-            );
-        }
-    }
-    // Petit bandeau HUD en haut de l'étiquette.
-    ui.fill_alpha(ix, iy, iw, ih * 0.14, palette[4], 165);
-    ui.fill(
-        ix + 4.0,
-        iy + ih * 0.05,
-        iw * 0.18,
-        ih * 0.045,
-        (245, 248, 255),
-    );
-    ui.fill(
-        ix + 4.0 + iw * 0.22,
-        iy + ih * 0.05,
-        iw * 0.10,
-        ih * 0.045,
-        (255, 214, 108),
-    );
-    // Reflet supérieur du boîtier.
-    ui.gradient_v(
-        x + w * 0.05,
-        y + h * 0.05,
-        w * 0.90,
-        h * 0.16,
-        [w * 0.05, w * 0.05, 0.0, 0.0],
-        (255, 255, 255),
-        (210, 214, 221),
-        4,
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2259,13 +1841,8 @@ impl Frontend {
             state.detail = None;
             return;
         };
+        state.flags[idx] = entry_flags(&state.entries[idx].path, &state.prefs);
         let entry = &state.entries[idx];
-        let file_name = entry
-            .path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("?")
-            .to_string();
         let (bso_active, bso_summary) = match discover_bso(&entry.path) {
             Some(path) => match fs::read_to_string(&path) {
                 Ok(text) => bso_summary_from_config(&parse_bso(&text).config),
@@ -2273,52 +1850,37 @@ impl Frontend {
             },
             None => (false, "Non".to_string()),
         };
-        let (patch_active, patch_summary) = match discover_patch(&entry.path) {
+        let patch_summary = match discover_patch(&entry.path) {
             Some(m) => {
                 let stem = m
                     .path
                     .file_stem()
                     .and_then(|n| n.to_str())
                     .unwrap_or("patch");
-                (true, format!("{} {}", display_text(stem), m.format))
+                format!("{} {}", display_text(stem), m.format)
             }
-            None => (false, "Aucun".to_string()),
+            None => "Aucun".to_string(),
         };
-        let (aot_compiled, aot_label) = aot_status(&entry.path, &state.prefs);
         let mut detail = DetailInfo {
             title: entry.name_display.clone(),
-            file_name: display_text(&file_name).to_ascii_uppercase(),
             mapping: "-".to_string(),
-            region: match entry.region {
-                "USA" => "NTSC".to_string(),
-                "JAPON" => "NTSC".to_string(),
-                "EUROPE" => "PAL".to_string(),
-                _ => "-".to_string(),
-            },
             checksum: "-".to_string(),
             crc32: "-".to_string(),
             dat: "-".to_string(),
-            dat_matched: false,
             bso: bso_active,
             bso_summary,
             patch: patch_summary,
-            patch_active,
-            aot_compiled,
-            aot_label,
-            error: None,
+            chip: None,
+            problem: None,
             seed: entry.seed,
         };
         match Cartridge::from_file(&entry.path) {
             Ok(cart) => {
                 detail.mapping = cart.mapping.to_string();
-                detail.region = match cart.region {
-                    sfcrecomp_core::Region::Ntsc => "NTSC".to_string(),
-                    sfcrecomp_core::Region::Pal => "PAL".to_string(),
-                };
                 detail.checksum = if cart.checksum_valid {
-                    "valide".to_string()
+                    "Valide".to_string()
                 } else {
-                    "invalide".to_string()
+                    "Invalide".to_string()
                 };
                 let identity = if state.dat.is_some() {
                     Some(RomIdentity::from_bytes(&cart.rom))
@@ -2329,13 +1891,18 @@ impl Frontend {
                     Some(id) => id.crc32_hex(),
                     None => format!("{:08x}", crc32(&cart.rom)),
                 };
-                let (dat, dat_matched) =
-                    dat_label(state.dat.as_ref(), identity.as_ref(), &state.dat_note);
-                detail.dat = dat;
-                detail.dat_matched = dat_matched;
+                detail.dat = dat_label(state.dat.as_ref(), identity.as_ref(), &state.dat_note).0;
+                if let Some(chip) = cart.unsupported_chip() {
+                    detail.chip = Some(chip.to_string());
+                    detail.problem = Some(format!(
+                        "La puce {chip} n’est pas encore prise en charge. Ce jeu ne peut pas être lancé."
+                    ));
+                } else if cart.coprocessor != Coprocessor::None {
+                    detail.chip = Some(cart.coprocessor.to_string());
+                }
             }
             Err(e) => {
-                detail.error = Some(e.to_string());
+                detail.problem = Some(format!("Ce fichier ne peut pas être lu : {e}."));
             }
         }
         state.detail = Some(detail);
@@ -2568,6 +2135,7 @@ impl Frontend {
             }
         }
         if status_update.is_some() {
+            state.refresh_flags();
             state.detail_for = None;
         }
         if let Some((msg, err)) = status_update {
@@ -2614,84 +2182,13 @@ impl Frontend {
     // Rendu bibliothèque / réglages
     // -----------------------------------------------------------------------
 
-    fn draw_library(&self, state: &mut LibraryState) {
-        let (ww, wh) = self.ui_window_pixels();
-        let k = (wh as f32 / 734.0).max(0.35);
-        let lw = ww as f32 / k;
-        let lh = wh as f32 / k;
-        state.ui_k = k;
-        state.ui_w = lw;
-        let ui = Ui::new(self, k);
-
-        self.clear_rgb(C_BG);
-        ui.fill(0.0, 0.0, lw, lh, C_BG);
-
-        let header_h = 75.0;
-        let footer_h = 42.0;
-        let footer_top = lh - footer_h;
-        let sb_w = if lw >= 1180.0 {
-            252.0
-        } else if lw >= 980.0 {
-            210.0
-        } else {
-            184.0
-        };
-        let det_w = if lw >= 1180.0 {
-            320.0
-        } else if lw >= 980.0 {
-            272.0
-        } else {
-            0.0
-        };
-        let main_x = sb_w + 20.0;
-        let det_x = lw - 24.0 - det_w;
-        let main_w = (det_x - 24.0 - main_x).max(220.0);
-
-        self.draw_header(&ui, state, lw, header_h);
-        self.draw_sidebar(&ui, state, sb_w, header_h, footer_top, lw, det_w);
-
-        if state.view == LibView::Settings {
-            self.draw_settings_page(&ui, state, main_x, lw, header_h, footer_top);
-            self.draw_footer(&ui, state, lw, footer_top, lh, true);
-        } else {
-            self.draw_main_grid(
-                &ui, state, main_x, det_x, header_h, footer_top, main_w, det_w,
-            );
-            if det_w > 0.0 {
-                self.draw_details(&ui, state, det_x, det_w, header_h, footer_top);
-            }
-            self.draw_footer(&ui, state, lw, footer_top, lh, false);
-        }
-
-        if !state.status.is_empty()
-            && !state.pipeline_open
-            && state.bso_editor.is_none()
-            && state.log_viewer.is_none()
-            && state.project_picker.is_none()
-        {
-            self.draw_toast(&ui, state, main_x, det_x, lw, footer_top, det_w);
-        }
-        if state.pipeline_open {
-            self.draw_pipeline_modal(&ui, state);
-        }
-        if state.bso_editor.is_some() {
-            self.draw_bso_editor_modal(&ui, state);
-        }
-        if state.log_viewer.is_some() {
-            self.draw_log_viewer_modal(&ui, state);
-        }
-        if state.project_picker.is_some() {
-            self.draw_project_picker_modal(&ui, state);
-        }
-    }
-
     fn draw_pipeline_modal(&self, ui: &Ui, state: &mut LibraryState) {
         let (ww, wh) = self.ui_window_pixels();
-        let k = (wh as f32 / 734.0).max(0.35);
+        let k = (wh as f32 / UI_HEIGHT).max(0.35);
         let lw = ww as f32 / k;
         let lh = wh as f32 / k;
         // Fond assombri.
-        ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 132);
+        ui.fill_alpha(0.0, 0.0, lw, lh, (6, 7, 13), 132);
         let panel_w = (lw - 140.0).clamp(700.0, 820.0);
         let panel_h = 462.0;
         let px = ((lw - panel_w) * 0.5).max(12.0);
@@ -2712,15 +2209,15 @@ impl Frontend {
             panel_h,
             [16.0; 4],
             1.4,
-            (58, 70, 94),
-            (18, 24, 35),
+            (68, 69, 75),
+            (22, 23, 29),
         );
         ui.text(
             px + 28.0,
             py + 20.0,
             "PIPELINE DE RECOMPILATION AOT",
             STYLE_HEADING,
-            (246, 249, 255),
+            (248, 249, 253),
         );
         let mut subtitle = match state.recompile_job.as_ref() {
             Some(job) => format!("{} — Code source SNES 65816 vers C11 natif", job.name),
@@ -2744,7 +2241,7 @@ impl Frontend {
             py + 51.0,
             &subtitle,
             STYLE_SMALL,
-            (132, 146, 168),
+            (143, 144, 148),
         );
         let close_cx = px + panel_w - 30.0;
         let close_cy = py + 30.0;
@@ -2754,7 +2251,7 @@ impl Frontend {
             close_cx + 5.0,
             close_cy + 5.0,
             1.8,
-            (158, 172, 194),
+            (169, 170, 174),
         );
         ui.line(
             close_cx + 5.0,
@@ -2762,10 +2259,10 @@ impl Frontend {
             close_cx - 5.0,
             close_cy + 5.0,
             1.8,
-            (158, 172, 194),
+            (169, 170, 174),
         );
         state.hit_pipeline_close = Some(Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0));
-        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (40, 49, 66));
+        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (47, 48, 54));
 
         let job = state.recompile_job.as_ref();
         let running = job.map(|j| j.is_running()).unwrap_or(false);
@@ -2794,7 +2291,7 @@ impl Frontend {
         let left_x = px + 28.0;
         let left_w = panel_w * 0.54;
         let (status_text, status_color) = if !running && job.is_none() {
-            ("Prêt à recompiler".to_string(), (226, 234, 246))
+            ("Prêt à recompiler".to_string(), (232, 233, 237))
         } else if finished_ok {
             ("Recompilation terminée (100%)".to_string(), (132, 224, 172))
         } else if finished_err {
@@ -2802,26 +2299,17 @@ impl Frontend {
         } else {
             (
                 format!("Compilation en cours... ({percent}%)"),
-                (238, 243, 251),
+                (241, 242, 246),
             )
         };
         ui.text(left_x, py + 98.0, &status_text, STYLE_BODY, status_color);
         let bar_x = left_x;
         let bar_y = py + 124.0;
         let bar_w = left_w;
-        ui.rounded(bar_x, bar_y, bar_w, 8.0, [4.0; 4], (34, 42, 58));
+        ui.rounded(bar_x, bar_y, bar_w, 8.0, [4.0; 4], (40, 41, 47));
         if percent > 0 {
             let fill_w = (bar_w * percent as f32 / 100.0).max(6.0).min(bar_w);
-            ui.gradient_h(
-                bar_x,
-                bar_y,
-                fill_w,
-                8.0,
-                [4.0; 4],
-                (108, 116, 255),
-                (78, 190, 244),
-                10,
-            );
+            ui.rounded(bar_x, bar_y, fill_w, 8.0, [4.0; 4], C_ACCENT);
         }
         let detail_line = if running {
             format!(
@@ -2837,7 +2325,7 @@ impl Frontend {
             "Sélectionnez Recompiler (C11) pour lancer le pipeline.".to_string()
         };
         let fitted = fit_text(&detail_line, STYLE_SMALL, left_w);
-        ui.text(left_x, py + 142.0, &fitted, STYLE_SMALL, (128, 142, 164));
+        ui.text(left_x, py + 142.0, &fitted, STYLE_SMALL, (139, 140, 144));
 
         let area_y = py + 172.0;
         let area_h = panel_h - 172.0 - 68.0;
@@ -2849,15 +2337,15 @@ impl Frontend {
                 area_h,
                 [10.0; 4],
                 1.0,
-                (39, 47, 64),
-                (13, 18, 28),
+                (45, 46, 52),
+                (17, 18, 24),
             );
             ui.text(
                 left_x + 12.0,
                 area_y + 9.0,
                 "LOGS",
                 STYLE_SMALL,
-                (128, 162, 255),
+                (245, 197, 66),
             );
             let lines: Vec<String> = job
                 .map(|j| j.logs.iter().rev().take(13).rev().cloned().collect())
@@ -2868,7 +2356,7 @@ impl Frontend {
                     area_y + 30.0,
                     "Aucun log pour l'instant.",
                     STYLE_SMALL,
-                    (116, 129, 150),
+                    (126, 127, 131),
                 );
             } else {
                 let max_w = left_w - 24.0;
@@ -2879,7 +2367,7 @@ impl Frontend {
                         area_y + 28.0 + i as f32 * 17.0,
                         &fit,
                         STYLE_SMALL,
-                        (190, 203, 222),
+                        (200, 201, 205),
                     );
                 }
             }
@@ -2929,7 +2417,7 @@ impl Frontend {
                         (110, 220, 158),
                     );
                 } else if is_active {
-                    ui.ring(icon_cx, icon_cy, 5.0, 1.7, (126, 160, 255));
+                    ui.ring(icon_cx, icon_cy, 5.0, 1.7, (245, 197, 66));
                 } else {
                     ui.rounded_border(
                         icon_cx - 4.5,
@@ -2938,8 +2426,8 @@ impl Frontend {
                         9.0,
                         [2.0; 4],
                         1.4,
-                        (86, 99, 122),
-                        (24, 30, 42),
+                        (97, 98, 104),
+                        (29, 30, 36),
                     );
                 }
                 let fit = fit_text(label, STYLE_SMALL, left_w - 26.0);
@@ -2949,11 +2437,11 @@ impl Frontend {
                     &fit,
                     STYLE_SMALL,
                     if is_done {
-                        (214, 224, 238)
+                        (222, 223, 227)
                     } else if is_active {
-                        (242, 246, 255)
+                        (245, 246, 250)
                     } else {
-                        (140, 153, 174)
+                        (150, 151, 155)
                     },
                 );
                 if is_active && step == 2 {
@@ -2962,7 +2450,7 @@ impl Frontend {
                         y + 15.0,
                         "Compilation des modules natifs...",
                         STYLE_SMALL,
-                        (112, 126, 148),
+                        (123, 124, 128),
                     );
                 }
             }
@@ -2991,19 +2479,19 @@ impl Frontend {
                     "—".to_string()
                 },
                 "C11",
-                (128, 164, 255),
+                (245, 197, 66),
             ),
             (
                 "Temps écoulé",
                 format!("{elapsed:.1} s"),
                 if running { "en cours" } else { "total" },
-                (150, 164, 186),
+                (161, 162, 166),
             ),
             (
                 "Optimisations",
                 "C11 -O2".to_string(),
                 "ABI v3",
-                (150, 164, 186),
+                (161, 162, 166),
             ),
         ];
         for (i, (title, value, sub, sub_color)) in cards.iter().enumerate() {
@@ -3016,17 +2504,17 @@ impl Frontend {
                 card_h,
                 [10.0; 4],
                 1.0,
-                (43, 51, 68),
-                (27, 33, 47),
+                (49, 50, 56),
+                (32, 33, 39),
             );
-            ui.text(cx + 11.0, cy + 8.0, title, STYLE_SMALL, (130, 143, 164));
+            ui.text(cx + 11.0, cy + 8.0, title, STYLE_SMALL, (140, 141, 145));
             let value_fit = fit_text(value, STYLE_BODY, card_w - 22.0);
             ui.text(
                 cx + 11.0,
                 cy + 24.0,
                 &value_fit,
                 STYLE_BODY,
-                (242, 246, 253),
+                (245, 246, 250),
             );
             ui.text(cx + 11.0, cy + 49.0, sub, STYLE_SMALL, *sub_color);
         }
@@ -3041,17 +2529,17 @@ impl Frontend {
             code_h,
             [10.0; 4],
             1.0,
-            (39, 47, 64),
-            (13, 18, 28),
+            (45, 46, 52),
+            (17, 18, 24),
         );
         let code_lines = [
             ("static void sfc_blk_80_8000(", (150, 198, 255)),
-            ("    SfcCpuState *cpu,", (200, 214, 232)),
-            ("    SfcRuntimeApi *rt) {", (200, 214, 232)),
-            ("    sfc_exec_readop(cpu, rt,", (200, 214, 232)),
-            ("        SFC_OP_LDA,", (200, 214, 232)),
-            ("        SFC_MODE_IMM);", (200, 214, 232)),
-            ("}", (200, 214, 232)),
+            ("    SfcCpuState *cpu,", (211, 212, 216)),
+            ("    SfcRuntimeApi *rt) {", (211, 212, 216)),
+            ("    sfc_exec_readop(cpu, rt,", (211, 212, 216)),
+            ("        SFC_OP_LDA,", (211, 212, 216)),
+            ("        SFC_MODE_IMM);", (211, 212, 216)),
+            ("}", (211, 212, 216)),
         ];
         for (i, (line, color)) in code_lines.iter().enumerate() {
             let fit = fit_text(line, STYLE_SMALL, code_w - 20.0);
@@ -3066,7 +2554,7 @@ impl Frontend {
 
         // Pied : séparateur + boutons.
         let footer_y = py + panel_h - 58.0;
-        ui.fill(px + 20.0, footer_y, panel_w - 40.0, 1.0, (40, 49, 66));
+        ui.fill(px + 20.0, footer_y, panel_w - 40.0, 1.0, (47, 48, 54));
         let btn_y = footer_y + 13.0;
         let logs_label = if state.pipeline_show_logs {
             "Masquer les logs"
@@ -3082,15 +2570,15 @@ impl Frontend {
             32.0,
             [8.0; 4],
             1.1,
-            (56, 67, 88),
-            (32, 39, 54),
+            (65, 66, 72),
+            (38, 39, 45),
         );
         ui.text_center(
             logs_x + logs_w * 0.5,
             btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             logs_label,
             STYLE_SMALL,
-            (224, 231, 243),
+            (229, 230, 234),
         );
         state.hit_pipeline_logs = Some(Hit::new(logs_x, btn_y, logs_w, 32.0, 0));
         let cancel_label = if running { "Annuler" } else { "Fermer" };
@@ -3103,1265 +2591,17 @@ impl Frontend {
             32.0,
             [8.0; 4],
             1.1,
-            (56, 67, 88),
-            (32, 39, 54),
+            (65, 66, 72),
+            (38, 39, 45),
         );
         ui.text_center(
             cancel_x + cancel_w * 0.5,
             btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             cancel_label,
             STYLE_SMALL,
-            (224, 231, 243),
+            (229, 230, 234),
         );
         state.hit_pipeline_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
-    }
-
-    fn draw_header(&self, ui: &Ui, state: &mut LibraryState, lw: f32, header_h: f32) {
-        state.hit_pipeline_badge = None;
-        ui.fill(0.0, 0.0, lw, header_h, C_HEADER);
-        ui.fill(0.0, header_h - 1.0, lw, 1.0, C_BORDER);
-        icon_logo(ui, 24.0, 23.0);
-        ui.text(64.0, 25.0, "sfcrecomp", STYLE_HEADING, (240, 244, 252));
-        ui.fill(194.0, 22.0, 1.0, 30.0, (45, 53, 70));
-        if lw >= 1040.0 {
-            ui.text(212.0, 25.0, "Bibliothèque", STYLE_HEADING, (238, 242, 250));
-        }
-
-        // Badge de recompilation en arrière-plan (cliquable pour rouvrir).
-        let mut badge_left = None;
-        if let Some(job) = state.recompile_job.as_ref() {
-            let percent = if job.is_running() {
-                job.progress.percent.min(99)
-            } else {
-                100
-            };
-            let label = recompile_badge_label(percent, state.recompile_queue.len());
-            let bw = text_width(&display_text(&label), STYLE_SMALL) + 24.0;
-            let bh = 30.0;
-            let count_text_probe = format!("{} ROMS", format_count(state.entries.len()));
-            let probe_w = text_width(&display_text(&count_text_probe), STYLE_BODY) + 32.0;
-            let probe_x = lw - 108.0 - probe_w;
-            let bx = probe_x - 12.0 - bw;
-            let by = (header_h - bh) * 0.5;
-            ui.rounded_border(bx, by, bw, bh, [15.0; 4], 1.2, (78, 104, 180), (24, 33, 54));
-            ui.text_center(
-                bx + bw * 0.5,
-                by + (bh - STYLE_SMALL.cap()) * 0.5,
-                &label,
-                STYLE_SMALL,
-                (206, 219, 255),
-            );
-            state.hit_pipeline_badge = Some(Hit::new(bx, by, bw, bh, 0));
-            badge_left = Some(bx);
-        }
-
-        let count_text = format!("{} ROMS", format_count(state.entries.len()));
-        let pill_text_w = text_width(&display_text(&count_text), STYLE_BODY);
-        let pill_w = pill_text_w + 32.0;
-        let pill_h = 30.0;
-        let pill_x = lw - 108.0 - pill_w;
-        let pill_y = (header_h - pill_h) * 0.5;
-        ui.rounded(pill_x, pill_y, pill_w, pill_h, [15.0; 4], (31, 37, 51));
-        ui.text(
-            pill_x + 16.0,
-            pill_y + (pill_h - STYLE_BODY.cap()) * 0.5,
-            &count_text,
-            STYLE_BODY,
-            (230, 236, 246),
-        );
-
-        let gear_cx = lw - 34.0;
-        let user_cx = lw - 78.0;
-        let icon_cy = header_h * 0.5;
-        icon_user(ui, user_cx, icon_cy, (160, 171, 190), C_HEADER);
-        icon_gear(ui, gear_cx, icon_cy, (160, 171, 190));
-        state.hit_settings_icon = Some(Hit::new(gear_cx - 15.0, icon_cy - 15.0, 30.0, 30.0, 0));
-
-        // Barre de recherche.
-        let search_y = 16.0;
-        let search_h = 43.0;
-        let search_right = match badge_left {
-            Some(bx) => bx - 16.0,
-            None => pill_x - 30.0,
-        };
-        let search_w = (lw * 0.335)
-            .clamp(240.0, 460.0)
-            .min(search_right - 420.0)
-            .max(200.0);
-        let search_x = (search_right - search_w).max(420.0);
-        let hovered = state
-            .hover
-            .map(|(hx, hy)| {
-                hx >= search_x
-                    && hx < search_x + search_w
-                    && hy >= search_y
-                    && hy < search_y + search_h
-            })
-            .unwrap_or(false);
-        let border_col = if state.search_focused {
-            C_ACCENT
-        } else if hovered {
-            (58, 72, 98)
-        } else {
-            (42, 51, 68)
-        };
-        ui.rounded_border(
-            search_x,
-            search_y,
-            search_w,
-            search_h,
-            [10.0; 4],
-            1.3,
-            border_col,
-            (21, 27, 39),
-        );
-        icon_search(
-            ui,
-            search_x + 22.0,
-            search_y + search_h * 0.5,
-            if state.search_focused {
-                (196, 208, 228)
-            } else {
-                (126, 140, 164)
-            },
-        );
-        let text_x = search_x + 42.0;
-        let text_max_w = search_w - 58.0;
-        let text_y = search_y + (search_h - STYLE_BODY.cap()) * 0.5;
-        let shown = if state.search_display.is_empty() {
-            if state.search.is_empty() {
-                format!(
-                    "Rechercher parmi {} ROMs...",
-                    format_count(state.entries.len())
-                )
-            } else {
-                state.search.clone()
-            }
-        } else {
-            state.search_display.clone()
-        };
-        let fitted = fit_text(&shown, STYLE_BODY, text_max_w);
-        let show_placeholder = state.search.is_empty();
-        let color = if show_placeholder {
-            (118, 131, 154)
-        } else {
-            (238, 243, 251)
-        };
-        let tw = ui.text(text_x, text_y, &fitted, STYLE_BODY, color);
-        if state.search_focused {
-            let blink_on = (state.frames / 24) % 2 == 0;
-            if blink_on || !state.search.is_empty() {
-                ui.fill(
-                    text_x + tw + 2.0,
-                    text_y,
-                    1.6,
-                    STYLE_BODY.cap(),
-                    (140, 170, 255),
-                );
-            }
-        }
-        state.hit_search = Some(Hit::new(search_x, search_y, search_w, search_h, 0));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_sidebar(
-        &self,
-        ui: &Ui,
-        state: &mut LibraryState,
-        sb_w: f32,
-        header_h: f32,
-        footer_top: f32,
-        lw: f32,
-        _det_w: f32,
-    ) {
-        ui.fill(0.0, header_h, sb_w, footer_top - header_h, C_SIDEBAR);
-        ui.fill(
-            sb_w - 1.0,
-            header_h,
-            1.0,
-            footer_top - header_h,
-            (24, 30, 41),
-        );
-
-        let counts = state.region_counts();
-        let fav_count = state
-            .entries
-            .iter()
-            .filter(|e| state.is_favorite(&e.path))
-            .count();
-        let items: [(&str, &str, String); 6] = [
-            ("Tous", "grid", format_count(state.entries.len())),
-            ("USA", "globe", format_count(counts[0])),
-            ("Europe", "eu", format_count(counts[1])),
-            ("Japon", "jp", format_count(counts[2])),
-            ("Autres", "folder", format_count(counts[3])),
-            ("Favoris", "star", format_count(fav_count)),
-        ];
-        state.hit_sidebar.clear();
-        let item_x = 12.0;
-        let item_w = sb_w - 24.0;
-        let item_h = 42.0;
-        let step = 50.0;
-        let icon_cx = item_x + 26.0;
-        let label_x = item_x + 48.0;
-        let mut y = 97.0;
-        for (i, (label, icon, count)) in items.iter().enumerate() {
-            let selected = state.view == LibView::Library && state.filter == i;
-            let hovered = state
-                .hover
-                .map(|(hx, hy)| hx >= item_x && hx < item_x + item_w && hy >= y && hy < y + item_h)
-                .unwrap_or(false);
-            if selected {
-                ui.gradient_h(
-                    item_x,
-                    y,
-                    item_w,
-                    item_h,
-                    [12.0; 4],
-                    (78, 124, 247),
-                    (113, 98, 244),
-                    10,
-                );
-            } else if hovered {
-                ui.rounded(item_x, y, item_w, item_h, [12.0; 4], (24, 30, 43));
-            }
-            let fg = if selected {
-                (255, 255, 255)
-            } else {
-                (190, 199, 214)
-            };
-            let count_color = if selected {
-                (206, 218, 255)
-            } else {
-                (124, 137, 158)
-            };
-            let cy = y + item_h * 0.5;
-            match *icon {
-                "grid" => icon_grid(ui, icon_cx, cy, fg),
-                "globe" => icon_globe(ui, icon_cx, cy, fg),
-                "eu" => icon_eu(ui, icon_cx, cy),
-                "jp" => icon_jp(ui, icon_cx, cy),
-                "folder" => icon_folder(ui, icon_cx, cy, fg),
-                "star" => icon_star(ui, icon_cx, cy, 8.2, false, fg, C_SIDEBAR),
-                _ => {}
-            }
-            let text_y = y + (item_h - STYLE_BODY.cap()) * 0.5;
-            ui.text(label_x, text_y, label, STYLE_BODY, fg);
-            ui.text_right(
-                item_x + item_w - 14.0,
-                text_y,
-                count,
-                STYLE_BODY,
-                count_color,
-            );
-            state
-                .hit_sidebar
-                .push(Hit::new(item_x, y, item_w, item_h, i));
-            y += step;
-        }
-        // Divider + réglages.
-        let div_y = y + 4.0;
-        ui.fill(item_x + 8.0, div_y, item_w - 16.0, 1.0, (36, 44, 58));
-        let settings_y = div_y + 14.0;
-        let settings_selected = state.view == LibView::Settings;
-        let hovered = state
-            .hover
-            .map(|(hx, hy)| {
-                hx >= item_x && hx < item_x + item_w && hy >= settings_y && hy < settings_y + item_h
-            })
-            .unwrap_or(false);
-        if settings_selected {
-            ui.gradient_h(
-                item_x,
-                settings_y,
-                item_w,
-                item_h,
-                [12.0; 4],
-                (76, 120, 242),
-                (108, 94, 238),
-                10,
-            );
-        } else if hovered {
-            ui.rounded(item_x, settings_y, item_w, item_h, [12.0; 4], (24, 30, 43));
-        }
-        let fg = if settings_selected {
-            (255, 255, 255)
-        } else {
-            (190, 199, 214)
-        };
-        icon_gear(ui, icon_cx, settings_y + item_h * 0.5, fg);
-        let text_y = settings_y + (item_h - STYLE_BODY.cap()) * 0.5;
-        ui.text(label_x, text_y, "Réglages", STYLE_BODY, fg);
-        ui.text_right(
-            item_x + item_w - 14.0,
-            text_y,
-            "S",
-            STYLE_BODY,
-            if settings_selected {
-                (206, 218, 255)
-            } else {
-                (124, 137, 158)
-            },
-        );
-        state
-            .hit_sidebar
-            .push(Hit::new(item_x, settings_y, item_w, item_h, 6));
-        let _ = lw;
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_main_grid(
-        &self,
-        ui: &Ui,
-        state: &mut LibraryState,
-        main_x: f32,
-        det_x: f32,
-        header_h: f32,
-        footer_top: f32,
-        main_w: f32,
-        _det_w: f32,
-    ) {
-        let _ = header_h;
-        let filter_titles = ["TOUS", "USA", "EUROPE", "JAPON", "AUTRES", "FAVORIS"];
-        let title = filter_titles[state.filter.min(5)];
-        let title_y = 107.0;
-        let tw = ui.text(main_x, title_y, title, STYLE_HEADING, (240, 244, 252));
-        ui.text(
-            main_x + tw + 16.0,
-            title_y + 7.0,
-            &format!("{} ROMS", format_count(state.filtered.len())),
-            STYLE_BODY,
-            (142, 154, 174),
-        );
-
-        // Tri (pilule cliquable).
-        let sort_label = if state.sort_by_size {
-            "Tri : Taille (T)"
-        } else {
-            "Tri : A-Z (T)"
-        };
-        let sort_clean = display_text(sort_label);
-        let sort_w = text_width(&sort_clean, STYLE_SMALL) + 52.0;
-        let sort_h = 34.0;
-        let sort_x = det_x - 24.0 - sort_w;
-        let sort_y = 101.0;
-        let sort_hover = state
-            .hover
-            .map(|(hx, hy)| {
-                hx >= sort_x && hx < sort_x + sort_w && hy >= sort_y && hy < sort_y + sort_h
-            })
-            .unwrap_or(false);
-        ui.rounded_border(
-            sort_x,
-            sort_y,
-            sort_w,
-            sort_h,
-            [9.0; 4],
-            1.2,
-            if sort_hover {
-                (72, 88, 120)
-            } else {
-                (45, 54, 72)
-            },
-            (25, 31, 44),
-        );
-        icon_sort(ui, sort_x + 14.0, sort_y + sort_h * 0.5, (168, 179, 198));
-        ui.text(
-            sort_x + 34.0,
-            sort_y + (sort_h - STYLE_SMALL.cap()) * 0.5,
-            &sort_clean,
-            STYLE_SMALL,
-            (205, 214, 230),
-        );
-        icon_chevron_down(
-            ui,
-            sort_x + sort_w - 16.0,
-            sort_y + sort_h * 0.5,
-            (150, 163, 184),
-        );
-        state.hit_sort = Some(Hit::new(sort_x, sort_y, sort_w, sort_h, 0));
-
-        // Grille virtualisée.
-        let grid_top = 160.0;
-        let gap = 16.0;
-        let card_h = 250.0;
-        let min_card = 188.0;
-        let cols = (((main_w + gap) / (min_card + gap)).floor() as usize).clamp(1, 4);
-        let card_w = (main_w - gap * (cols as f32 - 1.0)) / cols as f32;
-        let grid_h = footer_top - grid_top - 16.0;
-        let rows = (((grid_h + gap) / (card_h + gap)).floor() as usize).max(1);
-        state.grid_cols = cols;
-        state.grid_rows = rows;
-        let sel_row = state.selected / cols;
-        if sel_row < state.scroll_row {
-            state.scroll_row = sel_row;
-        } else if sel_row >= state.scroll_row + rows {
-            state.scroll_row = sel_row + 1 - rows;
-        }
-        state.hit_cards.clear();
-        let start = state.scroll_row * cols;
-        let end = (start + rows * cols).min(state.filtered.len());
-
-        for pos in start..end {
-            let grid_pos = pos - start;
-            let col = grid_pos % cols;
-            let row = grid_pos / cols;
-            let x = main_x + col as f32 * (card_w + gap);
-            let y = grid_top + row as f32 * (card_h + gap);
-            let entry = &state.entries[state.filtered[pos]];
-            let selected = pos == state.selected;
-            let hovered = state
-                .hover
-                .map(|(hx, hy)| hx >= x && hx < x + card_w && hy >= y && hy < y + card_h)
-                .unwrap_or(false);
-
-            if selected {
-                ui.rounded_alpha(
-                    x - 4.0,
-                    y - 4.0,
-                    card_w + 8.0,
-                    card_h + 8.0,
-                    [18.0; 4],
-                    C_ACCENT,
-                    42,
-                );
-                ui.rounded_alpha(
-                    x - 2.0,
-                    y - 2.0,
-                    card_w + 4.0,
-                    card_h + 4.0,
-                    [16.0; 4],
-                    C_ACCENT,
-                    85,
-                );
-            }
-            let border = if selected {
-                (104, 135, 255)
-            } else if hovered {
-                (58, 72, 98)
-            } else {
-                (36, 44, 60)
-            };
-            let bg = if selected {
-                (25, 32, 50)
-            } else if hovered {
-                C_CARD_HOVER
-            } else {
-                C_CARD
-            };
-            ui.rounded_border(
-                x,
-                y,
-                card_w,
-                card_h,
-                [14.0; 4],
-                if selected { 2.0 } else { 1.2 },
-                border,
-                bg,
-            );
-
-            // Zone illustration.
-            let art_h = 158.0;
-            let art_x = x + 2.0;
-            let art_y = y + 2.0;
-            let art_w = card_w - 4.0;
-            ui.gradient_v(
-                art_x,
-                art_y,
-                art_w,
-                art_h,
-                [12.0, 12.0, 0.0, 0.0],
-                (34, 42, 60),
-                (21, 26, 38),
-                10,
-            );
-            ui.rounded_alpha(
-                art_x + art_w * 0.24,
-                art_y + art_h * 0.12,
-                art_w * 0.52,
-                art_h * 0.76,
-                [art_w * 0.26; 4],
-                (94, 112, 150),
-                32,
-            );
-            ui.rounded_alpha(
-                art_x + art_w * 0.31,
-                art_y + art_h * 0.20,
-                art_w * 0.38,
-                art_h * 0.58,
-                [art_w * 0.19; 4],
-                (140, 162, 204),
-                28,
-            );
-            let cw = art_w * 0.64;
-            let ch = cw * 0.82;
-            draw_cartridge(
-                ui,
-                art_x + art_w * 0.5,
-                art_y + art_h * 0.51,
-                cw,
-                ch,
-                entry.seed,
-            );
-            if state.is_favorite(&entry.path) {
-                icon_star(
-                    ui,
-                    x + card_w - 20.0,
-                    y + 20.0,
-                    7.5,
-                    true,
-                    C_GOLD,
-                    (34, 42, 60),
-                );
-            }
-
-            // Titre (2 lignes max).
-            let title_x = x + 14.0;
-            let title_y = y + art_h + 12.0;
-            let max_chars = (((card_w - 28.0) / (STYLE_BODY.average())).floor() as usize).max(4);
-            let lines = wrap_words(&entry.name_display, max_chars, 2);
-            for (i, line) in lines.iter().enumerate() {
-                ui.text(
-                    title_x,
-                    title_y + i as f32 * 19.0,
-                    line,
-                    STYLE_BODY,
-                    if selected {
-                        (248, 250, 255)
-                    } else {
-                        (226, 232, 242)
-                    },
-                );
-            }
-
-            // Badges (C11 / BSO pour les ROMs équipées, sinon région) + taille.
-            let badge_y = y + card_h - 16.0 - 22.0;
-            let compiled = effective_project_dir(&entry.path, &state.prefs).is_some();
-            let bso_present = discover_bso(&entry.path).is_some();
-            if compiled || bso_present {
-                let mut bx = title_x;
-                if compiled {
-                    bx += draw_badge(ui, bx, badge_y, "C11", (22, 62, 48), (126, 224, 168)) + 5.0;
-                }
-                if bso_present {
-                    let _ = draw_badge(ui, bx, badge_y, "BSO 16:9", (20, 56, 62), (94, 222, 224));
-                }
-            } else {
-                draw_badge(
-                    ui,
-                    title_x,
-                    badge_y,
-                    entry.region,
-                    (40, 47, 62),
-                    (178, 190, 210),
-                );
-            }
-            ui.text_right(
-                x + card_w - 14.0,
-                badge_y + (22.0 - STYLE_SMALL.cap()) * 0.5,
-                &format_size(entry.size),
-                STYLE_SMALL,
-                (150, 162, 182),
-            );
-            state.hit_cards.push(Hit::new(x, y, card_w, card_h, pos));
-        }
-
-        if state.filtered.is_empty() {
-            let msg = if state.entries.is_empty() {
-                "Aucune ROM — ajoutez un dossier : sfcrecomp library /chemin/roms"
-            } else {
-                "Aucune ROM ne correspond aux filtres"
-            };
-            ui.rounded_border(
-                main_x + 8.0,
-                grid_top + 16.0,
-                main_w - 16.0,
-                120.0,
-                [14.0; 4],
-                1.2,
-                C_PANEL_BORDER,
-                C_PANEL,
-            );
-            ui.text_center(
-                main_x + main_w * 0.5,
-                grid_top + 56.0,
-                msg,
-                STYLE_BODY,
-                C_MUTED,
-            );
-            ui.text_center(
-                main_x + main_w * 0.5,
-                grid_top + 82.0,
-                "Tapez votre recherche ou changez de filtre avec Tab.",
-                STYLE_SMALL,
-                C_DIM,
-            );
-        }
-
-        // Barre de défilement fine.
-        if state.filtered.len() > rows * cols {
-            let total_rows = state.filtered.len().div_ceil(cols);
-            let track_x = main_x + main_w + 6.0;
-            let track_y = grid_top;
-            let track_h = grid_h;
-            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (28, 34, 48));
-            let thumb_h = ((rows as f32 / total_rows as f32) * track_h).max(28.0);
-            let max_scroll = total_rows.saturating_sub(rows).max(1) as f32;
-            let thumb_y = track_y
-                + (state.scroll_row as f32 / max_scroll).clamp(0.0, 1.0) * (track_h - thumb_h);
-            ui.rounded(track_x, thumb_y, 4.0, thumb_h, [2.0; 4], C_ACCENT);
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_details(
-        &self,
-        ui: &Ui,
-        state: &mut LibraryState,
-        det_x: f32,
-        det_w: f32,
-        header_h: f32,
-        footer_top: f32,
-    ) {
-        let _ = header_h;
-        let x = det_x;
-        let y = 97.0;
-        let w = det_w;
-        let h = footer_top - y - 16.0;
-        ui.rounded_alpha(x + 2.0, y + 4.0, w, h, [16.0; 4], (0, 0, 0), 70);
-        ui.rounded_border(x, y, w, h, [16.0; 4], 1.2, C_PANEL_BORDER, C_PANEL);
-
-        let preview_h = 178.0;
-        ui.gradient_v(
-            x + 1.5,
-            y + 1.5,
-            w - 3.0,
-            preview_h,
-            [15.0, 15.0, 0.0, 0.0],
-            (40, 48, 66),
-            (22, 27, 39),
-            12,
-        );
-        ui.rounded_alpha(
-            x + w * 0.5 - 85.0,
-            y + 18.0,
-            170.0,
-            preview_h - 28.0,
-            [85.0; 4],
-            (112, 132, 172),
-            28,
-        );
-        ui.rounded_alpha(
-            x + w * 0.5 - 58.0,
-            y + 30.0,
-            116.0,
-            preview_h - 48.0,
-            [58.0; 4],
-            (160, 180, 220),
-            24,
-        );
-        let seed = state
-            .detail
-            .as_ref()
-            .map(|d| d.seed)
-            .or_else(|| state.current_entry().map(|e| e.seed))
-            .unwrap_or(1);
-        let cw = w * 0.47;
-        let ch = cw * 0.84;
-        draw_cartridge(ui, x + w * 0.5, y + 92.0, cw, ch, seed);
-
-        state.hit_bso = None;
-        state.hit_aot = None;
-        let Some(detail) = state.detail.as_ref() else {
-            ui.text_center(
-                x + w * 0.5,
-                y + preview_h + 48.0,
-                "Aucune sélection",
-                STYLE_BODY,
-                C_MUTED,
-            );
-            return;
-        };
-
-        // Titre + nom de fichier.
-        let title_x = x + 20.0;
-        let title_y = y + preview_h + 17.0;
-        let max_chars = (((w - 40.0) / (STYLE_HEADING.average())).floor() as usize).max(4);
-        let lines = wrap_words(&detail.title, max_chars, 2);
-        for (i, line) in lines.iter().enumerate() {
-            ui.text(
-                title_x,
-                title_y + i as f32 * 25.0,
-                line,
-                STYLE_HEADING,
-                (246, 249, 255),
-            );
-        }
-        let filename_y = title_y + lines.len() as f32 * 25.0 + 3.0;
-        let file_fit = fit_text(&detail.file_name, STYLE_SMALL, w - 40.0);
-        ui.text(title_x, filename_y, &file_fit, STYLE_SMALL, (120, 133, 156));
-
-        // Boutons (calculés depuis le bas du panneau).
-        let secondary_y = y + h - 16.0 - 44.0;
-        let primary_y = secondary_y - 10.0 - 44.0;
-
-        // Encart d'informations.
-        let info_y = filename_y + 24.0;
-        let info_h = (primary_y - 14.0 - info_y).max(120.0);
-        ui.rounded_border(
-            title_x,
-            info_y,
-            w - 40.0,
-            info_h,
-            [12.0; 4],
-            1.0,
-            (43, 52, 69),
-            (26, 32, 46),
-        );
-        let row_h = ((info_h - 10.0) / 9.0).max(19.0);
-        let label_x = title_x + 14.0;
-        let value_right = x + w - 20.0 - 14.0;
-        let size_text = state
-            .current_entry()
-            .map(|e| format_size(e.size))
-            .unwrap_or_else(|| "-".to_string());
-        let rows: [(&str, String); 9] = [
-            ("Mapping", detail.mapping.clone()),
-            ("Région", detail.region.clone()),
-            ("Taille", size_text),
-            ("Checksum", detail.checksum.clone()),
-            ("CRC32", detail.crc32.clone()),
-            ("DAT", detail.dat.clone()),
-            ("BSO Widescreen", detail.bso_summary.clone()),
-            ("Patch", detail.patch.clone()),
-            ("Statut AOT", detail.aot_label.clone()),
-        ];
-        let mut bso_hit: Option<Hit> = None;
-        let mut aot_hit: Option<Hit> = None;
-        for (i, (label, value)) in rows.iter().enumerate() {
-            let row_y = info_y + 5.0 + i as f32 * row_h;
-            if *label == "BSO Widescreen" {
-                bso_hit = Some(Hit::new(title_x, row_y, w - 40.0, row_h, 0));
-            }
-            if *label == "Statut AOT" {
-                aot_hit = Some(Hit::new(title_x, row_y, w - 40.0, row_h, 0));
-            }
-            let text_y = row_y + (row_h - STYLE_SMALL.cap()) * 0.5;
-            ui.text(label_x, text_y, label, STYLE_SMALL, (130, 143, 164));
-            let pill_y = row_y + (row_h - 20.0) * 0.5;
-            match *label {
-                "Mapping" => {
-                    draw_badge_right(
-                        ui,
-                        value_right,
-                        pill_y,
-                        value.to_uppercase().as_str(),
-                        (43, 51, 67),
-                        (206, 216, 232),
-                    );
-                }
-                "Checksum" => {
-                    if value == "invalide" {
-                        draw_badge_right(
-                            ui,
-                            value_right,
-                            pill_y,
-                            "Invalide",
-                            (74, 53, 30),
-                            (248, 186, 98),
-                        );
-                    } else if value == "valide" {
-                        draw_badge_right(
-                            ui,
-                            value_right,
-                            pill_y,
-                            "Valide",
-                            (24, 60, 46),
-                            (126, 222, 166),
-                        );
-                    } else {
-                        ui.text_right(value_right - 4.0, text_y, "-", STYLE_BODY, (160, 172, 192));
-                    }
-                }
-                "CRC32" => {
-                    ui.text_right(
-                        value_right - 4.0,
-                        text_y,
-                        value,
-                        STYLE_SMALL,
-                        (196, 208, 228),
-                    );
-                }
-                "DAT" => {
-                    if detail.dat_matched {
-                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
-                        draw_badge_right(
-                            ui,
-                            value_right,
-                            pill_y,
-                            &fit,
-                            (24, 60, 46),
-                            (126, 222, 166),
-                        );
-                    } else {
-                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
-                        ui.text_right(
-                            value_right - 4.0,
-                            text_y,
-                            &fit,
-                            STYLE_SMALL,
-                            (140, 153, 174),
-                        );
-                    }
-                }
-                "BSO Widescreen" => {
-                    if detail.bso {
-                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
-                        draw_badge_right(
-                            ui,
-                            value_right,
-                            pill_y,
-                            &fit,
-                            (20, 56, 62),
-                            (94, 222, 224),
-                        );
-                    } else {
-                        ui.text_right(
-                            value_right - 4.0,
-                            text_y,
-                            "Non",
-                            STYLE_BODY,
-                            (222, 230, 242),
-                        );
-                    }
-                }
-                "Patch" => {
-                    if detail.patch_active {
-                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
-                        draw_badge_right(
-                            ui,
-                            value_right,
-                            pill_y,
-                            &fit,
-                            (50, 35, 82),
-                            (194, 162, 255),
-                        );
-                    } else {
-                        ui.text_right(
-                            value_right - 4.0,
-                            text_y,
-                            "Aucun",
-                            STYLE_BODY,
-                            (222, 230, 242),
-                        );
-                    }
-                }
-                "Statut AOT" => {
-                    if detail.aot_compiled {
-                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
-                        draw_badge_right(
-                            ui,
-                            value_right,
-                            pill_y,
-                            &fit,
-                            (24, 60, 46),
-                            (126, 222, 166),
-                        );
-                    } else if value.starts_with("Interpréteur") {
-                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
-                        draw_badge_right(
-                            ui,
-                            value_right,
-                            pill_y,
-                            &fit,
-                            (74, 53, 30),
-                            (248, 186, 98),
-                        );
-                    } else {
-                        ui.text_right(
-                            value_right - 4.0,
-                            text_y,
-                            value,
-                            STYLE_SMALL,
-                            (140, 153, 174),
-                        );
-                    }
-                }
-                _ => {
-                    ui.text_right(
-                        value_right - 4.0,
-                        text_y,
-                        value,
-                        STYLE_BODY,
-                        (230, 236, 246),
-                    );
-                }
-            }
-        }
-        if let Some(err) = &detail.error {
-            let short = fit_text(&format!("Erreur ROM : {err}"), STYLE_SMALL, w - 40.0);
-            ui.fill(
-                title_x + 1.0,
-                info_y + info_h - 16.0,
-                w - 42.0,
-                15.0,
-                (26, 32, 46),
-            );
-            ui.text(
-                title_x + 6.0,
-                info_y + info_h - 15.0,
-                &short,
-                STYLE_SMALL,
-                (246, 138, 130),
-            );
-        }
-        state.hit_bso = bso_hit;
-        state.hit_aot = aot_hit;
-
-        // Bouton principal : Jouer.
-        let btn_x = x + 16.0;
-        let btn_w = w - 32.0;
-        let play_hover = state
-            .hit_play
-            .map(|h| {
-                state
-                    .hover
-                    .map(|(hx, hy)| h.contains(hx, hy))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        if play_hover {
-            ui.gradient_h(
-                btn_x,
-                primary_y,
-                btn_w,
-                44.0,
-                [11.0; 4],
-                (102, 146, 255),
-                (132, 120, 255),
-                12,
-            );
-        } else {
-            ui.gradient_h(
-                btn_x,
-                primary_y,
-                btn_w,
-                44.0,
-                [11.0; 4],
-                (78, 126, 252),
-                (110, 101, 246),
-                12,
-            );
-        }
-        let play_label = "Jouer (Entrée)";
-        let play_label_w = text_width(&display_text(play_label), STYLE_HEADING);
-        let content_w = 16.0 + 10.0 + play_label_w;
-        let content_x = btn_x + (btn_w - content_w) * 0.5;
-        let btn_cy = primary_y + 22.0;
-        icon_play(ui, content_x + 8.0, btn_cy + 1.0, 16.0, (255, 255, 255));
-        ui.text(
-            content_x + 26.0,
-            primary_y + (44.0 - STYLE_HEADING.cap()) * 0.5,
-            play_label,
-            STYLE_HEADING,
-            (255, 255, 255),
-        );
-        state.hit_play = Some(Hit::new(btn_x, primary_y, btn_w, 44.0, 0));
-
-        // Bouton secondaire : Recompiler (C11).
-        let recompiling = state
-            .recompile_job
-            .as_ref()
-            .map(|j| j.is_running())
-            .unwrap_or(false);
-        let recomp_hover = state
-            .hit_recompile
-            .map(|h| {
-                state
-                    .hover
-                    .map(|(hx, hy)| h.contains(hx, hy))
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false);
-        ui.rounded_border(
-            btn_x,
-            secondary_y,
-            btn_w,
-            44.0,
-            [11.0; 4],
-            1.2,
-            if recomp_hover {
-                (82, 98, 132)
-            } else {
-                (56, 67, 88)
-            },
-            if recomp_hover {
-                (40, 48, 66)
-            } else {
-                (33, 40, 55)
-            },
-        );
-        let recomp_label = if recompiling {
-            let dots = ((state.frames / 15) % 4) as usize;
-            format!("Recompilation{}", ".".repeat(dots))
-        } else {
-            "Recompiler (C11)".to_string()
-        };
-        let recomp_label_w = text_width(&display_text(&recomp_label), STYLE_HEADING);
-        let recomp_content_w = 18.0 + 10.0 + recomp_label_w;
-        let recomp_x = btn_x + (btn_w - recomp_content_w) * 0.5;
-        icon_code(ui, recomp_x + 9.0, secondary_y + 22.0, (224, 231, 243));
-        ui.text(
-            recomp_x + 30.0,
-            secondary_y + (44.0 - STYLE_HEADING.cap()) * 0.5,
-            &recomp_label,
-            STYLE_HEADING,
-            (230, 236, 246),
-        );
-        state.hit_recompile = Some(Hit::new(btn_x, secondary_y, btn_w, 44.0, 0));
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_settings_page(
-        &self,
-        ui: &Ui,
-        state: &mut LibraryState,
-        main_x: f32,
-        lw: f32,
-        header_h: f32,
-        footer_top: f32,
-    ) {
-        let _ = header_h;
-        let x = main_x;
-        let y = 97.0;
-        let w = lw - main_x - 24.0;
-        let h = footer_top - y - 16.0;
-        ui.rounded_alpha(x + 2.0, y + 4.0, w, h, [16.0; 4], (0, 0, 0), 70);
-        ui.rounded_border(x, y, w, h, [16.0; 4], 1.2, C_PANEL_BORDER, C_PANEL);
-        ui.text(
-            x + 28.0,
-            y + 22.0,
-            "Réglages",
-            STYLE_HEADING,
-            (246, 249, 255),
-        );
-        ui.text(
-            x + 28.0,
-            y + 54.0,
-            "Réglages vidéo globaux appliqués à tous les jeux.",
-            STYLE_SMALL,
-            (136, 149, 170),
-        );
-        let (iw, ih, int_label) =
-            super::RES_PRESETS[self.settings.internal_res.min(super::RES_PRESETS.len() - 1)];
-        let (ww, wh) = super::preset_dims(self.settings.window_preset);
-        let aspect = match self.settings.aspect {
-            super::AspectMode::Widescreen16x9 => "16:9",
-            super::AspectMode::Classic4x3 => "4:3",
-            super::AspectMode::Native => "Natif",
-        };
-        let filter = match self.settings.filter {
-            super::FilterMode::Nearest => "Nearest",
-            super::FilterMode::Linear => "Linéaire",
-            super::FilterMode::Scanlines => "Scanlines",
-        };
-        let shader_choices = self.overlay_shader_choices();
-        let shader_idx = shader_choices
-            .iter()
-            .position(|(_, p)| p.as_ref().map(|(path, _)| path) == self.shader_preset.as_ref())
-            .unwrap_or(0);
-        let shader_label = shader_choices
-            .get(shader_idx)
-            .map(|(label, _)| label.clone())
-            .unwrap_or_else(|| "Aucun".to_string());
-        let items: [(&str, String); 7] = [
-            ("Résolution interne", format!("{int_label}  {iw}x{ih}")),
-            ("Filtre d'image", filter.to_string()),
-            ("Aspect", aspect.to_string()),
-            ("Taille de fenêtre", format!("{ww}x{wh}")),
-            (
-                "Plein écran",
-                if self.settings.fullscreen {
-                    "Oui".to_string()
-                } else {
-                    "Non".to_string()
-                },
-            ),
-            (
-                "Afficher IPS",
-                if self.settings.show_ips {
-                    "Oui".to_string()
-                } else {
-                    "Non".to_string()
-                },
-            ),
-            ("Shader GLSL", shader_label),
-        ];
-        let rows_x = x + 24.0;
-        let rows_w = w - 48.0;
-        let row_h = 54.0;
-        let gap = 10.0;
-        let mut row_y = y + 88.0;
-        state.hit_settings_rows.clear();
-        for (i, (label, value)) in items.iter().enumerate() {
-            let selected = i == state.settings_selected;
-            let hovered = state
-                .hover
-                .map(|(hx, hy)| {
-                    hx >= rows_x && hx < rows_x + rows_w && hy >= row_y && hy < row_y + row_h
-                })
-                .unwrap_or(false);
-            let (bg, border) = if selected {
-                ((27, 40, 71), (96, 126, 246))
-            } else if hovered {
-                ((28, 35, 51), (58, 72, 98))
-            } else {
-                ((25, 31, 45), (42, 51, 68))
-            };
-            ui.rounded_border(
-                rows_x,
-                row_y,
-                rows_w,
-                row_h,
-                [12.0; 4],
-                if selected { 1.8 } else { 1.1 },
-                border,
-                bg,
-            );
-            if selected {
-                ui.rounded(
-                    rows_x + 10.0,
-                    row_y + 14.0,
-                    4.0,
-                    row_h - 28.0,
-                    [2.0; 4],
-                    C_ACCENT,
-                );
-            }
-            let text_y = row_y + (row_h - STYLE_BODY.cap()) * 0.5;
-            ui.text(
-                rows_x + 26.0,
-                text_y,
-                label,
-                STYLE_BODY,
-                if selected {
-                    (248, 250, 255)
-                } else {
-                    (214, 222, 236)
-                },
-            );
-            let value_color = if selected {
-                (170, 195, 255)
-            } else {
-                (144, 158, 182)
-            };
-            ui.text_right(
-                rows_x + rows_w - 54.0,
-                text_y,
-                value,
-                STYLE_BODY,
-                value_color,
-            );
-            let cy = row_y + row_h * 0.5;
-            icon_chevron_left(ui, rows_x + rows_w - 30.0, cy, value_color);
-            icon_chevron_right(ui, rows_x + rows_w - 14.0, cy, value_color);
-            state
-                .hit_settings_rows
-                .push(Hit::new(rows_x, row_y, rows_w, row_h, i));
-            row_y += row_h + gap;
-        }
-        ui.text(
-            x + 28.0,
-            y + h - 30.0,
-            "Flèches : choisir et modifier — Échap : retour à la bibliothèque",
-            STYLE_SMALL,
-            (112, 125, 147),
-        );
-    }
-
-    fn draw_footer(
-        &self,
-        ui: &Ui,
-        state: &mut LibraryState,
-        lw: f32,
-        footer_top: f32,
-        lh: f32,
-        settings: bool,
-    ) {
-        ui.fill(0.0, footer_top, lw, lh - footer_top, C_HEADER);
-        ui.fill(0.0, footer_top, lw, 1.0, C_BORDER);
-        let has_log = {
-            let prefs = &state.prefs;
-            state
-                .current_entry()
-                .and_then(|e| recompile_log_path_for(&e.path, prefs))
-                .map(|p| p.is_file())
-                .unwrap_or(false)
-        };
-        let hints: Vec<(&str, &str)> = if settings {
-            vec![
-                ("arrows", "Choisir"),
-                ("lr", "Modifier"),
-                ("Echap", "Retour"),
-                ("F11", "Plein écran"),
-            ]
-        } else {
-            let mut v = vec![
-                ("arrows", "Choisir"),
-                ("Entrée", "Jouer"),
-                ("Tab", "Filtre"),
-                ("F", "Favori"),
-                ("T", "Tri"),
-                ("E", "BSO"),
-            ];
-            if has_log {
-                v.push(("J", "Journal"));
-            }
-            v.push(("P", "Projet"));
-            v.push(("S", "Réglages"));
-            v.push(("Echap", "Quitter"));
-            v
-        };
-        let key_y = footer_top + 9.0;
-        let key_h = 24.0;
-        let label_y = footer_top + (lh - footer_top - STYLE_BODY.cap()) * 0.5;
-        let mut x = 16.0;
-        for (key, label) in hints.iter() {
-            if x > lw - 40.0 {
-                break;
-            }
-            let key_w = if *key == "arrows" || *key == "lr" {
-                32.0
-            } else {
-                text_width(&display_text(key), STYLE_SMALL) + 12.0
-            };
-            ui.rounded_border(
-                x,
-                key_y,
-                key_w,
-                key_h,
-                [6.0; 4],
-                1.0,
-                (55, 66, 86),
-                (35, 42, 57),
-            );
-            if *key == "arrows" {
-                icon_arrows(ui, x + key_w * 0.5, key_y + key_h * 0.5, (204, 214, 231));
-            } else if *key == "lr" {
-                icon_chevron_left(ui, x + 11.0, key_y + key_h * 0.5, (204, 214, 231));
-                icon_chevron_right(ui, x + key_w - 11.0, key_y + key_h * 0.5, (204, 214, 231));
-            } else {
-                ui.text_center(
-                    x + key_w * 0.5,
-                    key_y + (key_h - STYLE_SMALL.cap()) * 0.5,
-                    key,
-                    STYLE_SMALL,
-                    (208, 218, 234),
-                );
-            }
-            x += key_w + 6.0;
-            x += ui.text(x, label_y, label, STYLE_BODY, (176, 188, 208)) + 12.0;
-        }
     }
 
     fn open_bso_editor(&self, state: &mut LibraryState) {
@@ -4592,10 +2832,10 @@ impl Frontend {
 
     fn draw_project_picker_modal(&self, ui: &Ui, state: &mut LibraryState) {
         let (ww, wh) = self.ui_window_pixels();
-        let k = (wh as f32 / 734.0).max(0.35);
+        let k = (wh as f32 / UI_HEIGHT).max(0.35);
         let lw = ww as f32 / k;
         let lh = wh as f32 / k;
-        ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 132);
+        ui.fill_alpha(0.0, 0.0, lw, lh, (6, 7, 13), 132);
         let panel_w = (lw - 180.0).clamp(680.0, 880.0);
         let panel_h = (lh - 150.0).clamp(400.0, 520.0);
         let px = ((lw - panel_w) * 0.5).max(12.0);
@@ -4616,15 +2856,15 @@ impl Frontend {
             panel_h,
             [16.0; 4],
             1.4,
-            (58, 70, 94),
-            (18, 24, 35),
+            (68, 69, 75),
+            (22, 23, 29),
         );
         ui.text(
             px + 28.0,
             py + 20.0,
             "PROJETS RECOMPILES",
             STYLE_HEADING,
-            (246, 249, 255),
+            (248, 249, 253),
         );
         let close_cx = px + panel_w - 30.0;
         let close_cy = py + 30.0;
@@ -4634,7 +2874,7 @@ impl Frontend {
             close_cx + 5.0,
             close_cy + 5.0,
             1.8,
-            (158, 172, 194),
+            (169, 170, 174),
         );
         ui.line(
             close_cx + 5.0,
@@ -4642,10 +2882,10 @@ impl Frontend {
             close_cx - 5.0,
             close_cy + 5.0,
             1.8,
-            (158, 172, 194),
+            (169, 170, 174),
         );
         let close_hit = Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0);
-        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (40, 49, 66));
+        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (47, 48, 54));
 
         let Some(picker) = state.project_picker.as_mut() else {
             return;
@@ -4662,7 +2902,7 @@ impl Frontend {
             py + 52.0,
             &subtitle,
             STYLE_SMALL,
-            (132, 146, 168),
+            (143, 144, 148),
         );
 
         let body_x = px + 24.0;
@@ -4676,8 +2916,8 @@ impl Frontend {
             body_h,
             [10.0; 4],
             1.0,
-            (39, 47, 64),
-            (13, 18, 28),
+            (45, 46, 52),
+            (17, 18, 24),
         );
         let row_h = 44.0;
         let rows = (((body_h - 8.0) / row_h).floor() as usize).max(1);
@@ -4699,8 +2939,8 @@ impl Frontend {
             let row_y = body_y + 4.0 + i as f32 * row_h;
             let choice = &picker.choices[idx];
             let selected = idx == picker.selected;
-            let bg = if selected { (30, 40, 62) } else { (22, 29, 43) };
-            let border = if selected { C_ACCENT } else { (43, 52, 70) };
+            let bg = if selected { (38, 39, 45) } else { (27, 28, 34) };
+            let border = if selected { C_ACCENT } else { (50, 51, 57) };
             ui.rounded_border(
                 body_x + 4.0,
                 row_y,
@@ -4725,7 +2965,7 @@ impl Frontend {
                         (248, 186, 98),
                     ))
                 } else {
-                    Some(("Actuel".to_string(), (34, 44, 68), (190, 204, 255)))
+                    Some(("Actuel".to_string(), (43, 44, 50), (204, 205, 209)))
                 }
             } else {
                 choice.badge.clone()
@@ -4742,9 +2982,9 @@ impl Frontend {
                 &label,
                 STYLE_BODY,
                 if selected {
-                    (242, 247, 255)
+                    (245, 246, 250)
                 } else {
-                    (214, 224, 238)
+                    (222, 223, 227)
                 },
             );
             let detail = fit_text(&choice.detail, STYLE_SMALL, text_w);
@@ -4753,7 +2993,7 @@ impl Frontend {
                 row_y + 25.0,
                 &detail,
                 STYLE_SMALL,
-                (132, 146, 168),
+                (143, 144, 148),
             );
             if let Some((text, bg, fg)) = badge_text {
                 draw_badge_right(ui, body_x + body_w - 16.0, row_y + 9.0, &text, bg, fg);
@@ -4770,7 +3010,7 @@ impl Frontend {
             let track_x = body_x + body_w - 8.0;
             let track_y = body_y + 8.0;
             let track_h = body_h - 16.0;
-            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (28, 34, 48));
+            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (33, 34, 40));
             let thumb_h = ((rows as f32 / total as f32) * track_h).max(22.0);
             let t = if max_scroll > 0 {
                 picker.scroll as f32 / max_scroll as f32
@@ -4785,22 +3025,13 @@ impl Frontend {
         let use_label = "Utiliser";
         let use_w = text_width(&display_text(use_label), STYLE_SMALL) + 28.0;
         let use_x = px + panel_w - 24.0 - use_w;
-        ui.gradient_h(
-            use_x,
-            btn_y,
-            use_w,
-            32.0,
-            [8.0; 4],
-            (78, 126, 252),
-            (110, 101, 246),
-            10,
-        );
+        ui.rounded(use_x, btn_y, use_w, 32.0, [8.0; 4], C_ACCENT);
         ui.text_center(
             use_x + use_w * 0.5,
             btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             use_label,
             STYLE_SMALL,
-            (255, 255, 255),
+            (27, 22, 5),
         );
         picker.hit_use = Some(Hit::new(use_x, btn_y, use_w, 32.0, 0));
         let cancel_label = "Fermer (Échap)";
@@ -4813,15 +3044,15 @@ impl Frontend {
             32.0,
             [8.0; 4],
             1.1,
-            (56, 67, 88),
-            (32, 39, 54),
+            (65, 66, 72),
+            (38, 39, 45),
         );
         ui.text_center(
             cancel_x + cancel_w * 0.5,
             btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             cancel_label,
             STYLE_SMALL,
-            (224, 231, 243),
+            (229, 230, 234),
         );
         picker.hit_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
         ui.text(
@@ -4829,7 +3060,7 @@ impl Frontend {
             btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             "Flèches : choisir — Entrée : utiliser",
             STYLE_SMALL,
-            (112, 125, 147),
+            (123, 124, 128),
         );
     }
 
@@ -4861,10 +3092,10 @@ impl Frontend {
 
     fn draw_log_viewer_modal(&self, ui: &Ui, state: &mut LibraryState) {
         let (ww, wh) = self.ui_window_pixels();
-        let k = (wh as f32 / 734.0).max(0.35);
+        let k = (wh as f32 / UI_HEIGHT).max(0.35);
         let lw = ww as f32 / k;
         let lh = wh as f32 / k;
-        ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 132);
+        ui.fill_alpha(0.0, 0.0, lw, lh, (6, 7, 13), 132);
         let panel_w = (lw - 120.0).clamp(700.0, 960.0);
         let panel_h = (lh - 120.0).clamp(420.0, 600.0);
         let px = ((lw - panel_w) * 0.5).max(12.0);
@@ -4885,15 +3116,15 @@ impl Frontend {
             panel_h,
             [16.0; 4],
             1.4,
-            (58, 70, 94),
-            (18, 24, 35),
+            (68, 69, 75),
+            (22, 23, 29),
         );
         ui.text(
             px + 28.0,
             py + 20.0,
             "JOURNAL DE RECOMPILATION",
             STYLE_HEADING,
-            (246, 249, 255),
+            (248, 249, 253),
         );
         let close_cx = px + panel_w - 30.0;
         let close_cy = py + 30.0;
@@ -4903,7 +3134,7 @@ impl Frontend {
             close_cx + 5.0,
             close_cy + 5.0,
             1.8,
-            (158, 172, 194),
+            (169, 170, 174),
         );
         ui.line(
             close_cx + 5.0,
@@ -4911,10 +3142,10 @@ impl Frontend {
             close_cx - 5.0,
             close_cy + 5.0,
             1.8,
-            (158, 172, 194),
+            (169, 170, 174),
         );
         let close_hit = Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0);
-        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (40, 49, 66));
+        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (47, 48, 54));
 
         let body_x = px + 28.0;
         let body_y = py + 90.0;
@@ -4927,8 +3158,8 @@ impl Frontend {
             body_h,
             [10.0; 4],
             1.0,
-            (39, 47, 64),
-            (13, 18, 28),
+            (45, 46, 52),
+            (17, 18, 24),
         );
         let Some(viewer) = state.log_viewer.as_mut() else {
             return;
@@ -4941,7 +3172,7 @@ impl Frontend {
             py + 52.0,
             &subtitle,
             STYLE_SMALL,
-            (132, 146, 168),
+            (143, 144, 148),
         );
 
         let line_h = 16.0;
@@ -4969,7 +3200,7 @@ impl Frontend {
             } else if line.contains("annul") || line.contains("Annul") {
                 (240, 180, 110)
             } else {
-                (198, 210, 228)
+                (207, 208, 212)
             };
             ui.text(
                 text_x,
@@ -4983,7 +3214,7 @@ impl Frontend {
             let track_x = body_x + body_w - 10.0;
             let track_y = body_y + 8.0;
             let track_h = body_h - 16.0;
-            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (28, 34, 48));
+            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (33, 34, 40));
             let thumb_h = ((rows as f32 / total as f32) * track_h).max(24.0);
             let t = if max_scroll > 0 {
                 viewer.scroll as f32 / max_scroll as f32
@@ -4998,7 +3229,7 @@ impl Frontend {
             py + panel_h - 34.0,
             "Flèches / PgUp-PgDn / Home-Fin : défiler — Échap : fermer",
             STYLE_SMALL,
-            (112, 125, 147),
+            (123, 124, 128),
         );
     }
 
@@ -5079,13 +3310,13 @@ impl Frontend {
 
     fn draw_bso_editor_modal(&self, ui: &Ui, state: &mut LibraryState) {
         let (ww, wh) = self.ui_window_pixels();
-        let k = (wh as f32 / 734.0).max(0.35);
+        let k = (wh as f32 / UI_HEIGHT).max(0.35);
         let lw = ww as f32 / k;
         let lh = wh as f32 / k;
         let Some(editor) = state.bso_editor.as_mut() else {
             return;
         };
-        ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 140);
+        ui.fill_alpha(0.0, 0.0, lw, lh, (6, 7, 13), 140);
         let panel_w = (lw - 180.0).clamp(600.0, 760.0);
         let row_h = 30.0;
         let panel_h = 76.0 + BSO_EDITOR_ROWS as f32 * row_h + 120.0;
@@ -5107,15 +3338,15 @@ impl Frontend {
             panel_h,
             [16.0; 4],
             1.4,
-            (58, 70, 94),
-            (18, 24, 35),
+            (68, 69, 75),
+            (22, 23, 29),
         );
         ui.text(
             px + 28.0,
             py + 20.0,
             "Éditeur BSO",
             STYLE_HEADING,
-            (246, 249, 255),
+            (248, 249, 253),
         );
         let subtitle = fit_text(
             &format!("{} — widescreen par ROM (format bsnes-hd)", editor.title),
@@ -5127,7 +3358,7 @@ impl Frontend {
             py + 49.0,
             &subtitle,
             STYLE_SMALL,
-            (132, 146, 168),
+            (143, 144, 148),
         );
         let close_cx = px + panel_w - 30.0;
         let close_cy = py + 30.0;
@@ -5137,7 +3368,7 @@ impl Frontend {
             close_cx + 5.0,
             close_cy + 5.0,
             1.8,
-            (158, 172, 194),
+            (169, 170, 174),
         );
         ui.line(
             close_cx + 5.0,
@@ -5145,10 +3376,10 @@ impl Frontend {
             close_cx - 5.0,
             close_cy + 5.0,
             1.8,
-            (158, 172, 194),
+            (169, 170, 174),
         );
         editor.hit_close = Some(Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0));
-        ui.fill(px + 20.0, py + 70.0, panel_w - 40.0, 1.0, (40, 49, 66));
+        ui.fill(px + 20.0, py + 70.0, panel_w - 40.0, 1.0, (47, 48, 54));
 
         let rows_top = py + 80.0;
         let left = px + 28.0;
@@ -5164,7 +3395,7 @@ impl Frontend {
                     panel_w - 32.0,
                     row_h - 2.0,
                     [7.0; 4],
-                    (32, 43, 66),
+                    (41, 42, 48),
                     170,
                 );
             }
@@ -5175,9 +3406,9 @@ impl Frontend {
                 bso_row_label(row),
                 STYLE_SMALL,
                 if selected {
-                    (244, 247, 255)
+                    (246, 247, 251)
                 } else {
-                    (204, 214, 230)
+                    (212, 213, 217)
                 },
             );
             let value = bso_row_value(&editor.config, row);
@@ -5188,15 +3419,15 @@ impl Frontend {
                 &fit,
                 STYLE_SMALL,
                 if selected {
-                    (232, 240, 255)
+                    (238, 239, 243)
                 } else {
-                    (166, 181, 204)
+                    (178, 179, 183)
                 },
             );
             let chev_color = if selected {
                 (150, 174, 235)
             } else {
-                (102, 116, 140)
+                (113, 114, 120)
             };
             icon_chevron_left(ui, right - 24.0, ry + (row_h - 2.0) * 0.5, chev_color);
             icon_chevron_right(ui, right - 8.0, ry + (row_h - 2.0) * 0.5, chev_color);
@@ -5219,29 +3450,20 @@ impl Frontend {
                 editor.config.to_bso_string()
             );
             let fit = fit_text(&preview, STYLE_SMALL, panel_w - 56.0);
-            ui.text(px + 28.0, hint_y, &fit, STYLE_SMALL, (116, 132, 158));
+            ui.text(px + 28.0, hint_y, &fit, STYLE_SMALL, (129, 130, 134));
         }
 
         let btn_y = py + panel_h - 46.0;
         let save_label = "Enregistrer (Entrée)";
         let save_w = text_width(&display_text(save_label), STYLE_SMALL) + 30.0;
         let save_x = right - save_w;
-        ui.gradient_h(
-            save_x,
-            btn_y,
-            save_w,
-            32.0,
-            [8.0; 4],
-            (78, 126, 252),
-            (110, 101, 246),
-            10,
-        );
+        ui.rounded(save_x, btn_y, save_w, 32.0, [8.0; 4], C_ACCENT);
         ui.text_center(
             save_x + save_w * 0.5,
             btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             save_label,
             STYLE_SMALL,
-            (255, 255, 255),
+            (27, 22, 5),
         );
         editor.hit_save = Some(Hit::new(save_x, btn_y, save_w, 32.0, 0));
         let cancel_label = "Annuler (Échap)";
@@ -5254,15 +3476,15 @@ impl Frontend {
             32.0,
             [8.0; 4],
             1.1,
-            (55, 66, 88),
-            (31, 38, 53),
+            (64, 65, 71),
+            (37, 38, 44),
         );
         ui.text_center(
             cancel_x + cancel_w * 0.5,
             btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             cancel_label,
             STYLE_SMALL,
-            (220, 228, 240),
+            (226, 227, 231),
         );
         editor.hit_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
         ui.text(
@@ -5270,44 +3492,7 @@ impl Frontend {
             btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             "Flèches : modifier",
             STYLE_SMALL,
-            (108, 122, 146),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn draw_toast(
-        &self,
-        ui: &Ui,
-        state: &LibraryState,
-        main_x: f32,
-        det_x: f32,
-        lw: f32,
-        footer_top: f32,
-        det_w: f32,
-    ) {
-        let max_w = if det_w > 0.0 {
-            det_x - 24.0 - main_x
-        } else {
-            lw - main_x - 24.0
-        };
-        let text = fit_text(&state.status, STYLE_SMALL, max_w - 32.0);
-        let tw = text_width(&text, STYLE_SMALL);
-        let w = (tw + 32.0).min(max_w);
-        let x = main_x + (max_w - w) * 0.5;
-        let y = footer_top - 18.0 - 32.0;
-        let border = if state.status_error {
-            (225, 116, 108)
-        } else {
-            (96, 130, 246)
-        };
-        ui.rounded_alpha(x + 1.0, y + 2.0, w, 32.0, [10.0; 4], (0, 0, 0), 90);
-        ui.rounded_border(x, y, w, 32.0, [10.0; 4], 1.2, border, (26, 33, 48));
-        ui.text(
-            x + 16.0,
-            y + (32.0 - STYLE_SMALL.cap()) * 0.5,
-            &text,
-            STYLE_SMALL,
-            (228, 235, 247),
+            (119, 120, 124),
         );
     }
 
@@ -5362,6 +3547,12 @@ impl Frontend {
                     if e.button == 1 && e.down != 0 {
                         state.pending_click = Some((e.x, e.y));
                     }
+                }
+                SDL_EVENT_MOUSE_WHEEL => {
+                    // SDL_MouseWheelEvent : `y` suit type, réservé, horodatage,
+                    // fenêtre, souris et `x`.
+                    let y = f32::from_le_bytes([ev[28], ev[29], ev[30], ev[31]]);
+                    state.scroll_by(-y.round() as isize);
                 }
                 _ => {}
             }
@@ -5624,7 +3815,7 @@ impl Frontend {
         }
 
         if state.view == LibView::Settings {
-            const SETTINGS_ROWS: usize = 7;
+            const SETTINGS_ROWS: usize = 8;
             if down {
                 state.settings_selected = (state.settings_selected + 1) % SETTINGS_ROWS;
             }
@@ -5634,12 +3825,7 @@ impl Frontend {
             }
             if left || right {
                 let dir = if right { 1 } else { -1 };
-                if state.settings_selected == 6 {
-                    self.overlay_adjust_shader(dir);
-                } else {
-                    self.menu_selected = state.settings_selected;
-                    self.adjust_setting(dir);
-                }
+                self.adjust_library_setting(state.settings_selected, dir);
             }
             if back || edges & B_S != 0 || edges & B_ESCAPE != 0 {
                 state.view = LibView::Library;
@@ -5651,29 +3837,18 @@ impl Frontend {
                 let k = state.ui_k.max(0.1);
                 let vx = mx / k;
                 let vy = my / k;
-                let sidebar = state.hit_sidebar.clone();
-                for hit in &sidebar {
-                    if hit.contains(vx, vy) {
-                        if hit.idx == 6 {
-                            state.view = LibView::Settings;
-                        } else {
-                            state.view = LibView::Library;
-                            state.filter = hit.idx;
-                            state.rebuild();
-                        }
-                        return None;
+                if let Some(tab) = Hit::find(&state.hit_tabs, vx, vy) {
+                    state.open_tab(tab);
+                    if state.view == LibView::Library {
+                        self.settings.save();
                     }
+                    return None;
                 }
                 let rows = state.hit_settings_rows.clone();
                 for hit in &rows {
                     if hit.contains(vx, vy) {
                         if state.settings_selected == hit.idx {
-                            if hit.idx == 6 {
-                                self.overlay_adjust_shader(1);
-                            } else {
-                                self.menu_selected = hit.idx;
-                                self.adjust_setting(1);
-                            }
+                            self.adjust_library_setting(hit.idx, 1);
                         } else {
                             state.settings_selected = hit.idx;
                         }
@@ -5734,7 +3909,7 @@ impl Frontend {
             return None;
         }
         if edges & B_TAB != 0 {
-            state.filter = (state.filter + 1) % 6;
+            state.filter = (state.filter + 1) % FILTERS.len();
             state.rebuild();
             return None;
         }
@@ -5744,29 +3919,30 @@ impl Frontend {
             state.search_focused = false;
             return None;
         }
-        if hotkeys_allowed && edges & B_T != 0 {
-            state.sort_by_size = !state.sort_by_size;
+        if pad_edges & (1 << 10 | 1 << 11) != 0 {
+            let step = if pad_edges & (1 << 11) != 0 {
+                1
+            } else {
+                FILTERS.len() - 1
+            };
+            state.filter = (state.filter + step) % FILTERS.len();
             state.rebuild();
             return None;
         }
-        if hotkeys_allowed && edges & B_F != 0 {
-            if let Some(e) = state.current_entry() {
-                let key = e.path.to_string_lossy().into_owned();
-                if !state.prefs.favorites.remove(&key) {
-                    state.prefs.favorites.insert(key);
-                }
-                state.prefs.save();
-                if state.filter == 5 {
-                    state.rebuild();
-                }
-            }
+        if hotkeys_allowed && edges & B_T != 0 {
+            state.sort = state.sort.next();
+            state.rebuild();
+            return None;
+        }
+        if hotkeys_allowed && edges & B_F != 0 || pad_edges & (1 << 1) != 0 {
+            state.toggle_favorite();
             return None;
         }
         if hotkeys_allowed && edges & B_R != 0 {
             self.start_recompile_job(state);
             return None;
         }
-        if hotkeys_allowed && edges & B_E != 0 {
+        if hotkeys_allowed && edges & B_E != 0 || pad_edges & (1 << 9) != 0 {
             self.open_bso_editor(state);
             return None;
         }
@@ -5792,42 +3968,33 @@ impl Frontend {
                     on_search = true;
                 }
             }
-            if let Some(hit) = state.hit_settings_icon {
-                if hit.contains(vx, vy) {
-                    state.view = LibView::Settings;
-                    state.settings_selected = 0;
-                    state.search_focused = false;
-                    return None;
-                }
-            }
-            if let Some(hit) = state.hit_pipeline_badge {
-                if hit.contains(vx, vy) {
-                    state.pipeline_open = true;
-                    return None;
-                }
+            if let Some(tab) = Hit::find(&state.hit_tabs, vx, vy) {
+                state.open_tab(tab);
+                return None;
             }
             if !on_search {
                 state.search_focused = false;
             }
             if let Some(hit) = state.hit_sort {
                 if hit.contains(vx, vy) {
-                    state.sort_by_size = !state.sort_by_size;
+                    state.sort = state.sort.next();
                     state.rebuild();
                     return None;
                 }
             }
-            let sidebar = state.hit_sidebar.clone();
-            for hit in &sidebar {
-                if hit.contains(vx, vy) {
-                    if hit.idx == 6 {
-                        state.view = LibView::Settings;
-                        state.settings_selected = 0;
-                    } else {
-                        state.filter = hit.idx;
-                        state.rebuild();
+            match Hit::find(&state.hit_sidebar, vx, vy) {
+                Some(ADD_FOLDER) => {
+                    if !self.ask_folder() {
+                        state.set_status("Le choix de dossier n’est pas disponible ici.", true);
                     }
                     return None;
                 }
+                Some(filter) => {
+                    state.filter = filter;
+                    state.rebuild();
+                    return None;
+                }
+                None => {}
             }
             if let Some(hit) = state.hit_play {
                 if hit.contains(vx, vy) {
@@ -5846,9 +4013,13 @@ impl Frontend {
                     return None;
                 }
             }
-            if let Some(hit) = state.hit_aot {
-                if hit.contains(vx, vy) {
-                    self.open_log_viewer(state);
+            if state.hit_projects.is_some_and(|h| h.contains(vx, vy)) {
+                self.open_project_picker(state);
+                return None;
+            }
+            for (i, hit) in state.hit_engine.into_iter().enumerate() {
+                if hit.is_some_and(|h| h.contains(vx, vy)) {
+                    state.choose_engine(i == 0);
                     return None;
                 }
             }
@@ -5919,6 +4090,19 @@ impl Frontend {
     // Overlay Réglages en jeu (F1) — onglets Vidéo / Entrées / Audio /
     // Recompilateur / Raccourcis
     // -----------------------------------------------------------------------
+
+    /// Lignes de la page Réglages : celles du menu F1, le shader, le thème.
+    fn adjust_library_setting(&mut self, row: usize, dir: i32) {
+        match row {
+            6 => self.overlay_adjust_shader(dir),
+            7 => self.settings.theme = self.settings.theme.other(),
+            _ => {
+                self.menu_selected = row;
+                self.adjust_setting(dir);
+            }
+        }
+        self.settings.save();
+    }
 
     pub(super) fn overlay_row_count(tab: usize) -> usize {
         match tab {
@@ -6097,7 +4281,7 @@ impl Frontend {
     }
 
     pub(super) fn draw_debug_overlay(&mut self, win_w: i32, win_h: i32) {
-        let k = (win_h as f32 / 734.0).max(0.35);
+        let k = (win_h as f32 / UI_HEIGHT).max(0.35);
         let lw = win_w as f32 / k;
         let lh = win_h as f32 / k;
         let Some(debug_state) = self.debug_view.as_ref() else {
@@ -6111,7 +4295,7 @@ impl Frontend {
         {
             let ui = Ui::new(self, k);
             let snap = &self.debug_snapshot;
-            ui.fill_alpha(0.0, 0.0, lw, lh, (4, 7, 13), 150);
+            ui.fill_alpha(0.0, 0.0, lw, lh, (6, 7, 13), 150);
             let panel_w = (lw - 100.0).clamp(760.0, 940.0);
             let panel_h = (lh - 110.0).clamp(500.0, 560.0);
             let px = ((lw - panel_w) * 0.5).max(10.0);
@@ -6132,15 +4316,15 @@ impl Frontend {
                 panel_h,
                 [16.0; 4],
                 1.4,
-                (55, 66, 88),
-                (16, 21, 31),
+                (64, 65, 71),
+                (20, 21, 27),
             );
             ui.text(
                 px + 24.0,
                 py + 16.0,
                 "VIEWERS DEBUG",
                 STYLE_HEADING,
-                (246, 249, 255),
+                (248, 249, 253),
             );
             let subtitle = format!(
                 "Frame {} — BGMODE={:02X} TM={:02X} TS={:02X} INIDISP={:02X} OBSEL={:02X} SETINI={:02X} marge={}",
@@ -6159,7 +4343,7 @@ impl Frontend {
                 py + 44.0,
                 &subtitle,
                 STYLE_SMALL,
-                (132, 146, 168),
+                (143, 144, 148),
             );
             let close_cx = px + panel_w - 28.0;
             let close_cy = py + 28.0;
@@ -6169,7 +4353,7 @@ impl Frontend {
                 close_cx + 5.0,
                 close_cy + 5.0,
                 1.8,
-                (160, 173, 194),
+                (170, 171, 175),
             );
             ui.line(
                 close_cx + 5.0,
@@ -6177,7 +4361,7 @@ impl Frontend {
                 close_cx - 5.0,
                 close_cy + 5.0,
                 1.8,
-                (160, 173, 194),
+                (170, 171, 175),
             );
             hits.push((close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 3));
 
@@ -6197,9 +4381,9 @@ impl Frontend {
                     label,
                     STYLE_BODY,
                     if active {
-                        (245, 248, 255)
+                        (247, 248, 252)
                     } else {
-                        (128, 142, 165)
+                        (139, 140, 144)
                     },
                 );
                 if active {
@@ -6208,7 +4392,7 @@ impl Frontend {
                 hits.push((tx - 6.0, tab_y - 8.0, tw + 12.0, 34.0, i as u8));
                 tx += tw + 28.0;
             }
-            ui.fill(px + 20.0, py + 100.0, panel_w - 40.0, 1.0, (40, 49, 66));
+            ui.fill(px + 20.0, py + 100.0, panel_w - 40.0, 1.0, (47, 48, 54));
 
             let body_x = px + 24.0;
             let body_y = py + 110.0;
@@ -6268,7 +4452,7 @@ impl Frontend {
                             }
                         }
                     }
-                    ui.fill_logical(&bg, (11, 15, 24), 255);
+                    ui.fill_logical(&bg, (14, 15, 21), 255);
                     for c in 1..max_colors {
                         let rgb = cgram_rgb(snap.cgram[c]);
                         ui.fill_logical(&buckets[c], rgb, 255);
@@ -6285,15 +4469,15 @@ impl Frontend {
                         ui.fill(cx, cy, 2.0, bw, C_ACCENT);
                         ui.fill(cx + bw - 2.0, cy, 2.0, bw, C_ACCENT);
                     }
-                    ui.fill(body_x, body_y, grid_w, 1.0, (43, 52, 70));
-                    ui.fill(body_x, body_y + grid_h - 1.0, grid_w, 1.0, (43, 52, 70));
-                    ui.fill(body_x, body_y, 1.0, grid_h, (43, 52, 70));
-                    ui.fill(body_x + grid_w - 1.0, body_y, 1.0, grid_h, (43, 52, 70));
+                    ui.fill(body_x, body_y, grid_w, 1.0, (50, 51, 57));
+                    ui.fill(body_x, body_y + grid_h - 1.0, grid_w, 1.0, (50, 51, 57));
+                    ui.fill(body_x, body_y, 1.0, grid_h, (50, 51, 57));
+                    ui.fill(body_x + grid_w - 1.0, body_y, 1.0, grid_h, (50, 51, 57));
 
                     let right_x = body_x + grid_w + 24.0;
                     let _right_w = body_x + body_w - right_x;
                     let title = format!("VRAM — {}", fmt.label());
-                    ui.text(right_x, body_y, &title, STYLE_BODY, (242, 247, 255));
+                    ui.text(right_x, body_y, &title, STYLE_BODY, (245, 246, 250));
                     let pages = max_tiles.div_ceil(per_page);
                     let mut lines: Vec<(String, (u8, u8, u8))> = Vec::new();
                     lines.push((
@@ -6304,11 +4488,11 @@ impl Frontend {
                             page_start,
                             (page_start + per_page - 1).min(max_tiles - 1)
                         ),
-                        (176, 190, 212),
+                        (187, 188, 192),
                     ));
                     lines.push((
                         format!("Tuile sélectionnée : 0x{vram_sel:03X} / {max_tiles}"),
-                        (206, 220, 245),
+                        (218, 219, 223),
                     ));
                     let word_base = vram_sel * words_per_tile;
                     lines.push((
@@ -6316,30 +4500,30 @@ impl Frontend {
                             "Mots VRAM : 0x{word_base:04X}..0x{:04X}",
                             word_base + words_per_tile.min(16) - 1
                         ),
-                        (176, 190, 212),
+                        (187, 188, 192),
                     ));
-                    lines.push((String::new(), (176, 190, 212)));
-                    lines.push(("Mots de la tuile :".to_string(), (140, 154, 178)));
+                    lines.push((String::new(), (187, 188, 192)));
+                    lines.push(("Mots de la tuile :".to_string(), (151, 152, 156)));
                     for row in 0..(words_per_tile / 4).min(4) {
                         let mut line = format!("  {:04X} :", word_base + row * 4);
                         for j in 0..4 {
                             let w = snap.vram[(word_base + row * 4 + j) & 0x7FFF];
                             line.push_str(&format!(" {w:04X}"));
                         }
-                        lines.push((line, (210, 222, 240)));
+                        lines.push((line, (219, 220, 224)));
                     }
-                    lines.push((String::new(), (176, 190, 212)));
+                    lines.push((String::new(), (187, 188, 192)));
                     lines.push((
                         "Flèches : tuile (16 par ligne)".to_string(),
-                        (120, 134, 158),
+                        (131, 132, 136),
                     ));
                     lines.push((
                         "PgUp/PgDn : page de 192 tuiles".to_string(),
-                        (120, 134, 158),
+                        (131, 132, 136),
                     ));
                     lines.push((
                         "1/2/3/4 : 2bpp / 4bpp / 8bpp / Mode 7".to_string(),
-                        (120, 134, 158),
+                        (131, 132, 136),
                     ));
                     for (i, (line, color)) in lines.iter().enumerate() {
                         let fit = fit_text(line, STYLE_SMALL, _right_w);
@@ -6367,7 +4551,7 @@ impl Frontend {
                         ("FLIP", 380.0),
                     ];
                     for (label, dx) in headers {
-                        ui.text(body_x + dx, body_y, label, STYLE_SMALL, (120, 134, 158));
+                        ui.text(body_x + dx, body_y, label, STYLE_SMALL, (131, 132, 136));
                     }
                     let start = (oam_sel / ROWS) * ROWS;
                     for row in 0..ROWS {
@@ -6384,7 +4568,7 @@ impl Frontend {
                                 table_w + 8.0,
                                 ROW_H - 2.0,
                                 [6.0; 4],
-                                (30, 42, 66),
+                                (40, 41, 47),
                                 210,
                             );
                         }
@@ -6396,9 +4580,9 @@ impl Frontend {
                             (false, false) => "-",
                         };
                         let color = if selected {
-                            (242, 247, 255)
+                            (245, 246, 250)
                         } else {
-                            (204, 216, 236)
+                            (214, 215, 219)
                         };
                         ui.text(body_x, ry, &format!("{idx:03}"), STYLE_SMALL, color);
                         ui.text(
@@ -6454,7 +4638,7 @@ impl Frontend {
                         body_y,
                         &format!("OAM — sprite {oam_sel:03} / 128"),
                         STYLE_BODY,
-                        (242, 247, 255),
+                        (245, 246, 250),
                     );
                     let lines = [
                         format!("X9={:03} (0x{:03X})  Y={:03}", d.x9, d.x9, d.y),
@@ -6478,7 +4662,7 @@ impl Frontend {
                             body_y + 30.0 + i as f32 * 18.0,
                             &fit,
                             STYLE_SMALL,
-                            (176, 190, 212),
+                            (187, 188, 192),
                         );
                     }
                     let box_size = 160.0f32;
@@ -6491,8 +4675,8 @@ impl Frontend {
                         box_size,
                         [8.0; 4],
                         1.1,
-                        (45, 55, 76),
-                        (9, 12, 20),
+                        (53, 54, 60),
+                        (11, 12, 18),
                     );
                     let w = d.width as usize;
                     let h = d.height as usize;
@@ -6530,7 +4714,7 @@ impl Frontend {
                         box_y + box_size + 8.0,
                         "Aperçu 4bpp — flèches : sprite / PgUp-PgDn : ±16",
                         STYLE_SMALL,
-                        (120, 134, 158),
+                        (131, 132, 136),
                     );
                 }
                 DebugPage::Cgram => {
@@ -6558,21 +4742,21 @@ impl Frontend {
                     ui.fill(sx, sy + bh - 2.0, bw, 2.0, (255, 255, 255));
                     ui.fill(sx, sy, 2.0, bh, (255, 255, 255));
                     ui.fill(sx + bw - 2.0, sy, 2.0, bh, (255, 255, 255));
-                    ui.fill(body_x - 2.0, body_y - 2.0, grid_w + 4.0, 1.0, (43, 52, 70));
+                    ui.fill(body_x - 2.0, body_y - 2.0, grid_w + 4.0, 1.0, (50, 51, 57));
                     ui.fill(
                         body_x - 2.0,
                         body_y + grid_h + 1.0,
                         grid_w + 4.0,
                         1.0,
-                        (43, 52, 70),
+                        (50, 51, 57),
                     );
-                    ui.fill(body_x - 2.0, body_y - 2.0, 1.0, grid_h + 4.0, (43, 52, 70));
+                    ui.fill(body_x - 2.0, body_y - 2.0, 1.0, grid_h + 4.0, (50, 51, 57));
                     ui.fill(
                         body_x + grid_w + 1.0,
                         body_y - 2.0,
                         1.0,
                         grid_h + 4.0,
-                        (43, 52, 70),
+                        (50, 51, 57),
                     );
 
                     let right_x = body_x + grid_w + 24.0;
@@ -6584,7 +4768,7 @@ impl Frontend {
                         body_y,
                         &format!("CGRAM — couleur 0x{cgram_sel:02X}"),
                         STYLE_BODY,
-                        (242, 247, 255),
+                        (245, 246, 250),
                     );
                     let lines = [
                         format!("Palette {}  entrée {}", cgram_sel / 16, cgram_sel % 16),
@@ -6599,7 +4783,7 @@ impl Frontend {
                             body_y + 30.0 + i as f32 * 18.0,
                             &fit,
                             STYLE_SMALL,
-                            (176, 190, 212),
+                            (187, 188, 192),
                         );
                     }
                     ui.rounded_border(
@@ -6609,7 +4793,7 @@ impl Frontend {
                         72.0,
                         [8.0; 4],
                         1.1,
-                        (70, 82, 105),
+                        (80, 81, 87),
                         (0, 0, 0),
                     );
                     ui.fill(right_x + 4.0, body_y + 116.0, 120.0, 64.0, (r, g, b));
@@ -6618,14 +4802,14 @@ impl Frontend {
                         body_y + 196.0,
                         "Flèches : couleur (16 par ligne)",
                         STYLE_SMALL,
-                        (120, 134, 158),
+                        (131, 132, 136),
                     );
                     ui.text(
                         right_x,
                         body_y + 214.0,
                         "PgUp/PgDn : ±64",
                         STYLE_SMALL,
-                        (120, 134, 158),
+                        (131, 132, 136),
                     );
                 }
             }
@@ -6636,7 +4820,7 @@ impl Frontend {
                 foot_y,
                 "Tab : page — Flèches : naviguer — PgUp/PgDn — F6/Échap : fermer",
                 STYLE_SMALL,
-                (112, 125, 147),
+                (123, 124, 128),
             );
             let pos = match page {
                 DebugPage::Vram => {
@@ -6655,14 +4839,14 @@ impl Frontend {
                 foot_y,
                 &pos,
                 STYLE_SMALL,
-                (150, 166, 192),
+                (163, 164, 168),
             );
         }
         self.debug_hits = hits;
     }
 
     pub(super) fn draw_game_menu_overlay(&mut self, win_w: i32, win_h: i32) {
-        let k = (win_h as f32 / 734.0).max(0.35);
+        let k = (win_h as f32 / UI_HEIGHT).max(0.35);
         let lw = win_w as f32 / k;
         let lh = win_h as f32 / k;
         let settings = self.settings.clone();
@@ -6679,7 +4863,7 @@ impl Frontend {
         {
             let ui = Ui::new(self, k);
             // Léger voile pour détacher le panneau du jeu (qui reste visible).
-            ui.fill_alpha(0.0, 0.0, lw, lh, (5, 8, 14), 46);
+            ui.fill_alpha(0.0, 0.0, lw, lh, (7, 8, 14), 46);
             let panel_w = (lw - 120.0).clamp(620.0, 760.0);
             let panel_h = 432.0;
             let px = ((lw - panel_w) * 0.5).max(8.0);
@@ -6700,15 +4884,15 @@ impl Frontend {
                 panel_h,
                 [16.0; 4],
                 1.4,
-                (55, 66, 88),
-                (16, 21, 31),
+                (64, 65, 71),
+                (20, 21, 27),
             );
             ui.text(
                 px + 26.0,
                 py + 20.0,
                 "Réglages (F1)",
                 STYLE_HEADING,
-                (246, 249, 255),
+                (248, 249, 253),
             );
             // Bouton fermer (X).
             let close_cx = px + panel_w - 28.0;
@@ -6719,7 +4903,7 @@ impl Frontend {
                 close_cx + 5.0,
                 close_cy + 5.0,
                 1.8,
-                (160, 173, 194),
+                (170, 171, 175),
             );
             ui.line(
                 close_cx + 5.0,
@@ -6727,7 +4911,7 @@ impl Frontend {
                 close_cx - 5.0,
                 close_cy + 5.0,
                 1.8,
-                (160, 173, 194),
+                (170, 171, 175),
             );
             hits.push((
                 close_cx - 14.0,
@@ -6751,9 +4935,9 @@ impl Frontend {
                     &clean,
                     STYLE_BODY,
                     if active {
-                        (245, 248, 255)
+                        (247, 248, 252)
                     } else {
-                        (128, 142, 165)
+                        (139, 140, 144)
                     },
                 );
                 if active {
@@ -6768,7 +4952,7 @@ impl Frontend {
                 ));
                 tx += tw + 26.0;
             }
-            ui.fill(px + 20.0, py + 96.0, panel_w - 40.0, 1.0, (40, 49, 66));
+            ui.fill(px + 20.0, py + 96.0, panel_w - 40.0, 1.0, (47, 48, 54));
 
             // Lignes de l'onglet courant.
             let labels: Vec<&str> = match menu_tab {
@@ -6808,7 +4992,7 @@ impl Frontend {
                         panel_w - 32.0,
                         row_h - 4.0,
                         [8.0; 4],
-                        (32, 43, 66),
+                        (41, 42, 48),
                         150,
                     );
                 }
@@ -6819,9 +5003,9 @@ impl Frontend {
                     label,
                     STYLE_BODY,
                     if selected {
-                        (244, 247, 255)
+                        (246, 247, 251)
                     } else {
-                        (212, 221, 236)
+                        (219, 220, 224)
                     },
                 );
                 let control_y = ry + (row_h - 28.0) * 0.5;
@@ -6931,7 +5115,7 @@ impl Frontend {
                             text_y,
                             "32 040 Hz",
                             STYLE_SMALL,
-                            (150, 164, 186),
+                            (161, 162, 166),
                         );
                     }
                     (2, 2) => {
@@ -6940,7 +5124,7 @@ impl Frontend {
                             text_y,
                             "~64 ms (SDL3)",
                             STYLE_SMALL,
-                            (150, 164, 186),
+                            (161, 162, 166),
                         );
                     }
                     (3, 0) => {
@@ -6949,14 +5133,14 @@ impl Frontend {
                             text_y,
                             "Interpréteur + C11",
                             STYLE_SMALL,
-                            (150, 164, 186),
+                            (161, 162, 166),
                         );
                     }
                     (3, 1) => {
-                        ui.text_right(right - 8.0, text_y, "v3", STYLE_SMALL, (150, 164, 186));
+                        ui.text_right(right - 8.0, text_y, "v3", STYLE_SMALL, (161, 162, 166));
                     }
                     (3, 2) => {
-                        ui.text_right(right - 8.0, text_y, "C11 -O2", STYLE_SMALL, (150, 164, 186));
+                        ui.text_right(right - 8.0, text_y, "C11 -O2", STYLE_SMALL, (161, 162, 166));
                     }
                     (4, _) => {
                         let desc = match row {
@@ -6969,7 +5153,7 @@ impl Frontend {
                             6 => "Plein écran / quitter",
                             _ => "Boutons SNES (AZERTY/QWERTY)",
                         };
-                        ui.text_right(right - 8.0, text_y, desc, STYLE_SMALL, (150, 164, 186));
+                        ui.text_right(right - 8.0, text_y, desc, STYLE_SMALL, (161, 162, 166));
                     }
                     _ => {}
                 }
@@ -6992,22 +5176,13 @@ impl Frontend {
             let apply_label = "[Entrée] Appliquer";
             let apply_w = text_width(&display_text(apply_label), STYLE_SMALL) + 30.0;
             let apply_x = right - apply_w;
-            ui.gradient_h(
-                apply_x,
-                btn_y,
-                apply_w,
-                34.0,
-                [8.0; 4],
-                (78, 126, 252),
-                (110, 101, 246),
-                10,
-            );
+            ui.rounded(apply_x, btn_y, apply_w, 34.0, [8.0; 4], C_ACCENT);
             ui.text_center(
                 apply_x + apply_w * 0.5,
                 btn_y + (34.0 - STYLE_SMALL.cap()) * 0.5,
                 apply_label,
                 STYLE_SMALL,
-                (255, 255, 255),
+                (27, 22, 5),
             );
             hits.push((apply_x, btn_y, apply_w, 34.0, super::OverlayAction::Apply));
             let close_label = "[Echap] Fermer";
@@ -7020,15 +5195,15 @@ impl Frontend {
                 34.0,
                 [8.0; 4],
                 1.1,
-                (55, 66, 88),
-                (31, 38, 53),
+                (64, 65, 71),
+                (37, 38, 44),
             );
             ui.text_center(
                 close_x + close_w * 0.5,
                 btn_y + (34.0 - STYLE_SMALL.cap()) * 0.5,
                 close_label,
                 STYLE_SMALL,
-                (220, 228, 240),
+                (226, 227, 231),
             );
             hits.push((close_x, btn_y, close_w, 34.0, super::OverlayAction::Close));
         }
@@ -7047,7 +5222,7 @@ impl Frontend {
         if !self.paused && toast.is_none() {
             return;
         }
-        let k = (win_h as f32 / 734.0).max(0.35);
+        let k = (win_h as f32 / UI_HEIGHT).max(0.35);
         let lw = win_w as f32 / k;
         let lh = win_h as f32 / k;
         let ui = Ui::new(self, k);
@@ -7059,13 +5234,13 @@ impl Frontend {
             let x = (lw - w) * 0.5;
             let y = 18.0;
             ui.rounded_alpha(x + 1.0, y + 2.0, w, 30.0, [9.0; 4], (0, 0, 0), 90);
-            ui.rounded_border(x, y, w, 30.0, [9.0; 4], 1.2, (108, 138, 255), (22, 28, 42));
+            ui.rounded_border(x, y, w, 30.0, [9.0; 4], 1.2, (245, 197, 66), (27, 28, 34));
             ui.text_center(
                 lw * 0.5,
                 y + (30.0 - STYLE_SMALL.cap()) * 0.5,
                 &clean,
                 STYLE_SMALL,
-                (235, 240, 250),
+                (239, 240, 244),
             );
         }
         if let Some((msg, _)) = toast {
@@ -7075,13 +5250,13 @@ impl Frontend {
             let x = (lw - w) * 0.5;
             let y = lh - 64.0;
             ui.rounded_alpha(x + 1.0, y + 2.0, w, 30.0, [9.0; 4], (0, 0, 0), 90);
-            ui.rounded_border(x, y, w, 30.0, [9.0; 4], 1.2, (76, 104, 180), (22, 28, 42));
+            ui.rounded_border(x, y, w, 30.0, [9.0; 4], 1.2, (74, 62, 30), (27, 28, 34));
             ui.text_center(
                 lw * 0.5,
                 y + (30.0 - STYLE_SMALL.cap()) * 0.5,
                 &fit,
                 STYLE_SMALL,
-                (232, 238, 248),
+                (236, 237, 241),
             );
         }
     }
@@ -7200,6 +5375,16 @@ impl Frontend {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(2);
+        // Essais automatiques : clics « x,y » en pixels, séparés par des
+        // points-virgules, un toutes les trois images.
+        let mut clicks: VecDeque<(f32, f32)> = std::env::var("SFCRECOMP_UI_CLICKS")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|c| {
+                let (x, y) = c.split_once(',')?;
+                Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+            })
+            .collect();
         if auto_pipeline {
             self.start_recompile_job(&mut state);
         }
@@ -7215,6 +5400,14 @@ impl Frontend {
             }
             self.poll_recompile_job(&mut state);
             self.poll_library_events(&mut state);
+            if frame_no % 3 == 2 {
+                if let Some(click) = clicks.pop_front() {
+                    state.pending_click = Some(click);
+                }
+            }
+            if let Some(dir) = super::take_chosen_folder() {
+                state.add_folder(dir);
+            }
             if frame_no > 0 {
                 state.hover = self.ui_mouse_logical(state.ui_k);
             }
@@ -7226,9 +5419,27 @@ impl Frontend {
             if let Some(path) = launch {
                 state.search_focused = false;
                 let project_dir = effective_project_dir(&path, &state.prefs);
-                if let Err(e) = self.launch_library_game(&path, project_dir.as_deref()) {
-                    state.set_status(e, true);
-                    eprintln!("sfcrecomp: {}", state.status);
+                let problem = state.detail.as_ref().and_then(|d| d.problem.clone());
+                let launched = match problem {
+                    Some(reason) => Err(reason),
+                    None => self.launch_library_game(&path, project_dir.as_deref()),
+                };
+                match launched {
+                    Ok(()) => {
+                        state
+                            .prefs
+                            .recent
+                            .insert(rom_pref_key(&path), epoch_seconds());
+                        state.prefs.save();
+                        if state.sort == Sort::Played || FILTERS[state.filter].0 == Filter::Recent {
+                            state.rebuild();
+                            state.selected = 0;
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("sfcrecomp: {e}");
+                        state.set_status(e, true);
+                    }
                 }
                 if self.window_close {
                     break;
@@ -7269,21 +5480,6 @@ impl Frontend {
         self.ui_stop_text();
         Ok(())
     }
-}
-
-fn draw_badge(ui: &Ui, x: f32, y: f32, text: &str, bg: (u8, u8, u8), fg: (u8, u8, u8)) -> f32 {
-    let clean = display_text(text);
-    let tw = text_width(&clean, STYLE_SMALL);
-    let w = tw + 18.0;
-    ui.rounded(x, y, w, 22.0, [5.0; 4], bg);
-    ui.text(
-        x + 9.0,
-        y + (22.0 - STYLE_SMALL.cap()) * 0.5,
-        &clean,
-        STYLE_SMALL,
-        fg,
-    );
-    w
 }
 
 fn draw_badge_right(
@@ -7343,26 +5539,13 @@ fn overlay_segments(
         let w = widths[i];
         if i == selected {
             if row_selected {
-                ui.gradient_h(x, y, w, h, [7.0; 4], (62, 104, 226), (92, 84, 230), 8);
+                ui.rounded(x, y, w, h, [7.0; 4], C_ACCENT);
             } else {
-                ui.rounded(x, y, w, h, [7.0; 4], (45, 74, 158));
+                ui.rounded(x, y, w, h, [7.0; 4], (74, 62, 30));
             }
-            ui.rounded_border(
-                x,
-                y,
-                w,
-                h,
-                [7.0; 4],
-                1.2,
-                (115, 145, 255),
-                if row_selected {
-                    (50, 80, 186)
-                } else {
-                    (45, 74, 158)
-                },
-            );
+            ui.rounded_border(x, y, w, h, [7.0; 4], 1.2, (245, 197, 66), (74, 62, 30));
         } else {
-            ui.rounded_border(x, y, w, h, [7.0; 4], 1.0, (50, 60, 80), (32, 39, 54));
+            ui.rounded_border(x, y, w, h, [7.0; 4], 1.0, (58, 59, 65), (38, 39, 45));
         }
         ui.text_center(
             x + w * 0.5,
@@ -7370,9 +5553,9 @@ fn overlay_segments(
             opt,
             STYLE_SMALL,
             if i == selected {
-                (248, 250, 255)
+                (249, 250, 254)
             } else {
-                (176, 189, 210)
+                (186, 187, 191)
             },
         );
         hits.push((x, y, w, h, super::OverlayAction::Set { tab, row, value: i }));
@@ -7396,13 +5579,13 @@ fn overlay_toggle(
     let x = right - w - 6.0;
     let cy = y + 14.0;
     let (track, border) = if on {
-        ((74, 118, 246), (130, 156, 255))
+        ((245, 197, 66), (245, 197, 66))
     } else {
-        ((38, 46, 62), (62, 74, 96))
+        ((44, 45, 51), (72, 73, 79))
     };
     ui.rounded_border(x, cy - h * 0.5, w, h, [11.0; 4], 1.0, border, track);
     let knob_x = if on { x + w - 11.0 } else { x + 11.0 };
-    ui.circle(knob_x, cy, 7.5, (246, 249, 255));
+    ui.circle(knob_x, cy, 7.5, (248, 249, 253));
     hits.push((
         x,
         cy - h * 0.5,
@@ -7440,14 +5623,14 @@ fn overlay_pill_cycle(
         [8.0; 4],
         1.2,
         if row_selected {
-            (92, 122, 240)
+            (245, 197, 66)
         } else {
-            (52, 62, 82)
+            (60, 61, 67)
         },
         if row_selected {
-            (31, 44, 78)
+            (43, 44, 50)
         } else {
-            (30, 37, 52)
+            (36, 37, 43)
         },
     );
     ui.text_center(
@@ -7455,10 +5638,10 @@ fn overlay_pill_cycle(
         y + (h - STYLE_SMALL.cap()) * 0.5 - 1.0,
         &clean,
         STYLE_SMALL,
-        (232, 238, 248),
+        (236, 237, 241),
     );
-    icon_chevron_left(ui, x + 13.0, y + 13.0, (160, 174, 198));
-    icon_chevron_right(ui, x + w - 13.0, y + 13.0, (160, 174, 198));
+    icon_chevron_left(ui, x + 13.0, y + 13.0, (171, 172, 176));
+    icon_chevron_right(ui, x + w - 13.0, y + 13.0, (171, 172, 176));
     let half = w * 0.5;
     hits.push((
         x,
@@ -7491,12 +5674,60 @@ mod tests {
         assert_eq!(region_from_name("ActRaiser (J)"), "JAPON");
         assert_eq!(region_from_name("Hack (Beta)"), "AUTRES");
         assert_eq!(region_from_name("Jeu (F)"), "EUROPE");
-        assert_eq!(ascii_display("Écran déjà vu"), "ECRAN DEJA VU");
         assert_eq!(display_text("Réglages & Entrée"), "Réglages & Entrée");
         assert_eq!(display_text("… — → ×"), "… — → ×");
         assert_eq!(search_key("ActRaiser (U)"), "actraiser (u)");
         assert_eq!(format_count(11337), "11 337");
         assert_eq!(format_size(196_608), "192 Ko");
+    }
+
+    #[test]
+    fn filters_sorting_and_wheel_follow_the_library() {
+        let entry = |name: &str, size| LibraryEntry {
+            path: PathBuf::from(format!("/absent/{name}.sfc")),
+            name_display: name.to_string(),
+            search_key: search_key(name),
+            region: region_from_name(name),
+            size,
+            seed: 1,
+        };
+        let entries = vec![
+            entry("Alpha (U)", 3),
+            entry("Bêta (E)", 9),
+            entry("Gamma (J)", 5),
+        ];
+        let key = |name: &str| format!("/absent/{name}.sfc");
+        let prefs = LibraryPrefs {
+            favorites: BTreeSet::from([key("Gamma (J)")]),
+            recent: BTreeMap::from([(key("Alpha (U)"), 10), (key("Gamma (J)"), 20)]),
+            ..LibraryPrefs::default()
+        };
+        let mut state = LibraryState::new(prefs, entries);
+        let mut shown = |filter: Filter, sort: Sort, search: &str| {
+            state.filter = FILTERS.iter().position(|(f, _)| *f == filter).unwrap();
+            state.sort = sort;
+            state.search = search.to_string();
+            state.rebuild();
+            assert_eq!(state.count(Filter::All), 3);
+            state.filtered.clone()
+        };
+        assert_eq!(shown(Filter::All, Sort::Name, ""), [0, 1, 2]);
+        assert_eq!(shown(Filter::All, Sort::Size, ""), [1, 2, 0]);
+        assert_eq!(shown(Filter::All, Sort::Played, ""), [2, 0, 1]);
+        assert_eq!(shown(Filter::Recent, Sort::Name, ""), [2, 0]);
+        assert_eq!(shown(Filter::Favorites, Sort::Name, ""), [2]);
+        assert_eq!(shown(Filter::Region("EUROPE"), Sort::Name, ""), [1]);
+        assert!(shown(Filter::Compiled, Sort::Name, "").is_empty());
+        assert_eq!(shown(Filter::All, Sort::Name, "beta"), [1]);
+        shown(Filter::All, Sort::Name, "");
+
+        state.grid_cols = 2;
+        state.scroll_by(-1);
+        assert_eq!(state.selected, 0);
+        state.scroll_by(1);
+        assert_eq!(state.selected, 2);
+        state.scroll_by(1);
+        assert_eq!(state.selected, 2);
     }
 
     #[test]
@@ -7526,16 +5757,18 @@ mod tests {
                 ("/tmp/roms/a.sfc".to_string(), "/proj/a".to_string()),
                 ("/tmp/roms/b.sfc".to_string(), String::new()),
             ]),
+            recent: BTreeMap::from([("/tmp/roms/a\u{e9} b.sfc".to_string(), 1_800_000_000)]),
         };
         let text = prefs.to_text();
         let parsed = LibraryPrefs::from_text(&text);
         assert_eq!(parsed.dirs, prefs.dirs);
         assert_eq!(parsed.favorites, prefs.favorites);
         assert_eq!(parsed.projects, prefs.projects);
+        assert_eq!(parsed.recent, prefs.recent);
     }
 
     #[test]
-    fn project_manifest_summary_and_aot_status() {
+    fn project_manifest_summary_and_engine_choice() {
         let dir =
             std::env::temp_dir().join(format!("sfcrecomp_project_picker_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -7569,24 +5802,18 @@ mod tests {
             effective_project_dir(&rom, &prefs).as_deref(),
             Some(dir.as_path())
         );
-        assert_eq!(
-            aot_status(&rom, &prefs),
-            (true, "Manuel (ABI v3)".to_string())
-        );
+        assert!(entry_flags(&rom, &prefs).compiled);
         let forced = LibraryPrefs {
             projects: BTreeMap::from([(key, String::new())]),
             ..LibraryPrefs::default()
         };
         assert_eq!(effective_project_dir(&rom, &forced), None);
-        assert_eq!(
-            aot_status(&rom, &forced),
-            (false, "Interpréteur forcé".to_string())
-        );
+        assert!(!entry_flags(&rom, &forced).compiled);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn scan_filters_and_wrap() {
+    fn scan_and_filters() {
         let dir = std::env::temp_dir().join(format!("sfcrecomp_lib_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("sub")).unwrap();
@@ -7595,8 +5822,16 @@ mod tests {
         fs::write(dir.join("sub/readme.txt"), b"no").unwrap();
         let entries = scan_library(std::slice::from_ref(&dir));
         assert_eq!(entries.len(), 2);
-        let names: Vec<&str> = entries.iter().map(|e| e.name_ascii.as_str()).collect();
-        assert_eq!(names, vec!["ACTRAISER (E)", "CHRONO (U)"]);
+        #[cfg(unix)]
+        {
+            // Un jeu lié compte une fois de plus, un lien cassé est ignoré.
+            use std::os::unix::fs::symlink;
+            symlink(dir.join("Chrono (U).sfc"), dir.join("sub/Lien (J).sfc")).unwrap();
+            symlink(dir.join("absent.sfc"), dir.join("sub/Casse (J).sfc")).unwrap();
+            assert_eq!(scan_library(std::slice::from_ref(&dir)).len(), 3);
+        }
+        let names: Vec<&str> = entries.iter().map(|e| e.search_key.as_str()).collect();
+        assert_eq!(names, vec!["actraiser (e)", "chrono (u)"]);
         assert_eq!(entries[0].region, "EUROPE");
         assert_eq!(entries[1].region, "USA");
         let mut st = LibraryState::new(LibraryPrefs::default(), entries);
@@ -7605,16 +5840,9 @@ mod tests {
         st.rebuild();
         assert_eq!(st.filtered.len(), 1);
         st.search.clear();
-        st.filter = 1;
+        st.filter = FILTERS.iter().position(|(_, n)| *n == "USA").unwrap();
         st.rebuild();
         assert_eq!(st.filtered.len(), 1);
-        let (l1, l2) = wrap_title("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", 10);
-        assert_eq!(l1.chars().count(), 10);
-        assert_eq!(l2.chars().count(), 10);
-        assert!(l2.ends_with('.'));
-        let wrapped = wrap_words("10 Yard Fight (A&S NES Hack)", 15, 2);
-        assert_eq!(wrapped.len(), 2);
-        assert!(wrapped[0].starts_with("10 Yard"));
         let _ = fs::remove_dir_all(&dir);
     }
 
