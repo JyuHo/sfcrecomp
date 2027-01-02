@@ -41,59 +41,20 @@ cartouches sont dessinées par le programme, sans aucune image copyrightée.
 - **Fiche du jeu** : région, taille, mapping et puce ; `Jouer` ; choix du
   moteur `Recompilé` ou `Interpréteur` ; `Recompiler ce jeu` ; dernière
   partie, écran large, patch `.ips`/`.bps`, somme de contrôle, et nom du DAT
-  local si `SFCRECOMP_DAT` est défini ; boutons `Écran large` (éditeur BSO)
-  et `Projets C`. Une puce non émulée est signalée par son nom.
-- **Manette** : `A` jouer, `X` écran large, `Y` favori, `L`/`R` filtres, `B`
+  local s'il est configuré ; `Réglages de ce jeu`. Une puce non émulée est signalée par son nom.
+- **Manette** : `A` jouer, `X` réglages du jeu, `Y` favori, `L`/`R` filtres, `B`
   quitter. Le pied de page montre les touches de la manette ou du clavier.
 - **Thème** : `Sombre` (défaut) ou `Clair`, clé `theme=sombre|clair` de
-  `settings.conf`. Les fenêtres pas encore refaites (recompilation, projets,
-  éditeur BSO, journal, F1) restent sombres dans les deux thèmes.
+  `settings.conf`. Le menu en jeu (F1), pas encore refait, reste sombre.
 - Les parties récentes sont gardées dans `library.conf`
   (`recent=<date Unix>\t<rom>`).
 - **Triches** : chargées depuis `<rom>.cheats` au lancement (ou `--cheat` /
-  `--cheat-file` en CLI) ; pas encore d'édition/toggle dans l'overlay F1 ou la
-  bibliothèque — voir [CHEATS.md](CHEATS.md).
-- **Projets C11 (`P`)** : modale `PROJETS RECOMPILES` listant les projets de
-  `<config>/recompiled/` (manifeste lu sans charger la bibliothèque) pour la
-  ROM sélectionnée : `Automatique` (projet par défaut du pipeline ou
-  interpréteur), `Interpréteur` (force le backend interpréteur), puis chaque
-  projet avec titre, empreinte courte, nombre de blocs et badge
-  `Compatible`/`Incompatible` (comparaison `rom_fnv1a64`/`rom_len` avec la ROM
-  patchée). `↑`/`↓`/`PgUp`/`PgDn`/`Début`/`Fin`, `Entrée`/`Utiliser` applique,
-  `Échap`/`Fermer`/croix annule ; un projet incompatible est refusé avec
-  message. Le choix est persisté dans `library.conf` (`proj=<rom>\t<dossier>`,
-  valeur vide = interpréteur) et `Jouer` attache ce projet (repli interpréteur
-  avec avertissement si le chargement échoue). Le badge `Recompilé` des cartes
-  et le choix du moteur dans la fiche suivent le projet effectif.
-- **Journal de recompilation (`J`)**, disponible dès
-  qu'un projet compilé possède un `recompile.log` : modale
-  `JOURNAL DE RECOMPILATION` (titre, chemin du projet, lignes colorées
-  succès/erreur/annulation, barre de défilement), `↑`/`↓` ligne par ligne,
-  `PgUp`/`PgDn` page, `Début`/`Fin`, `Échap`/`Entrée`/`J` ou clic sur la
-  croix pour fermer ; plafond 2000 dernières lignes lues. Le pied de page
-  affiche `J Journal` uniquement si un journal existe pour la sélection.
-- **Éditeur BSO (`E` ou bouton `Écran large`)** : voir aussi le guide
-  illustré [REGLAGES-BSO.md](REGLAGES-BSO.md) (effet et exemples côte à côte
-  de chaque clé). Modale d'édition du
-  `.bso` de la ROM sélectionnée (créé videmment à côté de la ROM si absent) :
-  mode `w` (désactivé / Mode 7 / toutes scènes), largeur/ratio `W` (natif,
-  48/64/96/128 colonnes, ratios 2:1/16:9/21:9, valeur personnalisée
-  conservée), sprites `s` (Safe/Unsafe/Clip), politiques BG1–4 `b/B/c/C`
-  (Off/On/Auto H+V/Auto H/Crop/CropAuto/Désactivée), fenêtres marges `i`
-  (None/Outside/Outside+always/All), repli `I` (pas de 8), stretch `S`,
-  overscan `o`, PAR `p`, marqueur `m` (Off, lignes/assombri alpha 1–10).
-  Un nouveau profil (aucun `.bso` existant) démarre en Mode 7, `W=48`,
-  `o=1`, `p=1` (352×224 en PAR 8:7, plein cadre 16:9). Le résumé de la fiche
-  affiche correctement les ratios décimaux (`W1609` → `16:9`, `W2109` →
-  `21:9`, `W403` → `4:3`).
-  Aperçu du `.bso` canonique en pied de modale ; `Entrée`/`Enregistrer`
-  écrit le fichier (format canonique `w s W S i I o p b B c C m`, les
-  clés inconnues/commentaires du fichier d'origine ne sont pas conservés),
-  `Échap`/`Annuler` ferme sans écrire, la fiche se rafraîchit après
-  enregistrement.
+  `--cheat-file` en CLI), voir [CHEATS.md](CHEATS.md).
+- **Réglages de ce jeu** : bouton de la fiche (ou `E`, `P`, `J`, `X` à la
+  manette), voir [Fiche d'un jeu](#fiche-dun-jeu).
 - **Recherche/filtres** : la saisie filtre par sous-chaîne insensible à la
-  casse/aux accents. Cliquer dans le champ (ou taper directement, sauf si le
-  premier caractère est un raccourci `F`/`S`/`T`) active la recherche ;
+  casse/aux accents. `/` ou un clic dans le champ active la recherche ; sinon
+  les lettres sont des raccourcis ;
   `Retour arrière` efface, `Échap` vide puis quitte. `Tab` cycle les filtres.
 - **Lancement d'un jeu** : `Entrée`, double-clic sur une carte ou clic sur
   `Jouer` ; patch `.bps`/`.ips`, `.bso` et fichier de triches `<rom>.cheats`
@@ -151,46 +112,46 @@ onglets, segments, interrupteurs, flèches des listes et boutons
 modifie la configuration widescreen du PPU à chaud (sans perdre les autres clés
 du `.bso`).
 
-## Fenêtre 3 — Pipeline de recompilation AOT (65816 → C11)
+## Fiche d'un jeu
 
-Le bouton `Recompiler (C11)` (ou `R`) lance la recompilation en arrière-plan
-(thread dédié, l'interface reste réactive) et ouvre la modale :
+Cinq onglets (`library/game_page.rs`) ; `Échap` revient à la bibliothèque et
+`Start` lance le jeu. Tout est enregistré aussitôt, et chaque suppression
+demande une confirmation.
 
-- **Progression réelle** : `sfcrecomp-recomp` expose
-  `RecompileProgress { percent, step, detail, blocks, instructions }` ; le
-  callback est appelé à l'analyse CFG, à la génération C11 par banque, à chaque
-  fichier C compilé (progression par fichier dans les chunks parallèles), à la
-  liaison puis à la fin. Barre de progression dégradée + ligne de détail.
-- **Étapes** cochées/actives/en attente : Analyse CFG 65816 (N blocs de base),
-  Génération C11 par banque (LoROM / HiROM), Compilation C -O2
-  (`libsfc_game.so` / `sfc_game.dll`), Liaison et vérification, Chargement
-  dynamique (dlopen).
-- **Télémétrie** : blocs C11 traduits, instructions C11, temps écoulé réel
-  (mis à jour pendant la compilation), optimisations `C11 -O2` / `ABI v3`.
-- **Logs** : bouton `Voir les logs` / `Masquer les logs` (journal des étapes,
-  erreurs et résultat), également persisté dans
-  `<config>/recompiled/<nom_rom>-<hash>/recompile.log` à la fin de chaque
-  tentative (succès, échec ou annulation) ; le chemin est rappelé en fin de
-  journal.
-- **Arrière-plan, file d'attente et annulation** : fermer la modale
-  (`X`/`Échap`) pendant une compilation la masque **sans l'annuler** ; le job
-  continue et un badge `AOT xx%` (ou `AOT xx% (+N)` avec N jobs en attente)
-  apparaît dans l'en-tête, cliquable pour rouvrir la modale (ou `R` sur la ROM
-  en cours). Pendant qu'un job tourne, `R` sur une autre ROM l'ajoute à la
-  file (dédoublonnée, toast `Ajouté à la file : … (N en attente)`) ; à la fin
-  du job courant, le journal est écrit, la fiche se rafraîchit et le job
-  suivant démarre automatiquement en arrière-plan (`Recompilation en cours :
-  …`). Le bouton `Annuler` positionne le drapeau `AtomicBool` coopératif
-  (interruption entre fichiers/étapes), vide la file et ferme ; sur un job
-  terminé, `Fermer`/`Entrée`/`X`/`Échap` ferment le résultat et enchaînent la
-  file. La modale affiche le nom de la ROM compilée et, s'il y a lieu, la
-  taille de la file et le prochain jeu. Après succès, la fiche se met à jour
-  (`Statut AOT`, badge `C11`, journal consultable avec `J`).
-- **Sortie** : `<config>/recompiled/<nom_rom>-<hash>/` (profil
-  `<rom>.overrides.json` découvert et appliqué comme en CLI). Le bouton
-  `Jouer` attache automatiquement le projet C11 compilé s'il existe pour la
-  ROM (même dossier `<config>/recompiled/<stem>-<hash>/`), avec repli
-  interpréteur et avertissement si le manifeste/la ROM ne correspond pas.
+| Onglet | Contenu |
+|---|---|
+| **Moteur et fichiers** | code C ou interpréteur ; patch IPS/BPS choisi, retiré, ou trouvé à côté du jeu ; DSP-1 intégrée ou firmware ; ports, format d'écran, filtre et volume propres au jeu ; fichier et somme de contrôle |
+| **Écran large** | profil `.bso` avec aperçu : mode, largeur, sprites, plans, bords haut et bas, pixels 8:7, puis toutes les autres clés dans « Réglages avancés » (effets : [REGLAGES-BSO.md](REGLAGES-BSO.md)) ; import d'un fichier |
+| **Triches** | codes de `<jeu>.cheats` : ajout, activation, retrait (voir [CHEATS.md](CHEATS.md)) |
+| **Sauvegardes** | cinq emplacements à reprendre ou à vider, sauvegarde de la cartouche, replays |
+| **Projet C** | état, blocs et taille, choix entre plusieurs projets qui conviennent, profil `.overrides.json`, journal, suppression |
+
+- Les réglages propres au jeu sont dans `library.conf`. Ceux qui changent
+  dans le menu `F1` pendant la partie restent propres au jeu.
+- Le `.bso` est écrit sous sa forme canonique. Un fichier écrit à la main est
+  d'abord copié dans `<jeu>.bso.bak`.
+- Un projet est « à recompiler » s'il vient d'une autre version de l'ABI, s'il
+  est incomplet, ou si le jeu ou son patch a changé. Le jeu est alors
+  interprété.
+
+## Page Recompilation
+
+`R`, le bouton `Recompiler` ou l'onglet `Recompilation`
+(`library/build_page.rs`). Le travail se fait dans un fil séparé : on peut
+changer de page ou jouer pendant ce temps, l'onglet affiche l'avancement.
+
+- **Tâche en cours** : quatre étapes (analyser, générer le C, compiler,
+  assembler), avancement réel par fichier, durée, journal, `Annuler`. À la fin :
+  `Jouer` ou `Réessayer`.
+- **File d'attente** : `R` sur un autre jeu, ou `Ajouter` dans la liste des jeux
+  à recompiler (récents d'abord). Le suivant démarre seul. `Annuler` n'arrête
+  que la tâche en cours.
+- **Projets compilés** : date, blocs, état.
+- **Sortie** : `<config>/recompiled/<jeu>-<empreinte>/`. Le projet est construit
+  dans un dossier voisin, puis mis en place seulement s'il est complet : un
+  échec ou une annulation laisse l'ancien intact, et le journal de l'échec va
+  dans `<config>/recompiled/derniere-erreur.log`. Les fichiers ajoutés à la main
+  dans le projet sont conservés ; les fichiers générés sont remplacés.
 
 ## Replays déterministes (F10 / F12)
 
@@ -325,8 +286,9 @@ fichier — voir [REPLAY.md](REPLAY.md).
 ```
 
 Contrôles bibliothèque : flèches / souris (sélection), `Entrée` ou double-clic
-(lancer), `Tab` (filtre), taper pour rechercher, `F` (favori), `T` (tri),
-`S` (réglages), `R` (recompiler la ROM sélectionnée), `Échap` (effacer la
+(lancer), `Tab` (filtre), `/` (rechercher), `F` (favori), `T` (tri),
+`S` (réglages), `R` (recompiler), `E` (écran large), `P` (projet C),
+`J` (journal), `Échap` (effacer la
 recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 `B`).
 
@@ -336,7 +298,9 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   `~/.config/sfcrecomp/`, `%APPDATA%\sfcrecomp\`,
   `~/Library/Application Support/sfcrecomp/`) : `dir=<chemin>`,
   `fav=<chemin>`, `proj=<chemin ROM>\t<dossier projet>` (valeur vide =
-  interpréteur forcé pour cette ROM ; absence = projet automatique).
+  interpréteur forcé pour cette ROM ; absence = projet automatique),
+  `jeu=<chemin ROM>` suivi de champs séparés par des tabulations : `port1`,
+  `port2`, `aspect`, `filter`, `volume`, `dsp=integre`, `patch` (vide = aucun).
 - `settings.conf` : réglages vidéo globaux + `ws_sprites` (0 safe, 1 unsafe,
   2 clip), `audio_enabled` (0/1) et `shader=<chemin .glslp>` optionnel
   (relatif au dossier de configuration).
@@ -367,10 +331,9 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
     `SFCRECOMP_UI_SCREENSHOT_FRAME=N` (défaut 2) : capture BMP du tampon
     (via `SDL_RenderReadPixels`/`SDL_SaveBMP`, symboles optionnels) pour la
     bibliothèque et pour la session de jeu/overlay ;
-  - `SFCRECOMP_UI_START=settings[:0-5]|pipeline|bso|log|projects` : démarre sur la
-    page Réglages, ouvre le pipeline et lance la recompilation, ouvre
-    l'éditeur BSO, le journal de recompilation ou la modale des projets C11
-    de la première ROM sélectionnée (captures de contrôle) ;
+  - `SFCRECOMP_UI_START=settings[:0-5]|jeu[:0-4]|recompilation|pipeline` :
+    démarre sur une catégorie des réglages, un onglet de la fiche du premier
+    jeu ou la page Recompilation ; `pipeline` lance aussi la recompilation ;
   - `SFCRECOMP_UI_MENU_OPEN=1`, `SFCRECOMP_UI_MENU_TAB=0..4`,
     `SFCRECOMP_UI_MENU_ROW=N` : ouvre l'overlay F1 sur un onglet/ligne donnés
     (captures de contrôle) ;
@@ -383,8 +346,9 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 
 - `crates/sfcrecomp-frontend/src/library.rs` : peintre vectoriel immédiat
   (`Ui` : rectangles arrondis, dégradés, cercles/anneaux, polygones, texte), icônes, cartouche procédurale, état de la
-  bibliothèque, inspecteur C11, overlay F1, modale pipeline, scan/filtres/
-  préférences, lancement de jeu.
+  bibliothèque, overlay F1, scan/filtres/préférences, lancement de jeu ; les
+  pages sont dans `library/` (`home`, `game_page`, `build_page`,
+  `settings_page`, lignes communes dans `rows`).
 - `crates/sfcrecomp-frontend/src/lib.rs` : fenêtre, sélection du backend
   OpenGL/SDL, texture de jeu, polices vectorielles, réglages,
   audio, entrées, boucle de jeu, hotkeys/overlay, capture optionnelle.
@@ -407,24 +371,15 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 | UI-1 | Bibliothèque virtualisée, scan/import dossier, recherche/filtres/tri/favoris, réglages globaux, lancement jeu, souris/clavier/manette | ✅ |
 | Refonte maquettes | Bibliothèque + inspecteur C11 (badges, BSO/Patch/AOT), overlay F1 5 onglets, modale Pipeline AOT | ✅ |
 | UI-2 | Éditeur graphique par jeu des `.bso` (couches BG/sprites/fenêtres/largeur), patch/DAT dans la fiche, modes d'image avancés | partiel (overlay vidéo/entrées/audio/sprites/shader + inspecteur + éditeur BSO complet + affichage `o`/`p`/ratio du `.bso`) |
+| 0.2 | Pages Recompilation et Réglages, fiche par jeu, thèmes | ✅ (reste : menu en jeu, premier lancement) |
 | UI-3 | Assistant Recompilation complet : file, lancement du backend recompilé, diagnostics, DAT local, logs persistants | ✅ (pipeline + progression/logs/annulation, arrière-plan + file, journal consultable, DAT local, sélection manuelle de projet C11) |
 | UI-4 | Finitions HiDPI, icônes, retours visuels, packaging Linux/Windows/macOS (SDL3 embarqué), tests manuels | à faire |
 
 ## Limites actuelles
 
-- Pas encore de sélecteur de dossier natif SDL3 (`SDL_ShowOpenFileDialog`) :
-  ajout des dossiers par la CLI `library DIR` (dossiers persistés).
-- Le bouton `Jouer` utilise le backend C11 compilé s'il existe pour la ROM
-  (sinon l'interpréteur) ; le chemin CLI `run --recompiled <dir>` reste
-  disponible pour forcer un projet précis. La sélection manuelle (`P`) liste
-  les projets présents sous `<config>/recompiled/` (pas encore de parcours
-  arbitraire du disque sans boîte de dialogue native).
-- Pas de jaquettes téléchargées, de tri par date ni de section « Récents » ;
-  les visuels de cartouches sont générés procéduralement.
-- Les réglages par jeu restent portés par les fichiers `.bso`/`.overrides.json` :
-  l'éditeur graphique BSO couvre toutes les clés `w s W S i I o p b B c C m`
-  (y compris les seuils par ligne standard), mais les overrides JSON ne sont
-  pas encore éditables dans l'UI.
+- Pas de jaquettes téléchargées : les illustrations sont générées.
+- Les profils `.overrides.json` s'écrivent à la main ; la fiche du jeu indique
+  seulement s'il y en a un.
 - **Affichage et `.bso`** : quand un `.bso` est chargé, `o=0` recadre 4 lignes
   en haut et 4 en bas de la zone active (216 lignes ; 231 si `SETINI.2`),
   `o=1` conserve toutes les lignes actives ; `p=1` applique le PAR 8:7,
@@ -443,8 +398,7 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
   `Shader GLSL`) ou la page Réglages de la bibliothèque (mêmes presets sous
   `<config>/shaders/`) ; pas de `.slangp` ni de buffers de feedback.
 - Save states/rewind : pas de sélection de slot graphique dans l'overlay
-  (raccourcis clavier + toasts) ; tampon de rewind en RAM non compressé
-  (~3,2 Mo par snapshot) ; validation avec un vrai backend recompilé en
+  (raccourcis clavier + toasts) ; validation avec un vrai backend recompilé en
   CLI/frontend restant à faire.
 - HiDPI : mise à l'échelle globale par facteur `hauteur/734` (coordonnées
   logiques) ; finitions en UI-4.

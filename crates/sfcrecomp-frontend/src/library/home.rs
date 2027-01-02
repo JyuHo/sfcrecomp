@@ -133,7 +133,7 @@ const COVERS: [(Rgb, Rgb); 12] = [
 ];
 
 /// Jaquette : motif géométrique tiré du nom du fichier et titre en bas.
-fn draw_cover(ui: &Ui, a: Area, seed: u64, title: &str, style: TextStyle) {
+pub(super) fn draw_cover(ui: &Ui, a: Area, seed: u64, title: &str, style: TextStyle) {
     let (x, y, w, h) = a;
     let (bg, fg) = COVERS[(seed % COVERS.len() as u64) as usize];
     ui.rounded(x, y, w, h, [10.0; 4], bg);
@@ -275,54 +275,31 @@ impl Frontend {
         state.hit_recompile = None;
         state.hit_sort = None;
         state.hit_search = None;
-        state.hit_bso = None;
-        state.hit_projects = None;
+        state.hit_sheet = None;
         state.hit_engine = [None; 2];
-        if state.view == LibView::Settings {
-            self.draw_settings_page(&ui, t, state, lw, foot);
-        } else {
-            // La fiche disparaît avant les jeux quand la fenêtre est étroite.
-            let side = if lw >= 760.0 { 236.0 } else { 0.0 };
-            let detail = if lw >= 1040.0 { 356.0 } else { 0.0 };
-            if side > 0.0 {
-                self.draw_sidebar(&ui, t, state, side, foot);
-            }
-            let x = side + 20.0;
-            self.draw_grid(&ui, t, state, (x, HEADER_H, lw - detail - x - 20.0, foot));
-            if detail > 0.0 {
-                let top = HEADER_H + 20.0;
-                let area = (lw - detail, top, detail - 20.0, foot - top - 20.0);
-                self.draw_details(&ui, t, state, area);
+        match state.view {
+            LibView::Settings => self.draw_settings_page(&ui, t, state, lw, foot),
+            LibView::Build => self.draw_build_page(&ui, t, state, lw, foot),
+            LibView::Game => self.draw_game_page(&ui, t, state, lw, foot),
+            LibView::Library => {
+                // La fiche disparaît avant les jeux quand la fenêtre est étroite.
+                let side = if lw >= 760.0 { 236.0 } else { 0.0 };
+                let detail = if lw >= 1040.0 { 356.0 } else { 0.0 };
+                if side > 0.0 {
+                    self.draw_sidebar(&ui, t, state, side, foot);
+                }
+                let x = side + 20.0;
+                self.draw_grid(&ui, t, state, (x, HEADER_H, lw - detail - x - 20.0, foot));
+                if detail > 0.0 {
+                    let top = HEADER_H + 20.0;
+                    let area = (lw - detail, top, detail - 20.0, foot - top - 20.0);
+                    self.draw_details(&ui, t, state, area);
+                }
             }
         }
         self.draw_footer(&ui, t, state, lw, foot);
-
-        let modal = state.pipeline_open
-            || state.bso_editor.is_some()
-            || state.log_viewer.is_some()
-            || state.project_picker.is_some();
-        if !state.status.is_empty() && !modal {
+        if !state.status.is_empty() {
             self.draw_toast(&ui, t, state, lw, foot);
-        }
-        // Ces fenêtres gardent la taille normale : agrandies, elles sortiraient
-        // de l'écran. Les clics suivent leur échelle.
-        let ui = if modal {
-            state.ui_k = ui_scale(wh);
-            Ui::new(self, state.ui_k)
-        } else {
-            ui
-        };
-        if state.pipeline_open {
-            self.draw_pipeline_modal(&ui, state);
-        }
-        if state.bso_editor.is_some() {
-            self.draw_bso_editor_modal(&ui, state);
-        }
-        if state.log_viewer.is_some() {
-            self.draw_log_viewer_modal(&ui, state);
-        }
-        if state.project_picker.is_some() {
-            self.draw_project_picker_modal(&ui, state);
         }
     }
 
@@ -337,19 +314,20 @@ impl Frontend {
         x += ui.text(x, middle(bar, SUBTITLE), "sfcrecomp", SUBTITLE, t.text) + 28.0;
 
         state.hit_tabs.clear();
-        let mut tabs = vec![("Bibliothèque".to_string(), 0), ("Réglages".to_string(), 1)];
-        if let Some(job) = &state.recompile_job {
-            let percent = if job.is_running() {
-                job.progress.percent.min(99)
-            } else {
-                100
-            };
-            tabs.push((
-                recompile_badge_label(percent, state.recompile_queue.len()),
-                2,
-            ));
-        }
-        let current = (state.view == LibView::Settings) as usize;
+        let running = state.recompile_job.as_ref().filter(|j| j.is_running());
+        let build = running.map_or("Recompilation".to_string(), |job| {
+            format!("Recompilation {} %", job.progress.percent.min(99))
+        });
+        let tabs = [
+            ("Bibliothèque".to_string(), 0),
+            (build, 2),
+            ("Réglages".to_string(), 1),
+        ];
+        let current = match state.view {
+            LibView::Library | LibView::Game => 0,
+            LibView::Settings => 1,
+            LibView::Build => 2,
+        };
         for (label, idx) in tabs {
             let style = if idx == current { STRONG } else { BODY };
             let a = (x, 12.0, text_width(&label, style) + 36.0, HEADER_H - 25.0);
@@ -687,15 +665,12 @@ impl Frontend {
             cy += 44.0 + 16.0;
         }
 
-        // Boutons du bas, puis informations dans la place restante.
+        // Bouton du bas, puis informations dans la place restante.
         let by = y + h - 20.0 - 44.0;
-        let half = (iw - 10.0) * 0.5;
-        let wide = (ix, by, half, 44.0);
-        let project = (ix + half + 10.0, by, half, 44.0);
-        draw_button(ui, t, wide, "Écran large", false, hovered(state, wide));
-        draw_button(ui, t, project, "Projets C", false, hovered(state, project));
-        state.hit_bso = Some(hit(wide, 0));
-        state.hit_projects = Some(hit(project, 0));
+        let sheet = (ix, by, iw, 44.0);
+        let over = hovered(state, sheet);
+        draw_button(ui, t, sheet, "Réglages de ce jeu", false, over);
+        state.hit_sheet = Some(hit(sheet, 0));
 
         let now = epoch_seconds();
         let played = state
@@ -736,34 +711,53 @@ impl Frontend {
     fn draw_footer(&self, ui: &Ui, t: &Theme, state: &LibraryState, lw: f32, top: f32) {
         ui.fill(0.0, top, lw, 1.0, t.line);
         let pad = self.gamepads.iter().any(|p| !p.is_null());
-        let settings = state.view == LibView::Settings;
-        let hints: &[(&str, &str)] = match (pad, settings) {
-            (true, false) => &[
+        let typing = state.search_focused;
+        let hints: &[(&str, &str)] = match (pad, state.view) {
+            (true, LibView::Library) => &[
                 ("A", "Jouer"),
-                ("X", "Écran large"),
+                ("X", "Réglages du jeu"),
                 ("Y", "Favori"),
                 ("L R", "Changer de filtre"),
                 ("B", "Quitter"),
             ],
-            (true, true) => &[
+            (true, LibView::Settings) => &[
                 ("L R", "Changer de catégorie"),
                 ("←→", "Modifier"),
                 ("A", "Valider"),
                 ("B", "Retour"),
             ],
-            (false, false) => &[
+            (true, LibView::Game) => &[
+                ("L R", "Changer d’onglet"),
+                ("←→", "Modifier"),
+                ("A", "Valider"),
+                ("Start", "Jouer"),
+                ("B", "Bibliothèque"),
+            ],
+            (true, LibView::Build) => &[("A", "Valider"), ("B", "Bibliothèque")],
+            (false, LibView::Library) if typing => &[
                 ("Entrée", "Jouer"),
+                ("↑↓", "Choisir"),
+                ("Échap", "Effacer la recherche"),
+            ],
+            (false, LibView::Library) => &[
+                ("Entrée", "Jouer"),
+                ("/", "Rechercher"),
                 ("R", "Recompiler"),
                 ("E", "Écran large"),
+                ("P", "Projet C"),
                 ("F", "Favori"),
                 ("Tab", "Filtre"),
                 ("T", "Tri"),
-                ("J", "Journal"),
                 ("S", "Réglages"),
                 ("Échap", "Quitter"),
             ],
-            (false, true) => &[
-                ("Tab", "Catégorie"),
+            (false, LibView::Build) => &[
+                ("↑↓←→", "Choisir"),
+                ("Entrée", "Valider"),
+                ("Échap", "Bibliothèque"),
+            ],
+            (false, LibView::Settings | LibView::Game) => &[
+                ("Tab", "Rubrique"),
                 ("↑↓", "Choisir"),
                 ("←→", "Modifier"),
                 ("Entrée", "Valider"),

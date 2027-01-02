@@ -1,15 +1,12 @@
 //! Page Réglages : catégories à gauche, lignes de réglage à droite.
 //!
-//! Chaque ligne est décrite par [`Row`] ; le dessin, la souris, le clavier et
-//! la manette passent tous par les mêmes lignes et par [`Change`].
+//! Les lignes, leur dessin et leurs entrées viennent du module `rows`.
 
-use super::home::{
-    Area, BODY, HEADER_H, SMALL, SMALL_STRONG, STRONG, SUBTITLE, TITLE, draw_button, hit, hovered,
-    middle,
-};
+use super::home::{Area, BODY, HEADER_H, SMALL, SMALL_STRONG, STRONG, TITLE, hit, hovered, middle};
+use super::rows::{Change, Control, Mark, Nav, Row, RowList, pick, slide, step, strings};
 use super::*;
 use crate::bindings::{self, BUTTON_ORDER, BUTTONS, Bindings, SHORTCUTS, Target};
-use crate::theme::{Theme, ThemeMode, Tone};
+use crate::theme::{Theme, ThemeMode};
 use crate::{OPT_LEVELS, PORT_DEVICES, Pick, REWIND_CHOICES, UI_SIZES};
 use sfcrecomp_core::cartridge::Coprocessor;
 use sfcrecomp_core::firmware;
@@ -77,101 +74,6 @@ enum Setting {
     Rewind,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-enum Control {
-    Heading,
-    /// Boutons côte à côte, un seul est actif.
-    Choice(Vec<String>, usize),
-    /// Valeur entre deux flèches, pour les listes longues.
-    Cycle(String),
-    Toggle(bool),
-    /// Valeur, maximum et texte affiché.
-    Slider(u32, u32, String),
-    /// Texte éventuel, puis boutons d'action.
-    Actions(Option<(String, Mark)>, Vec<&'static str>),
-    /// Cases « clavier » et « manette » d'une touche.
-    Cells(Vec<String>),
-    /// Encadré coloré avec un bouton.
-    Banner(Mark, &'static str),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mark {
-    Plain,
-    Good,
-    Bad,
-}
-
-impl Mark {
-    fn tone(self, t: &Theme) -> Tone {
-        match self {
-            Self::Plain => Tone {
-                fg: t.text,
-                bg: t.raised,
-            },
-            Self::Good => t.good,
-            Self::Bad => t.bad,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-struct Row {
-    id: Option<Setting>,
-    label: String,
-    hint: String,
-    control: Control,
-}
-
-impl Row {
-    fn new(id: Setting, label: &str, hint: &str, control: Control) -> Self {
-        Self {
-            id: Some(id),
-            label: label.to_string(),
-            hint: hint.to_string(),
-            control,
-        }
-    }
-
-    fn heading(label: &str) -> Self {
-        Self {
-            id: None,
-            label: label.to_string(),
-            hint: String::new(),
-            control: Control::Heading,
-        }
-    }
-
-    fn height(&self) -> f32 {
-        match self.control {
-            Control::Heading => 54.0,
-            Control::Cells(_) => 50.0,
-            Control::Banner(..) => 88.0,
-            _ => 66.0,
-        }
-    }
-
-    /// Nombre de cases parcourues par gauche et droite.
-    fn cells(&self) -> usize {
-        match &self.control {
-            Control::Actions(_, buttons) => buttons.len(),
-            Control::Cells(cells) => cells.len(),
-            _ => 1,
-        }
-    }
-}
-
-/// Ce que l'utilisateur fait sur une ligne.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Change {
-    /// Clic à côté du réglage : la ligne est seulement choisie.
-    Select,
-    Step(i32),
-    Set(usize),
-    /// Position sur un curseur, de 0 à 1.
-    Slide(f32),
-}
-
 /// Attente d'une nouvelle touche ; `held` : touches déjà enfoncées au début.
 struct Capture {
     target: Target,
@@ -188,13 +90,9 @@ enum CompilerMsg {
 #[derive(Default)]
 pub(super) struct SettingsView {
     page: usize,
-    row: usize,
-    cell: usize,
-    top: usize,
+    list: RowList<Setting>,
     shortcuts: bool,
     capture: Option<Capture>,
-    drag: Option<(Setting, Area)>,
-    hits: Vec<(Area, usize, Change)>,
     hit_pages: Vec<Hit>,
     /// Jeux par dossier et puces avec firmware, relus à l'ouverture.
     folder_counts: Option<Vec<usize>>,
@@ -210,23 +108,37 @@ impl SettingsView {
         self.folder_counts = None;
     }
 
+    pub(super) fn open_build_page(&mut self) {
+        let page = PAGES.iter().position(|(p, ..)| *p == Page::Build);
+        self.open_page(page.unwrap_or(0));
+    }
+
+    /// Cherche les compilateurs installés, une seule fois.
+    pub(super) fn find_compilers(&mut self) {
+        self.poll_compiler();
+        if self.compilers.is_none() && self.compiler_rx.is_none() {
+            self.compiler_job(|| CompilerMsg::Found(detect_compilers()));
+        }
+    }
+
     pub(super) fn is_capturing(&self) -> bool {
         self.capture.is_some()
     }
 
     pub(super) fn open_page(&mut self, page: usize) {
         self.page = page % PAGES.len();
-        self.row = 0;
-        self.cell = 0;
-        self.top = 0;
+        self.list = RowList::default();
         self.capture = None;
-        self.drag = None;
     }
 
     pub(super) fn scroll_by(&mut self, rows: isize) {
-        // La limite haute est appliquée au dessin, où les lignes sont connues.
-        self.row = self.row.saturating_add_signed(rows);
-        self.cell = 0;
+        self.list.scroll_by(rows);
+    }
+
+    fn label_of(&self, command: &str) -> String {
+        let found = self.compilers.as_deref().unwrap_or(&[]);
+        let known = found.iter().find(|c| c.command == command);
+        known.map_or(command.to_string(), |c| c.label.clone())
     }
 
     fn compiler_job(&mut self, work: impl FnOnce() -> CompilerMsg + Send + 'static) {
@@ -255,43 +167,13 @@ fn max_jobs() -> u32 {
     std::thread::available_parallelism().map_or(1, |n| n.get().min(64) as u32)
 }
 
-fn step(value: usize, len: usize, dir: i32) -> usize {
-    (value as i32 + dir).rem_euclid(len.max(1) as i32) as usize
-}
-
-/// Nouvelle position dans une liste de `len` choix.
-fn pick(change: Change, current: usize, len: usize) -> usize {
-    match change {
-        Change::Set(i) => i.min(len.saturating_sub(1)),
-        Change::Step(dir) => step(current, len, dir),
-        _ => current,
-    }
-}
-
-/// Nouvelle valeur d'un curseur de 0 à `max`.
-fn slide(change: Change, current: u32, max: u32, by: u32) -> u32 {
-    match change {
-        Change::Step(dir) if dir < 0 => current.saturating_sub(by),
-        Change::Step(_) => (current + by).min(max),
-        Change::Slide(at) => {
-            let steps = (at.clamp(0.0, 1.0) * max as f32 / by as f32).round() as u32;
-            (steps * by).min(max)
-        }
-        _ => current,
-    }
-}
-
 /// Première touche enfoncée depuis le début de l'attente.
 fn new_press(held: &mut Vec<u16>, pressed: &[u16]) -> Option<u16> {
     held.retain(|k| pressed.contains(k));
     pressed.iter().copied().find(|k| !held.contains(k))
 }
 
-fn strings(items: &[&str]) -> Vec<String> {
-    items.iter().map(|s| s.to_string()).collect()
-}
-
-fn no_file_dialog(state: &mut LibraryState) {
+pub(super) fn no_file_dialog(state: &mut LibraryState) {
     state.set_status(
         "Le choix de fichier du système n’est pas disponible ici.",
         true,
@@ -307,7 +189,7 @@ impl Frontend {
         }
     }
 
-    fn settings_rows(&self, state: &LibraryState) -> Vec<Row> {
+    fn settings_rows(&self, state: &LibraryState) -> Vec<Row<Setting>> {
         let s = &self.settings;
         let v = &state.settings;
         match PAGES[v.page].0 {
@@ -418,7 +300,7 @@ impl Frontend {
             ],
             Page::Controls => self.controls_rows(v),
             Page::Files => self.files_rows(state),
-            Page::Build => self.build_rows(v),
+            Page::Build => self.compiler_rows(v),
             Page::General => vec![
                 Row::new(
                     Setting::Theme,
@@ -463,10 +345,10 @@ impl Frontend {
         }
     }
 
-    fn controls_rows(&self, v: &SettingsView) -> Vec<Row> {
+    fn controls_rows(&self, v: &SettingsView) -> Vec<Row<Setting>> {
         let s = &self.settings;
         let names: Vec<String> = PORT_DEVICES.iter().map(|(_, _, n)| n.to_string()).collect();
-        let mut rows: Vec<Row> = (0..2)
+        let mut rows: Vec<Row<Setting>> = (0..2)
             .map(|port| {
                 Row::new(
                     Setting::Port(port),
@@ -519,7 +401,7 @@ impl Frontend {
         rows
     }
 
-    fn files_rows(&self, state: &LibraryState) -> Vec<Row> {
+    fn files_rows(&self, state: &LibraryState) -> Vec<Row<Setting>> {
         let v = &state.settings;
         let mut rows = vec![Row::new(
             Setting::AddFolder,
@@ -595,23 +477,16 @@ impl Frontend {
         rows
     }
 
-    fn build_rows(&self, v: &SettingsView) -> Vec<Row> {
+    /// État du compilateur : couleur, titre et précision.
+    pub(super) fn compiler_summary(&self, v: &SettingsView) -> (Mark, String, String) {
         let s = &self.settings;
         let found = v.compilers.as_deref();
-        let label_of = |command: &str| {
-            let known = found
-                .unwrap_or(&[])
-                .iter()
-                .find(|c| c.command == command)
-                .map(|c| c.label.clone());
-            known.unwrap_or_else(|| command.to_string())
-        };
         let current = match &s.compiler {
-            Some(command) => Some(label_of(command)),
+            Some(command) => Some(v.label_of(command)),
             None => found.and_then(|f| f.first()).map(|c| c.label.clone()),
         };
         let busy = v.compiler_rx.is_some();
-        let (mark, title, hint) = match (&v.compiler_check, current) {
+        match (&v.compiler_check, current) {
             _ if busy && found.is_some() => (
                 Mark::Plain,
                 "Essai en cours…".to_string(),
@@ -647,7 +522,12 @@ impl Frontend {
                 format!("Compilateur trouvé : {name}"),
                 "Un essai compile une petite bibliothèque.".to_string(),
             ),
-        };
+        }
+    }
+
+    fn compiler_rows(&self, v: &SettingsView) -> Vec<Row<Setting>> {
+        let s = &self.settings;
+        let (mark, title, hint) = self.compiler_summary(v);
         let mut rows = vec![Row::new(
             Setting::CompilerStatus,
             &title,
@@ -656,7 +536,7 @@ impl Frontend {
         )];
         if !cfg!(target_os = "windows") {
             let value = match &s.compiler {
-                Some(command) => label_of(command),
+                Some(command) => v.label_of(command),
                 None => "Automatique".to_string(),
             };
             rows.push(Row::new(
@@ -874,6 +754,10 @@ impl Frontend {
     /// Traite un fichier ou un dossier choisi dans la fenêtre du système.
     pub(super) fn apply_chosen(&mut self, state: &mut LibraryState, pick: Pick, path: PathBuf) {
         match pick {
+            Pick::Patch | Pick::WideProfile => {
+                self.apply_game_file(state, pick, path);
+                return;
+            }
             Pick::GameFolder => state.add_folder(path),
             Pick::Dat => {
                 state.reload_dat(Some(&path));
@@ -954,21 +838,17 @@ impl Frontend {
         true
     }
 
-    /// Entrées de la page ; `next_page` vaut −1, 0 ou 1.
+    /// Position du pointeur et état du bouton gauche, pour les curseurs.
+    pub(super) fn pointer(&self, state: &LibraryState) -> Option<(f32, bool)> {
+        let (_, _, buttons) = self.read_mouse_absolute();
+        state.hover.map(|(x, _)| (x, buttons & 1 != 0))
+    }
+
+    /// Entrées de la page.
     pub(super) fn handle_settings_input(&mut self, state: &mut LibraryState, nav: Nav) {
         state.settings.poll_compiler();
         if self.poll_capture(state) {
             return;
-        }
-        if let Some((id, area)) = state.settings.drag {
-            let (_, _, buttons) = self.read_mouse_absolute();
-            match state.hover {
-                Some((x, _)) if buttons & 1 != 0 => {
-                    let at = (x - area.0) / area.2.max(1.0);
-                    self.apply_setting(state, id, Change::Slide(at));
-                }
-                _ => state.settings.drag = None,
-            }
         }
         if nav.page != 0 {
             let page = step(state.settings.page, PAGES.len(), nav.page);
@@ -976,77 +856,22 @@ impl Frontend {
             return;
         }
         let rows = self.settings_rows(state);
-        let selectable = |i: usize| rows.get(i).is_some_and(|r| r.id.is_some());
-        let v = &mut state.settings;
-        if nav.vertical != 0 {
-            let mut row = v.row;
-            for _ in 0..rows.len() {
-                row = step(row, rows.len(), nav.vertical);
-                if selectable(row) {
-                    break;
-                }
-            }
-            v.row = row;
-            v.cell = 0;
-        }
-        let Some(row) = rows.get(v.row) else {
-            return;
-        };
-        if let Some(id) = row.id {
-            let cells = row.cells();
-            let has_cells = matches!(row.control, Control::Actions(..) | Control::Cells(_));
-            if nav.horizontal != 0 && has_cells {
-                v.cell = step(v.cell.min(cells.max(1) - 1), cells, nav.horizontal);
-            } else if nav.horizontal != 0 && !matches!(row.control, Control::Banner(..)) {
-                self.apply_setting(state, id, Change::Step(nav.horizontal));
+        let click = state.take_click();
+        if let Some((x, y)) = click {
+            if let Some(tab) = Hit::find(&state.hit_tabs, x, y) {
+                state.open_tab(tab);
                 return;
             }
-            if nav.confirm {
-                if has_cells && cells > 0 {
-                    let cell = state.settings.cell.min(cells - 1);
-                    self.apply_setting(state, id, Change::Set(cell));
-                } else if !matches!(row.control, Control::Slider(..) | Control::Actions(..)) {
-                    self.apply_setting(state, id, Change::Step(1));
-                }
+            if let Some(page) = Hit::find(&state.settings.hit_pages, x, y) {
+                state.settings.open_page(page);
                 return;
             }
         }
-        let Some((mx, my)) = state.pending_click.take() else {
-            return;
-        };
-        let k = state.ui_k.max(0.1);
-        let (x, y) = (mx / k, my / k);
-        if let Some(tab) = Hit::find(&state.hit_tabs, x, y) {
-            state.open_tab(tab);
-            return;
+        let pointer = self.pointer(state);
+        let changed = state.settings.list.input(&rows, nav, click, pointer);
+        if let Some((id, change)) = changed {
+            self.apply_setting(state, id, change);
         }
-        if let Some(page) = Hit::find(&state.settings.hit_pages, x, y) {
-            state.settings.open_page(page);
-            return;
-        }
-        // Les commandes sont enregistrées après leur ligne : la dernière zone
-        // qui contient le pointeur est la plus précise.
-        let found = state.settings.hits.iter().rev();
-        let found = found.copied().find(|(a, ..)| hit(*a, 0).contains(x, y));
-        let Some((area, index, change)) = found else {
-            return;
-        };
-        let Some(id) = rows.get(index).and_then(|r| r.id) else {
-            return;
-        };
-        state.settings.row = index;
-        state.settings.cell = match change {
-            Change::Set(cell) if cell < rows[index].cells() => cell,
-            _ => 0,
-        };
-        let change = match change {
-            Change::Slide(_) => {
-                state.settings.drag = Some((id, area));
-                Change::Slide((x - area.0) / area.2.max(1.0))
-            }
-            other => other,
-        };
-        self.apply_setting(state, id, change);
     }
 
     /// Données lues sur le disque ou lancées à l'ouverture d'une catégorie.
@@ -1066,8 +891,8 @@ impl Frontend {
         }
         let v = &mut state.settings;
         let build = PAGES[v.page].0 == Page::Build;
-        if build && v.compilers.is_none() && v.compiler_rx.is_none() {
-            v.compiler_job(|| CompilerMsg::Found(detect_compilers()));
+        if build {
+            v.find_compilers();
         }
     }
 
@@ -1083,7 +908,8 @@ impl Frontend {
         let rows = self.settings_rows(state);
         let (page, _, title) = PAGES[state.settings.page];
         state.settings.hit_pages.clear();
-        state.settings.hits.clear();
+        state.settings.list.hits.clear();
+        state.settings.list.active = state.settings.capture.is_some();
 
         let side = 236.0;
         let mut y = HEADER_H + 20.0;
@@ -1121,246 +947,19 @@ impl Frontend {
         let top = HEADER_H + 76.0;
         let bottom = foot - 12.0;
 
-        // Ligne choisie et défilement par lignes entières.
-        let v = &mut state.settings;
-        v.row = v.row.min(rows.len().saturating_sub(1));
-        while v.row > 0 && rows[v.row].id.is_none() {
-            v.row -= 1;
-        }
-        let heading = v.row > 0 && rows[v.row - 1].id.is_none();
-        v.top = v.top.min(v.row - usize::from(heading));
-        let height = |range: std::ops::RangeInclusive<usize>| -> f32 {
-            rows[range].iter().map(Row::height).sum()
-        };
-        while v.top < v.row && height(v.top..=v.row) > bottom - top {
-            v.top += 1;
-        }
-        let first = v.top;
-
-        let mut y = top;
-        let mut shown = 0;
-        for (i, row) in rows.iter().enumerate().skip(first) {
-            let a = (x, y, w, row.height());
-            if a.1 + a.3 > bottom {
-                break;
-            }
-            self.draw_setting_row(ui, t, state, a, i, row);
-            y += a.3;
-            shown += 1;
-        }
-        if shown < rows.len() {
-            let track = (x + w + 8.0, top, 5.0, bottom - top);
-            let unit = track.3 / rows.len() as f32;
-            ui.rounded(track.0, track.1, track.2, track.3, [2.5; 4], t.panel);
-            let (at, len) = (first as f32 * unit, shown as f32 * unit);
-            ui.rounded(track.0, top + at, track.2, len, [2.5; 4], t.muted);
-        }
+        let hover = state.hover;
+        let list = &mut state.settings.list;
+        list.draw(ui, t, &rows, 0..rows.len(), (x, top, w, bottom), hover);
 
         let fx = x + w + 32.0;
         if figure > 0.0 && page == Page::Image {
             self.draw_format_preview(ui, t, (fx, top, figure, 0.0));
         } else if figure > 0.0 {
-            let button = match rows[state.settings.row].id {
+            let button = match state.settings.list.current(&rows) {
                 Some(Setting::Binding(i)) => Some(i),
                 _ => None,
             };
             draw_pad(ui, t, (fx, top, figure, 0.0), button);
-        }
-    }
-
-    fn draw_setting_row(
-        &self,
-        ui: &Ui,
-        t: &Theme,
-        state: &mut LibraryState,
-        a: Area,
-        index: usize,
-        row: &Row,
-    ) {
-        if row.control == Control::Heading {
-            let bar = (a.0, a.1 + 12.0, a.2, a.3 - 12.0);
-            ui.text(a.0, middle(bar, SUBTITLE), &row.label, SUBTITLE, t.text);
-            return;
-        }
-        let selected = state.settings.row == index;
-        let cell = state.settings.cell;
-        let pad = 18.0;
-        if let Control::Banner(mark, button) = &row.control {
-            let tone = mark.tone(t);
-            let b = (a.0, a.1, a.2, a.3 - 16.0);
-            if selected {
-                let out = (b.0 - 3.0, b.1 - 3.0, b.2 + 6.0, b.3 + 6.0);
-                ui.rounded(out.0, out.1, out.2, out.3, [15.0; 4], t.accent);
-            }
-            ui.rounded(b.0, b.1, b.2, b.3, [12.0; 4], tone.bg);
-            let bw = text_width(button, STRONG) + 40.0;
-            let action = (b.0 + b.2 - bw - 14.0, b.1 + 14.0, bw, b.3 - 28.0);
-            let tw = action.0 - b.0 - pad - 16.0;
-            ui.text(
-                b.0 + pad,
-                b.1 + 19.0,
-                &fit_text(&row.label, STRONG, tw),
-                STRONG,
-                tone.fg,
-            );
-            ui.text(
-                b.0 + pad,
-                b.1 + 44.0,
-                &fit_text(&row.hint, SMALL, tw),
-                SMALL,
-                tone.fg,
-            );
-            draw_button(ui, t, action, button, false, hovered(state, action));
-            state.settings.hits.push((b, index, Change::Select));
-            state.settings.hits.push((action, index, Change::Set(0)));
-            return;
-        }
-
-        if selected {
-            ui.rounded(a.0, a.1, a.2, a.3, [12.0; 4], t.panel);
-            ui.rounded(a.0, a.1 + 12.0, 4.0, a.3 - 24.0, [2.0; 4], t.accent);
-        } else {
-            ui.fill(a.0, a.1 + a.3 - 1.0, a.2, 1.0, t.raised);
-        }
-        state.settings.hits.push((a, index, Change::Select));
-
-        let right = a.0 + a.2 - pad;
-        let cy = a.1 + a.3 * 0.5;
-        let left = match &row.control {
-            Control::Choice(options, on) => {
-                let widths: Vec<f32> = options
-                    .iter()
-                    .map(|o| text_width(o, STRONG) + 28.0)
-                    .collect();
-                let total: f32 = widths.iter().sum::<f32>() + 8.0;
-                let box_x = right - total;
-                let fill = if selected { t.background } else { t.panel };
-                ui.rounded(box_x, cy - 21.0, total, 42.0, [11.0; 4], fill);
-                let mut x = box_x + 4.0;
-                for (i, (label, w)) in options.iter().zip(widths).enumerate() {
-                    let b = (x, cy - 17.0, w, 34.0);
-                    let (style, color) = if i == *on {
-                        ui.rounded(b.0, b.1, b.2, b.3, [8.0; 4], t.text);
-                        (STRONG, t.background)
-                    } else if hovered(state, b) {
-                        (BODY, t.text)
-                    } else {
-                        (BODY, t.muted)
-                    };
-                    ui.text_center(x + w * 0.5, middle(b, style), label, style, color);
-                    state.settings.hits.push((b, index, Change::Set(i)));
-                    x += w;
-                }
-                box_x
-            }
-            Control::Cycle(value) => {
-                let value = fit_text(value, BODY, a.2 * 0.45);
-                let vw = text_width(&value, BODY).max(90.0);
-                let box_x = right - vw - 92.0;
-                let b = (box_x, cy - 21.0, vw + 92.0, 42.0);
-                ui.rounded_border(b.0, b.1, b.2, b.3, [10.0; 4], 1.0, t.line, t.raised);
-                ui.text_center(b.0 + b.2 * 0.5, middle(b, BODY), &value, BODY, t.text);
-                icon_chevron_left(ui, b.0 + 20.0, cy, t.muted);
-                icon_chevron_right(ui, b.0 + b.2 - 20.0, cy, t.muted);
-                let half = b.2 * 0.5;
-                let hits = &mut state.settings.hits;
-                hits.push(((b.0, b.1, half, b.3), index, Change::Step(-1)));
-                hits.push(((b.0 + half, b.1, half, b.3), index, Change::Step(1)));
-                box_x
-            }
-            Control::Toggle(on) => {
-                let b = (right - 54.0, cy - 15.0, 54.0, 30.0);
-                let (border, fill, knob) = match on {
-                    true => (t.accent, t.accent, t.on_accent),
-                    false => (t.muted, t.background, t.muted),
-                };
-                ui.rounded_border(b.0, b.1, b.2, b.3, [15.0; 4], 2.0, border, fill);
-                let kx = if *on { b.0 + 39.0 } else { b.0 + 15.0 };
-                ui.circle(kx, cy, 9.0, knob);
-                let big = (b.0 - 8.0, a.1, b.2 + 16.0, a.3);
-                state
-                    .settings
-                    .hits
-                    .push((big, index, Change::Set(usize::from(!on))));
-                let text = if *on { "Oui" } else { "Non" };
-                let line = (b.0, a.1, b.2, a.3);
-                ui.text_right(b.0 - 14.0, middle(line, BODY), text, BODY, t.muted);
-                b.0 - 60.0
-            }
-            Control::Slider(value, max, text) => {
-                let line = (right - 64.0, a.1, 64.0, a.3);
-                ui.text_right(right, middle(line, STRONG), text, STRONG, t.text);
-                let track = (right - 64.0 - 260.0, cy - 3.0, 244.0, 6.0);
-                let at = *value as f32 / (*max).max(1) as f32;
-                let empty = if selected { t.line } else { t.raised };
-                ui.rounded(track.0, track.1, track.2, track.3, [3.0; 4], empty);
-                let fill = track.2 * at;
-                ui.rounded(track.0, track.1, fill, track.3, [3.0; 4], t.accent);
-                ui.circle(track.0 + fill, cy, 11.0, t.text);
-                let grip = (track.0, a.1, track.2, a.3);
-                state.settings.hits.push((grip, index, Change::Slide(0.0)));
-                track.0 - 12.0
-            }
-            Control::Actions(note, buttons) => {
-                let mut x = right;
-                for (i, label) in buttons.iter().enumerate().rev() {
-                    let w = text_width(label, STRONG) + 32.0;
-                    x -= w;
-                    let b = (x, cy - 21.0, w, 42.0);
-                    if selected && cell.min(buttons.len() - 1) == i {
-                        let out = (b.0 - 2.0, b.1 - 2.0, b.2 + 4.0, b.3 + 4.0);
-                        ui.rounded(out.0, out.1, out.2, out.3, [12.0; 4], t.accent);
-                    }
-                    draw_button(ui, t, b, label, false, hovered(state, b));
-                    state.settings.hits.push((b, index, Change::Set(i)));
-                    x -= 10.0;
-                }
-                if let Some((text, mark)) = note {
-                    let tone = mark.tone(t);
-                    let w = text_width(text, SMALL_STRONG) + 22.0;
-                    let b = (x - w, cy - 14.0, w, 28.0);
-                    ui.rounded(b.0, b.1, b.2, b.3, [7.0; 4], tone.bg);
-                    let ty = middle(b, SMALL_STRONG);
-                    ui.text(b.0 + 11.0, ty, text, SMALL_STRONG, tone.fg);
-                    x = b.0;
-                }
-                x
-            }
-            Control::Cells(cells) => {
-                let w = 210.0;
-                let first = right - cells.len() as f32 * (w + 10.0) + 10.0;
-                for (i, label) in cells.iter().enumerate() {
-                    let b = (first + i as f32 * (w + 10.0), cy - 19.0, w, 38.0);
-                    let focus = selected && cell.min(cells.len() - 1) == i;
-                    let waiting = focus && state.settings.capture.is_some();
-                    let border = match () {
-                        _ if focus => t.accent,
-                        _ if hovered(state, b) => t.muted,
-                        _ => t.line,
-                    };
-                    let thick = if focus { 2.0 } else { 1.0 };
-                    let fill = if waiting { t.accent } else { t.raised };
-                    ui.rounded_border(b.0, b.1, b.2, b.3, [9.0; 4], thick, border, fill);
-                    let (text, color) = match waiting {
-                        true => ("Appuyez…".to_string(), t.on_accent),
-                        false => (fit_text(label, BODY, w - 20.0), t.text),
-                    };
-                    ui.text_center(b.0 + w * 0.5, middle(b, BODY), &text, BODY, color);
-                    state.settings.hits.push((b, index, Change::Set(i)));
-                }
-                first
-            }
-            Control::Heading | Control::Banner(..) => right,
-        };
-
-        let tw = left - a.0 - pad - 16.0;
-        let label = fit_text(&row.label, STRONG, tw);
-        if row.hint.is_empty() {
-            ui.text(a.0 + pad, middle(a, STRONG), &label, STRONG, t.text);
-        } else {
-            ui.text(a.0 + pad, cy - 17.0, &label, STRONG, t.text);
-            let hint = fit_text(&row.hint, SMALL, tw);
-            ui.text(a.0 + pad, cy + 7.0, &hint, SMALL, t.muted);
         }
     }
 
@@ -1386,38 +985,7 @@ impl Frontend {
         } else {
             inner * 0.75 / 256.0
         };
-        let cx = gx + gw * 0.5;
-        ui.fill(gx, sy, gw, h, (84, 150, 214));
-        ui.circle(
-            cx + 70.0 * unit,
-            sy + h * 0.24,
-            15.0 * unit,
-            (250, 222, 130),
-        );
-        let ground = sy + h * 0.78;
-        for (at, half, top, color) in [
-            (-62.0, 60.0, 0.34, (58, 122, 92)),
-            (40.0, 78.0, 0.48, (76, 146, 104)),
-            (-118.0, 44.0, 0.52, (76, 146, 104)),
-            (132.0, 40.0, 0.4, (58, 122, 92)),
-        ] {
-            let peak = cx + at * unit;
-            let (l, r) = (peak - half * unit, peak + half * unit);
-            let (l, r) = (l.max(gx), r.min(gx + gw));
-            if l < peak && peak < r {
-                ui.polygon(&[(l, ground), (peak, sy + h * top), (r, ground)], color);
-            }
-        }
-        ui.fill(gx, ground, gw, sy + h - ground, (146, 92, 58));
-        ui.fill(gx, ground, gw, 5.0, (104, 178, 92));
-        ui.rounded(
-            cx - 8.0 * unit,
-            ground - 22.0 * unit,
-            16.0 * unit,
-            22.0 * unit,
-            [3.0; 4],
-            (214, 76, 64),
-        );
+        draw_scene(ui, (gx, sy, gw, h), unit);
         if self.settings.filter == crate::FilterMode::Scanlines {
             let mut line = sy;
             while line < sy + h {
@@ -1431,13 +999,41 @@ impl Frontend {
     }
 }
 
-/// Navigation demandée par le clavier ou la manette.
-#[derive(Debug, Clone, Copy, Default)]
-pub(super) struct Nav {
-    pub(super) vertical: i32,
-    pub(super) horizontal: i32,
-    pub(super) page: i32,
-    pub(super) confirm: bool,
+/// Décor d'un jeu imaginaire ; `unit` est la taille d'un pixel du jeu.
+pub(super) fn draw_scene(ui: &Ui, a: Area, unit: f32) {
+    let (gx, sy, gw, h) = a;
+    let cx = gx + gw * 0.5;
+    ui.fill(gx, sy, gw, h, (84, 150, 214));
+    ui.circle(
+        cx + 70.0 * unit,
+        sy + h * 0.24,
+        15.0 * unit,
+        (250, 222, 130),
+    );
+    let ground = sy + h * 0.78;
+    for (at, half, top, color) in [
+        (-62.0, 60.0, 0.34, (58, 122, 92)),
+        (40.0, 78.0, 0.48, (76, 146, 104)),
+        (-118.0, 44.0, 0.52, (76, 146, 104)),
+        (132.0, 40.0, 0.4, (58, 122, 92)),
+    ] {
+        let peak = cx + at * unit;
+        let (l, r) = (peak - half * unit, peak + half * unit);
+        let (l, r) = (l.max(gx), r.min(gx + gw));
+        if l < peak && peak < r {
+            ui.polygon(&[(l, ground), (peak, sy + h * top), (r, ground)], color);
+        }
+    }
+    ui.fill(gx, ground, gw, sy + h - ground, (146, 92, 58));
+    ui.fill(gx, ground, gw, 5.0, (104, 178, 92));
+    ui.rounded(
+        cx - 8.0 * unit,
+        ground - 22.0 * unit,
+        16.0 * unit,
+        22.0 * unit,
+        [3.0; 4],
+        (214, 76, 64),
+    );
 }
 
 /// Manette dessinée ; `button` est mis en valeur.
@@ -1492,20 +1088,6 @@ fn draw_pad(ui: &Ui, t: &Theme, a: Area, button: Option<usize>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sliders_and_lists_stay_in_range() {
-        assert_eq!(slide(Change::Step(-1), 3, 100, 5), 0);
-        assert_eq!(slide(Change::Step(1), 98, 100, 5), 100);
-        assert_eq!(slide(Change::Slide(-2.0), 50, 100, 5), 0);
-        assert_eq!(slide(Change::Slide(0.52), 50, 100, 5), 50);
-        assert_eq!(slide(Change::Slide(9.0), 50, 100, 5), 100);
-        assert_eq!(slide(Change::Slide(0.5), 0, 16, 1), 8);
-        assert_eq!(pick(Change::Step(-1), 0, 4), 3);
-        assert_eq!(pick(Change::Step(1), 3, 4), 0);
-        assert_eq!(pick(Change::Set(9), 0, 4), 3);
-        assert_eq!(pick(Change::Select, 2, 4), 2);
-    }
 
     #[test]
     fn a_held_key_is_not_a_new_press() {

@@ -713,6 +713,17 @@ struct Settings {
     jobs: u8,
     /// Base de noms locale (DAT).
     dat: Option<PathBuf>,
+    /// Réglages généraux mis de côté pendant un jeu qui a les siens : ce sont
+    /// eux qui sont enregistrés.
+    shared_image: Option<ImageSound>,
+}
+
+/// Image et volume, communs ou propres à un jeu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ImageSound {
+    aspect: AspectMode,
+    filter: FilterMode,
+    volume: u8,
 }
 
 /// Rembobinage : durées proposées, et un état gardé toutes les 12 images.
@@ -773,11 +784,26 @@ impl Default for Settings {
             opt_level: OptLevel::default(),
             jobs: 0,
             dat: None,
+            shared_image: None,
         }
     }
 }
 
 impl Settings {
+    fn image_sound(&self) -> ImageSound {
+        ImageSound {
+            aspect: self.aspect,
+            filter: self.filter,
+            volume: self.volume,
+        }
+    }
+
+    fn set_image_sound(&mut self, image: ImageSound) {
+        self.aspect = image.aspect;
+        self.filter = image.filter;
+        self.volume = image.volume;
+    }
+
     fn parse(text: &str) -> Self {
         let mut s = Self::default();
         for line in text.lines() {
@@ -856,12 +882,13 @@ impl Settings {
     }
 
     fn serialize(&self) -> String {
+        let image = self.shared_image.unwrap_or(self.image_sound());
         let mut out = format!(
             "internal_res={}\nfilter={}\nwindow_preset={}\naspect={}\nfullscreen={}\nshow_ips={}\nws_sprites={}\naudio_enabled={}\ntheme={}\n",
             self.internal_res,
-            self.filter.config_value(),
+            image.filter.config_value(),
             self.window_preset,
-            self.aspect.config_value(),
+            image.aspect.config_value(),
             if self.fullscreen { 1 } else { 0 },
             if self.show_ips { 1 } else { 0 },
             self.ws_sprites,
@@ -880,7 +907,7 @@ impl Settings {
         let opt_level = OPT_LEVELS.iter().find(|(l, ..)| *l == self.opt_level);
         out.push_str(&format!(
             "volume={}\naudio_delay={}\nmute_background={}\nvsync={}\nrewind_seconds={}\nui_size={}\nport1={}\nport2={}\nopt_level={}\njobs={}\n",
-            self.volume,
+            image.volume,
             self.audio_delay,
             u8::from(self.mute_background),
             u8::from(self.vsync),
@@ -1055,6 +1082,25 @@ fn discover_shader_presets() -> Vec<ShaderPresetEntry> {
     scan_shader_presets_in(&parent.join("shaders"))
 }
 
+/// Dossier de ce jeu sous `<config>/<kind>/` : nom du fichier simplifié et
+/// empreinte du chemin.
+fn game_dir(kind: &str, rom: &Path) -> Option<PathBuf> {
+    let base = config_path()?.parent()?.join(kind);
+    let raw = rom.file_stem().and_then(|s| s.to_str()).unwrap_or("rom");
+    let simple = |c: char| match c {
+        '-' | '_' => c,
+        c if c.is_ascii_alphanumeric() => c,
+        _ => '_',
+    };
+    let stem: String = raw.chars().map(simple).take(40).collect();
+    let hash = library::path_seed(rom) as u32;
+    Some(base.join(format!("{stem}-{hash:08x}")))
+}
+
+fn state_slot(dir: &Path, slot: usize) -> PathBuf {
+    dir.join(format!("slot{}.state", slot + 1))
+}
+
 /// Ce qu'on demande à l'utilisateur de choisir dans la fenêtre du système.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pick {
@@ -1062,10 +1108,13 @@ enum Pick {
     Dat,
     Compiler,
     Firmware(Coprocessor),
+    /// Pour le jeu dont la fiche est ouverte.
+    Patch,
+    WideProfile,
 }
 
 impl Pick {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 9] = [
         Self::GameFolder,
         Self::Dat,
         Self::Compiler,
@@ -1073,6 +1122,8 @@ impl Pick {
         Self::Firmware(Coprocessor::Dsp2),
         Self::Firmware(Coprocessor::Dsp3),
         Self::Firmware(Coprocessor::Dsp4),
+        Self::Patch,
+        Self::WideProfile,
     ];
 }
 
@@ -1171,6 +1222,8 @@ pub struct Frontend {
     gamepad_names: [String; 8],
     next_gamepad_scan: Instant,
     port_devices: [InputDevice; 2],
+    /// Ports réglés pour ce jeu seulement.
+    local_ports: [bool; 2],
     input_debug: bool,
     debug_last_input: u16,
     debug_last_scancodes: [u64; 8],
@@ -1354,6 +1407,7 @@ impl Frontend {
                 h: h as f32,
             },
             port_devices: settings.ports,
+            local_ports: [false; 2],
             settings,
             menu_open: false,
             menu_selected: 0,
@@ -1476,38 +1530,12 @@ impl Frontend {
     /// Définit le répertoire des slots de save states pour cette ROM
     /// (`<config>/states/<stem>-<hash>/slotN.state`).
     pub fn set_state_dir_for_rom(&mut self, rom: &Path) {
-        let Some(cfg) = crate::config_path() else {
-            return;
-        };
-        let Some(parent) = cfg.parent() else {
-            return;
-        };
-        let raw = rom.file_stem().and_then(|s| s.to_str()).unwrap_or("rom");
-        let stem: String = raw
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .take(40)
-            .collect();
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in rom.to_string_lossy().as_bytes() {
-            h ^= u64::from(*b);
-            h = h.wrapping_mul(0x0000_0100_0000_01b3);
-        }
-        let dir_name = format!("{stem}-{:08x}", h as u32);
-        self.state_dir = Some(parent.join("states").join(&dir_name));
-        self.replay_dir = Some(parent.join("replays").join(dir_name));
+        self.state_dir = game_dir("states", rom);
+        self.replay_dir = game_dir("replays", rom);
     }
 
     fn state_slot_path(&self, slot: usize) -> Option<PathBuf> {
-        self.state_dir
-            .as_ref()
-            .map(|d| d.join(format!("slot{}.state", slot + 1)))
+        self.state_dir.as_ref().map(|d| state_slot(d, slot))
     }
 
     /// Ouvre le choix de dossier ou de fichier du système ; la réponse arrive

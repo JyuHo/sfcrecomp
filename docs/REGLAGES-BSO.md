@@ -350,7 +350,7 @@ Pour tester un fichier :
 sfcrecomp run --widescreen --bso mon_profil.bso rom.sfc
 ```
 
-ou dans la bibliothèque : sélectionner la ROM → `E` (éditeur BSO) → régler
+ou dans la bibliothèque : sélectionner la ROM → `E` (onglet Écran large) → régler
 les lignes aux flèches → `Entrée` pour écrire le `.bso` canonique. Voir aussi
 [PATTERNS-WIDESCREEN.md](PATTERNS-WIDESCREEN.md) pour les patterns P1–P16 et
 [OUTILS-AUTEUR.md](OUTILS-AUTEUR.md) pour les scripts d'entrées et captures.

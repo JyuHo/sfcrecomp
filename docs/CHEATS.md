@@ -90,6 +90,15 @@ gg:135C-7B85  % commentaire en fin de ligne
 par:7E00107F, par:7E001163
 ```
 
+La fiche du jeu, onglet **Triches**, modifie `<rom>.cheats` ligne par ligne et
+garde le reste du fichier. Un code désactivé commence par `#off `, et le
+commentaire en fin de ligne lui sert de nom :
+
+```text
+7E001063 # Vies illimitées
+#off 135C-7B85 # Saut haut
+```
+
 Découverte automatique : si aucun `--cheat` n'est fourni, un fichier
 `<rom>.cheats` à côté de la ROM est chargé (comme `<rom>.bso` et les patches).
 Le lancement d'un jeu depuis la bibliothèque charge toujours `<rom>.cheats`
@@ -98,8 +107,7 @@ stderr fenêtré) avec leur type, adresse et valeur décodées.
 
 ## Limites actuelles
 
-- Pas encore d'ajout/toggle de codes dans l'overlay F1 ou la bibliothèque :
-  les codes viennent de `--cheat`, `--cheat-file` ou `<rom>.cheats`.
+- Les codes ne se changent pas pendant la partie (menu `F1`).
 - Pas de codes Game Boy/Genesis (formats SNES uniquement), pas de code
   « compare byte » Game Genie, pas de PAR 16/24 bits composite automatique.
 - Les écritures PAR passent par le bus CPU (une adresse non mappée ou en

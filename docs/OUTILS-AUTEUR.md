@@ -170,14 +170,11 @@ et `--recompiled` (le `.bso`/`--widescreen` sont réappliqués après
 
 ## 3 quater. Éditeur BSO dans la bibliothèque
 
-Touche `E` (ou clic sur la ligne `BSO Widescreen` de la fiche) : ouvre
-l'éditeur du `.bso` de la ROM sélectionnée (`<rom>.bso` ou fichier
-découvert existant). Chaque ligne se règle aux flèches gauche/droite (ou
-par clic) ; `Entrée` enregistre le format canonique
-(`w s W S i I o p b B c C m`), `Échap` annule. Utile pour préparer un
-profil (`w1`, `W48`, `b3`/`B3`, `c0`/`C0`, `s0`, `i1`, `I128`…) sans éditer
-le fichier à la main ; voir [REGLAGES-BSO.md](REGLAGES-BSO.md) pour l'effet
-détaillé de chaque clé. Capture de contrôle : `SFCRECOMP_UI_START=bso`.
+Touche `E` : ouvre l'onglet **Écran large** de la fiche du jeu. Chaque réglage
+est enregistré aussitôt dans `<rom>.bso` sous sa forme canonique
+(`w s W S i I o p b B c C m`) ; « Réglages avancés » donne accès à toutes les
+clés, décrites dans [REGLAGES-BSO.md](REGLAGES-BSO.md). Capture de contrôle :
+`SFCRECOMP_UI_START=jeu:1`.
 
 ## 3 quinquies. Désassembleur 65816 et breakpoints (M5-D)
 

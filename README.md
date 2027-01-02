@@ -60,30 +60,22 @@ SDL3. M3 complète l'APU, l'audio, les entrées et les sauvegardes :
   [docs/TESTING.md](docs/TESTING.md).
 
 Interface graphique (option A, UI maison SDL3 en Rust) :
-- fenêtre **Bibliothèque & inspecteur C11** : recherche, filtres
-  région/favoris, tri, grille virtualisée avec illustrations cartouche
-  procédurales, badges `C11`/`BSO 16:9`, fiche détaillée (mapping, checksum,
-  taille, CRC32, DAT local optionnel via `SFCRECOMP_DAT`, BSO widescreen,
-  patch, statut AOT), boutons `Jouer (Entrée)` et `Recompiler (C11)` ;
-  `Jouer` utilise automatiquement le backend C11 si un projet compilé existe
-  pour la ROM (repli interpréteur sinon), sélection manuelle du projet C11
-  (`P`) ; codes de triche Game Genie / Pro Action Replay (`--cheat`,
-  `--cheat-file`, `<rom>.cheats`, voir [docs/CHEATS.md](docs/CHEATS.md)) ; éditeur `.bso` par jeu (`E` ou clic sur `BSO Widescreen`), clés
-  `o`/`p`/ratio appliquées à l'affichage (recadrage 216/224 lignes, PAR 8:7,
-  bandes centrées hors 16:9) ; replays déterministes (`F10`/`F12` en GUI,
-  `--replay-save`/`--replay-load` en headless, voir
-  [docs/REPLAY.md](docs/REPLAY.md)) ;
+- **bibliothèque** : recherche, filtres, favoris, tri, fiche du jeu choisi,
+  thèmes sombre et clair ;
+- **fiche par jeu** : moteur (code C ou interpréteur), patch, ports, image et
+  son, profil d'écran large `.bso`, triches Game Genie et Pro Action Replay
+  (voir [docs/CHEATS.md](docs/CHEATS.md)), sauvegardes, projet C ;
+- **page Recompilation** : avancement réel, file d'attente, projets compilés ;
+- **réglages complets** : image, son, manettes et touches, fichiers,
+  compilateur, interface ;
 - **overlay F1 en jeu** translucide à 5 onglets (Vidéo, Entrées, Audio,
   Recompilateur, Raccourcis) : résolution/filtre/aspect, mode sprites BSO,
   ports manette/souris/multitap/SuperScope, audio, télémétrie IPS ;
 - **viewers debug en jeu (F6)** : VRAM (tuiles 2/4/8bpp et Mode 7), OAM
   (128 sprites + aperçu), CGRAM (256 couleurs), en lecture seule ;
 - **replays déterministes** : enregistrement/lecture en jeu (`F10`/`F12`,
-  état initial inclus) et en headless (`--replay-save`/`--replay-load`) ;
-- **pipeline de recompilation AOT** : modale de suivi avec progression réelle
-  par étape/fichier, télémétrie, logs, annulation coopérative, exécution en
-  arrière-plan avec file d'attente (`R` sur une autre ROM, badge `AOT` dans
-  l'en-tête) et journal `recompile.log` consultable (`J`/Statut AOT) ;
+  état initial inclus) et en headless (`--replay-save`/`--replay-load`), voir
+  [docs/REPLAY.md](docs/REPLAY.md) ;
 - **backend graphique OpenGL 3.3 core** chargé dynamiquement via `SDL_GL_*`
   (repli automatique `SDL_Renderer` si indisponible, forcé par
   `SFCRECOMP_BACKEND=sdl`) et **shaders multi-passes RetroArch `.glslp`**

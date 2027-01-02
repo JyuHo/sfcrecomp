@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,15 +26,24 @@ use sfcrecomp_core::widescreen::{
     parse_bso,
 };
 
+mod build_page;
+mod game_page;
 mod home;
+mod rows;
 mod settings_page;
-
-use settings_page::{Nav, SettingsView};
 
 use self::home::{ADD_FOLDER, FILTERS, Filter, Sort};
 use super::gl::Shape;
 use super::text::{Face, TextStyle, display_text, fit_text, text_width};
-use super::{DebugPage, DebugVramFormat, FRect, Frontend, InputDevice, SDL_EVENT_QUIT};
+use super::{
+    AspectMode, DebugPage, DebugVramFormat, FRect, FilterMode, Frontend, ImageSound, InputDevice,
+    PORT_DEVICES, SDL_EVENT_QUIT,
+};
+use build_page::BuildView;
+use game_page::{GameKeys, GameView};
+use rows::Nav;
+use settings_page::SettingsView;
+use sfcrecomp_recomp::codegen::ABI_VERSION;
 
 // Scancodes SDL3 utilisés par la bibliothèque.
 const SC_E: c_int = 8;
@@ -104,8 +114,6 @@ fn epoch_seconds() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
-
-type PipelineCard = (&'static str, String, &'static str, (u8, u8, u8));
 
 fn fold_ascii(c: char) -> char {
     match c {
@@ -182,9 +190,100 @@ struct LibraryPrefs {
     projects: BTreeMap<String, String>,
     /// Dernière partie de chaque jeu (secondes depuis 1970).
     recent: BTreeMap<String, u64>,
+    /// Réglages propres à un jeu.
+    games: BTreeMap<String, GamePrefs>,
+}
+
+/// Réglages propres à un jeu ; une valeur absente suit les réglages généraux.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct GamePrefs {
+    ports: [Option<InputDevice>; 2],
+    image: Option<ImageSound>,
+    /// Émulation intégrée du DSP-1, même si son firmware est présent.
+    builtin_dsp: bool,
+    /// Patch choisi ; un chemin vide n'en applique aucun.
+    patch: Option<PathBuf>,
+}
+
+impl GamePrefs {
+    /// Champs `clé=valeur` séparés par des tabulations.
+    fn from_text(text: &str) -> Self {
+        let mut game = Self::default();
+        let mut image = (None, None, None);
+        for field in text.split('\t') {
+            let Some((key, value)) = field.split_once('=') else {
+                continue;
+            };
+            match key {
+                "port1" | "port2" => {
+                    let found = PORT_DEVICES.iter().find(|(_, id, _)| *id == value);
+                    game.ports[usize::from(key == "port2")] = found.map(|(device, ..)| *device);
+                }
+                "aspect" => image.0 = AspectMode::from_config(value),
+                "filter" => image.1 = FilterMode::from_config(value),
+                "volume" => image.2 = value.parse().ok().map(|n: u8| n.min(100)),
+                "dsp" => game.builtin_dsp = value == "integre",
+                "patch" => game.patch = Some(PathBuf::from(value)),
+                _ => {}
+            }
+        }
+        if let (Some(aspect), Some(filter), Some(volume)) = image {
+            game.image = Some(ImageSound {
+                aspect,
+                filter,
+                volume,
+            });
+        }
+        game
+    }
+
+    fn to_text(&self) -> String {
+        let mut fields = Vec::new();
+        for (i, port) in self.ports.iter().enumerate() {
+            if let Some((_, id, _)) = PORT_DEVICES.iter().find(|(d, ..)| Some(*d) == *port) {
+                fields.push(format!("port{}={id}", i + 1));
+            }
+        }
+        if let Some(image) = &self.image {
+            fields.push(format!("aspect={}", image.aspect.config_value()));
+            fields.push(format!("filter={}", image.filter.config_value()));
+            fields.push(format!("volume={}", image.volume));
+        }
+        if self.builtin_dsp {
+            fields.push("dsp=integre".to_string());
+        }
+        if let Some(patch) = &self.patch {
+            fields.push(format!("patch={}", patch.display()));
+        }
+        fields.join("\t")
+    }
 }
 
 impl LibraryPrefs {
+    fn game(&self, rom: &Path) -> GamePrefs {
+        let game = self.games.get(&rom_pref_key(rom));
+        game.cloned().unwrap_or_default()
+    }
+
+    fn set_game(&mut self, rom: &Path, game: GamePrefs) {
+        let key = rom_pref_key(rom);
+        if game == GamePrefs::default() {
+            self.games.remove(&key);
+        } else {
+            self.games.insert(key, game);
+        }
+        self.save();
+    }
+
+    /// Patch appliqué à ce jeu : celui qui est choisi, sinon celui qui porte
+    /// le même nom.
+    fn patch_for(&self, rom: &Path) -> Option<PathBuf> {
+        match self.game(rom).patch {
+            Some(patch) => Some(patch).filter(|p| !p.as_os_str().is_empty()),
+            None => discover_patch(rom).map(|m| m.path),
+        }
+    }
+
     fn from_text(text: &str) -> Self {
         let mut prefs = Self::default();
         for raw in text.lines() {
@@ -203,6 +302,13 @@ impl LibraryPrefs {
                     if let Ok(at) = at.parse() {
                         prefs.recent.insert(rom.to_string(), at);
                     }
+                }
+                continue;
+            }
+            if let Some(v) = raw.strip_prefix("jeu=") {
+                if let Some((rom, game)) = v.split_once('\t') {
+                    let game = GamePrefs::from_text(game);
+                    prefs.games.insert(rom.to_string(), game);
                 }
                 continue;
             }
@@ -241,6 +347,9 @@ impl LibraryPrefs {
         }
         for (rom, at) in &self.recent {
             out.push_str(&format!("recent={at}\t{rom}\n"));
+        }
+        for (rom, game) in &self.games {
+            out.push_str(&format!("jeu={rom}\t{}\n", game.to_text()));
         }
         out
     }
@@ -302,7 +411,7 @@ fn walk_roms(dir: &Path, depth: usize, out: &mut BTreeSet<PathBuf>) {
     }
 }
 
-fn path_seed(path: &Path) -> u64 {
+pub(super) fn path_seed(path: &Path) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in path.to_string_lossy().as_bytes() {
         h ^= u64::from(b);
@@ -381,8 +490,7 @@ fn entry_flags(rom: &Path, prefs: &LibraryPrefs) -> EntryFlags {
     let compiled = effective_project_dir(rom, prefs).is_some();
     EntryFlags {
         compiled,
-        available: compiled
-            || compiled_project_dir(rom).is_some_and(|d| d.join("manifest.json").is_file()),
+        available: compiled || compiled_project_dir(rom).is_some_and(|d| project_usable(&d)),
         wide: discover_bso(rom).is_some(),
     }
 }
@@ -402,6 +510,10 @@ struct DetailInfo {
     /// Raison pour laquelle le jeu ne peut pas être lancé.
     problem: Option<String>,
     seed: u64,
+}
+
+fn unsupported_message(chip: impl std::fmt::Display) -> String {
+    format!("La puce {chip} n’est pas encore prise en charge. Ce jeu ne peut pas être lancé.")
 }
 
 fn bso_width_label(width: u16) -> String {
@@ -469,31 +581,9 @@ fn dat_label(
     }
 }
 
+/// Dossier où ce jeu est recompilé.
 fn compiled_project_dir(rom: &Path) -> Option<PathBuf> {
-    let config = crate::config_path()?;
-    let base = config.parent()?.join("recompiled");
-    let raw_stem = rom.file_stem().and_then(|s| s.to_str()).unwrap_or("rom");
-    let stem: String = raw_stem
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(40)
-        .collect();
-    let h = path_seed(rom) as u32;
-    Some(base.join(format!("{stem}-{h:08x}")))
-}
-
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    a == b
-        || match (a.canonicalize(), b.canonicalize()) {
-            (Ok(x), Ok(y)) => x == y,
-            _ => false,
-        }
+    super::game_dir("recompiled", rom)
 }
 
 fn rom_pref_key(rom: &Path) -> String {
@@ -508,14 +598,10 @@ fn effective_project_dir(rom: &Path, prefs: &LibraryPrefs) -> Option<PathBuf> {
         Some("") => None,
         Some(dir) => {
             let path = PathBuf::from(dir);
-            path.join("manifest.json").is_file().then_some(path)
+            project_usable(&path).then_some(path)
         }
-        None => compiled_project_dir(rom).filter(|d| d.join("manifest.json").is_file()),
+        None => compiled_project_dir(rom).filter(|d| project_usable(d)),
     }
-}
-
-fn recompile_log_path_for(rom: &Path, prefs: &LibraryPrefs) -> Option<PathBuf> {
-    effective_project_dir(rom, prefs).map(|d| d.join("recompile.log"))
 }
 
 /// Écrit le journal de recompilation dans `<projet>/recompile.log`.
@@ -548,15 +634,6 @@ fn queue_recompile_entry(queue: &mut VecDeque<(PathBuf, String)>, rom: &Path, na
     }
     queue.push_back((rom.to_path_buf(), name.to_string()));
     true
-}
-
-/// Libellé compact du badge d'état de recompilation dans l'en-tête.
-fn recompile_badge_label(percent: u8, queued: usize) -> String {
-    if queued > 0 {
-        format!("AOT {}% (+{queued})", percent.min(100))
-    } else {
-        format!("AOT {}%", percent.min(100))
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -605,6 +682,18 @@ fn json_u64_field(text: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Vrai si cette version peut charger le projet. Le début du manifeste suffit :
+/// la liste des blocs, bien plus longue, vient après.
+fn project_usable(dir: &Path) -> bool {
+    let mut head = Vec::new();
+    let read = fs::File::open(dir.join("manifest.json"))
+        .and_then(|file| file.take(4096).read_to_end(&mut head));
+    let head = String::from_utf8_lossy(&head);
+    read.is_ok()
+        && json_u64_field(&head, "abi_version") == Some(u64::from(ABI_VERSION))
+        && json_string_field(&head, "library").is_some_and(|lib| dir.join(lib).is_file())
+}
+
 fn read_project_summary(dir: &Path) -> Option<ProjectSummary> {
     let text = fs::read_to_string(dir.join("manifest.json")).ok()?;
     let title = json_string_field(&text, "title").unwrap_or_else(|| "?".to_string());
@@ -621,48 +710,26 @@ fn read_project_summary(dir: &Path) -> Option<ProjectSummary> {
     })
 }
 
-#[derive(Debug, Clone)]
-enum ProjectChoiceKind {
-    Auto,
-    Interpreter,
-    Project { dir: PathBuf, compatible: bool },
-}
-
-type ProjectBadge = (String, (u8, u8, u8), (u8, u8, u8));
-
-#[derive(Debug, Clone)]
-struct ProjectChoice {
-    label: String,
-    detail: String,
-    badge: Option<ProjectBadge>,
-    kind: ProjectChoiceKind,
-    current: bool,
-}
-
-struct ProjectPickerState {
-    rom: PathBuf,
-    title: String,
-    choices: Vec<ProjectChoice>,
-    selected: usize,
-    scroll: usize,
-    hits: Vec<Hit>,
-    hit_use: Option<Hit>,
-    hit_cancel: Option<Hit>,
-    hit_close: Option<Hit>,
-}
-
-struct LogViewerState {
-    title: String,
-    path: PathBuf,
-    lines: Vec<String>,
-    scroll: usize,
-    hit_close: Option<Hit>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LibView {
     Library,
+    Build,
     Settings,
+    /// Fiche d'un jeu, ouverte depuis la bibliothèque.
+    Game,
+}
+
+/// Jeu à lancer, avec l'emplacement de sauvegarde à reprendre.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Launch {
+    rom: PathBuf,
+    slot: Option<usize>,
+}
+
+impl From<PathBuf> for Launch {
+    fn from(rom: PathBuf) -> Self {
+        Self { rom, slot: None }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -697,13 +764,13 @@ impl Hit {
 
 #[derive(Debug, Clone)]
 struct RecompileOutcome {
-    library: String,
     compiler: String,
 }
 
 enum RecompileMsg {
     Progress(sfcrecomp_recomp::RecompileProgress),
     Done(Result<RecompileOutcome, String>),
+    Cancelled,
 }
 
 struct RecompileJob {
@@ -715,7 +782,7 @@ struct RecompileJob {
     progress: sfcrecomp_recomp::RecompileProgress,
     logs: Vec<String>,
     finished: Option<Result<RecompileOutcome, String>>,
-    elapsed: Option<f32>,
+    elapsed: f32,
 }
 
 impl RecompileJob {
@@ -763,36 +830,14 @@ struct LibraryState {
     prev_pad: u16,
     recompile_job: Option<RecompileJob>,
     recompile_queue: VecDeque<(PathBuf, String)>,
-    pipeline_open: bool,
-    pipeline_show_logs: bool,
-    hit_pipeline_close: Option<Hit>,
-    hit_pipeline_cancel: Option<Hit>,
-    hit_pipeline_logs: Option<Hit>,
-    bso_editor: Option<BsoEditorState>,
-    hit_bso: Option<Hit>,
-    hit_projects: Option<Hit>,
+    build: BuildView,
+    game: Option<GameView>,
+    hit_sheet: Option<Hit>,
     hit_engine: [Option<Hit>; 2],
-    log_viewer: Option<LogViewerState>,
-    project_picker: Option<ProjectPickerState>,
     /// Base d'identification locale optionnelle (`SFCRECOMP_DAT`).
     dat: Option<RomDatabase>,
     dat_note: String,
     frames: u64,
-}
-
-const BSO_EDITOR_ROWS: usize = 13;
-
-#[derive(Debug, Clone)]
-struct BsoEditorState {
-    rom: PathBuf,
-    title: String,
-    config: WidescreenConfig,
-    selected: usize,
-    hits: Vec<Hit>,
-    hit_save: Option<Hit>,
-    hit_cancel: Option<Hit>,
-    hit_close: Option<Hit>,
-    message: Option<String>,
 }
 
 fn cycle_choice<T: Copy + PartialEq>(choices: &[T], current: T, dir: i32) -> T {
@@ -996,19 +1041,30 @@ fn bso_adjust_row(cfg: &mut WidescreenConfig, row: usize, dir: i32) {
     }
 }
 
-fn bso_editor_path(rom: &Path) -> PathBuf {
-    discover_bso(rom).unwrap_or_else(|| rom.with_extension("bso"))
+/// Écrit un fichier en entier ou pas du tout.
+fn write_atomic(path: &Path, text: &str) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    let fail = |e: std::io::Error| format!("Impossible d’écrire {} : {e}", path.display());
+    fs::write(&tmp, text).map_err(fail)?;
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        fail(e)
+    })
 }
 
-fn bso_editor_save(editor: &BsoEditorState) -> Result<PathBuf, String> {
-    let path = bso_editor_path(&editor.rom);
-    let tmp = path.with_extension("bso.tmp");
-    let text = format!("{}\n", editor.config.to_bso_string());
-    fs::write(&tmp, text).map_err(|e| format!("écriture {} : {e}", tmp.display()))?;
-    fs::rename(&tmp, &path).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("renommage {} : {e}", path.display())
-    })?;
+/// Enregistre le profil d'écran large du jeu. Un fichier écrit à la main ou
+/// fourni avec le jeu est gardé une fois pour toutes dans `.bso.bak`.
+fn save_bso(rom: &Path, config: &WidescreenConfig) -> Result<PathBuf, String> {
+    let path = discover_bso(rom).unwrap_or_else(|| rom.with_extension("bso"));
+    let backup = path.with_extension("bso.bak");
+    let ours = |text: String| text.trim() == parse_bso(&text).config.to_bso_string();
+    if path.is_file() && !backup.exists() && !fs::read_to_string(&path).is_ok_and(ours) {
+        fs::copy(&path, &backup)
+            .map_err(|e| format!("Impossible d’écrire {} : {e}", backup.display()))?;
+    }
+    write_atomic(&path, &format!("{}\n", config.to_bso_string()))?;
     Ok(path)
 }
 
@@ -1056,17 +1112,10 @@ impl LibraryState {
             prev_pad: 0,
             recompile_job: None,
             recompile_queue: VecDeque::new(),
-            pipeline_open: false,
-            pipeline_show_logs: false,
-            hit_pipeline_close: None,
-            hit_pipeline_cancel: None,
-            hit_pipeline_logs: None,
-            bso_editor: None,
-            hit_bso: None,
-            hit_projects: None,
+            build: BuildView::default(),
+            game: None,
+            hit_sheet: None,
             hit_engine: [None; 2],
-            log_viewer: None,
-            project_picker: None,
             dat,
             dat_note,
             frames: 0,
@@ -1075,16 +1124,46 @@ impl LibraryState {
         st
     }
 
-    /// Onglets de l'en-tête : bibliothèque, réglages, recompilation en cours.
+    /// Clic en attente, en unités logiques.
+    fn take_click(&mut self) -> Option<(f32, f32)> {
+        let k = self.ui_k.max(0.1);
+        self.pending_click.take().map(|(x, y)| (x / k, y / k))
+    }
+
+    /// Onglets de l'en-tête : bibliothèque, réglages, recompilation.
     fn open_tab(&mut self, tab: usize) {
         self.search_focused = false;
+        self.game = None;
         match tab {
             0 => self.view = LibView::Library,
             1 => {
                 self.view = LibView::Settings;
                 self.settings.refresh();
             }
-            _ => self.pipeline_open = true,
+            _ => {
+                self.view = LibView::Build;
+                self.build.open();
+            }
+        }
+    }
+
+    /// Choisit ce jeu dans la grille, en levant le filtre s'il le cache.
+    fn select_game(&mut self, rom: &Path) {
+        let find = |state: &Self| {
+            let mut shown = state.filtered.iter();
+            shown.position(|&i| state.entries[i].path == rom)
+        };
+        let mut found = find(self);
+        if found.is_none() {
+            self.filter = 0;
+            self.search.clear();
+            self.search_display.clear();
+            self.rebuild();
+            found = find(self);
+        }
+        if let Some(pos) = found {
+            self.selected = pos;
+            self.detail_for = None;
         }
     }
 
@@ -1228,20 +1307,22 @@ impl LibraryState {
 
     /// Déplace la sélection de `rows` lignes (molette).
     fn scroll_by(&mut self, rows: isize) {
-        if self.view == LibView::Settings {
-            self.settings.scroll_by(rows);
-            return;
-        }
-        let modal = self.pipeline_open || self.project_picker.is_some();
-        if let Some(log) = self.log_viewer.as_mut() {
-            log.scroll = log.scroll.saturating_add_signed(rows * 3);
-        } else if !modal && self.bso_editor.is_none() && self.view == LibView::Library {
-            let last = self.filtered.len().saturating_sub(1);
-            let step = rows * self.grid_cols.max(1) as isize;
-            let target = self.selected.saturating_add_signed(step);
-            if rows != 0 && target <= last && self.selected as isize + step >= 0 {
-                self.selected = target;
-                self.detail_for = None;
+        match self.view {
+            LibView::Settings => self.settings.scroll_by(rows),
+            LibView::Build => self.build.scroll_by(rows),
+            LibView::Game => {
+                if let Some(game) = &mut self.game {
+                    game.scroll_by(rows);
+                }
+            }
+            LibView::Library => {
+                let last = self.filtered.len().saturating_sub(1);
+                let step = rows * self.grid_cols.max(1) as isize;
+                let target = self.selected.saturating_add_signed(step);
+                if rows != 0 && target <= last && self.selected as isize + step >= 0 {
+                    self.selected = target;
+                    self.detail_for = None;
+                }
             }
         }
     }
@@ -1864,17 +1945,13 @@ impl Frontend {
             },
             None => (false, "Non".to_string()),
         };
-        let patch_summary = match discover_patch(&entry.path) {
-            Some(m) => {
-                let stem = m
-                    .path
-                    .file_stem()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("patch");
-                format!("{} {}", display_text(stem), m.format)
-            }
-            None => "Aucun".to_string(),
-        };
+        let patch = state.prefs.patch_for(&entry.path);
+        let patch_summary = patch
+            .as_deref()
+            .and_then(Path::file_name)
+            .map_or("Aucun".to_string(), |name| {
+                display_text(&name.to_string_lossy())
+            });
         let mut detail = DetailInfo {
             title: entry.name_display.clone(),
             mapping: "-".to_string(),
@@ -1908,9 +1985,7 @@ impl Frontend {
                 detail.dat = dat_label(state.dat.as_ref(), identity.as_ref(), &state.dat_note).0;
                 if let Some(chip) = cart.unsupported_chip() {
                     detail.chip = Some(chip.to_string());
-                    detail.problem = Some(format!(
-                        "La puce {chip} n’est pas encore prise en charge. Ce jeu ne peut pas être lancé."
-                    ));
+                    detail.problem = Some(unsupported_message(chip));
                 } else if cart.coprocessor != Coprocessor::None {
                     detail.chip = Some(cart.coprocessor.to_string());
                 }
@@ -1922,1599 +1997,23 @@ impl Frontend {
         state.detail = Some(detail);
     }
 
-    fn load_cartridge_for_rom(&self, rom: &Path) -> Result<Cartridge, String> {
-        let data = fs::read(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
-        if let Some(patch) = discover_patch(rom) {
-            let patch_data = fs::read(&patch.path)
-                .map_err(|e| format!("lecture patch {}: {e}", patch.path.display()))?;
-            let patched = apply_patch(&data, &patch_data)
-                .map_err(|e| format!("{} (patch {}) : {e}", rom.display(), patch.path.display()))?;
-            Cartridge::from_bytes(patched.rom)
-                .map_err(|e| format!("{} (après patch): {e}", rom.display()))
-        } else {
-            Cartridge::from_bytes(data).map_err(|e| format!("{}: {e}", rom.display()))
-        }
-    }
-
-    /// Démarre immédiatement une recompilation (thread + progression) pour
-    /// `rom`. Ouvre la modale si `open_modal`, sinon le job tourne en
-    /// arrière-plan (badge `AOT` dans l'en-tête).
-    fn start_job_now(
+    /// Cartouche du jeu, avec son patch.
+    fn load_cartridge_for_rom(
         &self,
-        state: &mut LibraryState,
-        rom: PathBuf,
-        display_name: String,
-        open_modal: bool,
-    ) -> bool {
-        let cart = match self.load_cartridge_for_rom(&rom) {
-            Ok(c) => c,
-            Err(e) => {
-                state.set_status(format!("Recompilation impossible : {e}"), true);
-                return false;
-            }
+        rom: &Path,
+        prefs: &LibraryPrefs,
+    ) -> Result<Cartridge, String> {
+        let data = fs::read(rom).map_err(|e| format!("{}: {e}", rom.display()))?;
+        let Some(patch) = prefs.patch_for(rom) else {
+            return Cartridge::from_bytes(data).map_err(|e| format!("{}: {e}", rom.display()));
         };
-        let Some(out_dir) = compiled_project_dir(&rom) else {
-            state.set_status(
-                "Recompilation impossible : dossier config introuvable",
-                true,
-            );
-            return false;
-        };
-        let profile = sfcrecomp_recomp::discover_override_profile(&rom);
-        let options = self.compile_options();
-        let (tx, rx) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_thread = Arc::clone(&cancel);
-        std::thread::spawn(move || {
-            let res = sfcrecomp_recomp::recompile_cart_with_overrides_and_progress(
-                &cart,
-                &out_dir,
-                profile.as_deref(),
-                &options,
-                |p| {
-                    if cancel_thread.load(Ordering::Relaxed) {
-                        return false;
-                    }
-                    let _ = tx.send(RecompileMsg::Progress(p));
-                    true
-                },
-            );
-            let mapped = res.map(|report| RecompileOutcome {
-                library: report.library_path.display().to_string(),
-                compiler: report.compiler,
-            });
-            if cancel_thread.load(Ordering::Relaxed) {
-                let _ = tx.send(RecompileMsg::Done(Err("recompilation annulée".to_string())));
-            } else {
-                let _ = tx.send(RecompileMsg::Done(mapped));
-            }
-        });
-        let progress = sfcrecomp_recomp::RecompileProgress {
-            detail: "Préparation de la recompilation…".to_string(),
-            ..Default::default()
-        };
-        state.recompile_job = Some(RecompileJob {
-            rx,
-            cancel,
-            started: Instant::now(),
-            rom,
-            name: display_name,
-            progress,
-            logs: Vec::new(),
-            finished: None,
-            elapsed: None,
-        });
-        if open_modal {
-            state.pipeline_open = true;
-            state.pipeline_show_logs = false;
-            state.status.clear();
-            state.status_until = None;
-        }
-        true
+        let patch_data =
+            fs::read(&patch).map_err(|e| format!("lecture patch {}: {e}", patch.display()))?;
+        let patched = apply_patch(&data, &patch_data)
+            .map_err(|e| format!("{} (patch {}) : {e}", rom.display(), patch.display()))?;
+        Cartridge::from_bytes(patched.rom)
+            .map_err(|e| format!("{} (après patch): {e}", rom.display()))
     }
-
-    /// Lance le prochain job de la file en arrière-plan (modale fermée si
-    /// elle ne l'était pas). Renvoie vrai si un job a démarré.
-    fn advance_recompile_queue(&self, state: &mut LibraryState) -> bool {
-        while let Some((rom, name)) = state.recompile_queue.pop_front() {
-            if self.start_job_now(state, rom, name.clone(), false) {
-                let n = state.recompile_queue.len();
-                let suffix = if n > 0 {
-                    format!(" ({n} en attente)")
-                } else {
-                    String::new()
-                };
-                state.set_status(format!("Recompilation en cours : {name}{suffix}"), false);
-                return true;
-            }
-        }
-        false
-    }
-
-    /// Bouton Recompiler / touche R : démarre un job, enfile une autre ROM
-    /// si une recompilation est déjà en cours, ou rouvre la modale pour la
-    /// ROM en cours.
-    fn start_recompile_job(&mut self, state: &mut LibraryState) {
-        if let Some(current_rom) = state.recompile_job.as_ref().map(|j| j.rom.clone()) {
-            let Some(entry) = state.current_entry() else {
-                state.pipeline_open = true;
-                return;
-            };
-            if entry.path == current_rom {
-                state.pipeline_open = true;
-                return;
-            }
-            let rom = entry.path.clone();
-            let name = entry.name_display.clone();
-            if queue_recompile_entry(&mut state.recompile_queue, &rom, &name) {
-                let n = state.recompile_queue.len();
-                state.set_status(format!("Ajouté à la file : {name} ({n} en attente)"), false);
-            } else {
-                state.set_status(format!("Déjà dans la file : {name}"), false);
-            }
-            return;
-        }
-        let Some(entry) = state.current_entry() else {
-            return;
-        };
-        let rom = entry.path.clone();
-        let name = entry.name_display.clone();
-        self.start_job_now(state, rom, name, true);
-    }
-
-    /// Traite les messages du job courant. En arrière-plan (modale fermée),
-    /// un job terminé est clôturé et le suivant de la file démarre aussitôt ;
-    /// modale ouverte, le résultat reste affiché jusqu'à sa fermeture.
-    fn poll_recompile_job(&self, state: &mut LibraryState) {
-        let modal_open = state.pipeline_open;
-        let mut msgs = Vec::new();
-        let mut disconnected = false;
-        if let Some(job) = state.recompile_job.as_ref() {
-            loop {
-                match job.rx.try_recv() {
-                    Ok(msg) => msgs.push(msg),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => {
-                        disconnected = true;
-                        break;
-                    }
-                }
-            }
-        }
-        let mut status_update: Option<(String, bool)> = None;
-        let mut close_pipeline = false;
-        let mut cancel_done = false;
-        let mut background_done = false;
-        if let Some(job) = state.recompile_job.as_mut() {
-            for msg in msgs {
-                match msg {
-                    RecompileMsg::Progress(p) => {
-                        if job.logs.last().map(String::as_str) != Some(p.detail.as_str()) {
-                            job.logs.push(p.detail.clone());
-                            if job.logs.len() > 200 {
-                                job.logs.remove(0);
-                            }
-                        }
-                        job.progress = p;
-                    }
-                    RecompileMsg::Done(res) => {
-                        if job.elapsed.is_none() {
-                            job.elapsed = Some(job.started.elapsed().as_secs_f32());
-                        }
-                        if let Ok(out) = &res {
-                            job.progress.percent = 100;
-                            job.progress.step = 4;
-                            job.logs.push(format!(
-                                "Bibliothèque prête : {} (compilateur {})",
-                                out.library, out.compiler
-                            ));
-                            status_update =
-                                Some((format!("Projet C compilé : {}", out.library), false));
-                        } else if let Err(e) = &res {
-                            job.logs.push(format!("Erreur : {e}"));
-                            if e.contains("annulée") {
-                                cancel_done = true;
-                            } else {
-                                status_update = Some((format!("Échec recompilation : {e}"), true));
-                            }
-                        }
-                        if let Some(out_dir) = compiled_project_dir(&job.rom) {
-                            match write_recompile_log(&out_dir, &job.logs) {
-                                Ok(path) => job.logs.push(format!("Journal : {}", path.display())),
-                                Err(e) => job.logs.push(format!("Journal non écrit : {e}")),
-                            }
-                        }
-                        job.finished = Some(res);
-                        if !modal_open {
-                            background_done = true;
-                        }
-                    }
-                }
-            }
-            if disconnected && job.finished.is_none() {
-                job.finished = Some(Err("thread de recompilation interrompu".to_string()));
-                job.elapsed = Some(job.started.elapsed().as_secs_f32());
-                status_update = Some(("Échec recompilation : thread interrompu".to_string(), true));
-                if !modal_open {
-                    background_done = true;
-                }
-            }
-        }
-        if cancel_done {
-            close_pipeline = true;
-            status_update = Some(("Recompilation annulée".to_string(), false));
-        }
-        if close_pipeline || background_done {
-            state.recompile_job = None;
-            if close_pipeline {
-                state.pipeline_open = false;
-            }
-        }
-        if status_update.is_some() {
-            state.refresh_flags();
-            state.detail_for = None;
-        }
-        if let Some((msg, err)) = status_update {
-            state.set_status(msg, err);
-        }
-        if background_done {
-            self.advance_recompile_queue(state);
-        }
-    }
-
-    /// Masque la modale sans interrompre le job ; si le job est terminé,
-    /// ferme le résultat et lance le suivant de la file.
-    fn hide_or_close_pipeline(&self, state: &mut LibraryState) {
-        let running = state
-            .recompile_job
-            .as_ref()
-            .map(|j| j.is_running())
-            .unwrap_or(false);
-        if running {
-            state.pipeline_open = false;
-            state.set_status(
-                "Recompilation en arrière-plan (R sur la ROM ou clic sur AOT pour rouvrir)",
-                false,
-            );
-            return;
-        }
-        state.recompile_job = None;
-        state.pipeline_open = false;
-        self.advance_recompile_queue(state);
-    }
-
-    /// Bouton Annuler : interrompt le job courant, vide la file et ferme.
-    fn cancel_recompile_job(state: &mut LibraryState) {
-        if let Some(job) = state.recompile_job.as_ref() {
-            job.cancel.store(true, Ordering::Relaxed);
-        }
-        state.recompile_queue.clear();
-        state.recompile_job = None;
-        state.pipeline_open = false;
-        state.set_status("Recompilation annulée", false);
-    }
-
-    // -----------------------------------------------------------------------
-    // Rendu bibliothèque / réglages
-    // -----------------------------------------------------------------------
-
-    fn draw_pipeline_modal(&self, ui: &Ui, state: &mut LibraryState) {
-        let (ww, wh) = self.ui_window_pixels();
-        let k = (wh as f32 / UI_HEIGHT).max(0.35);
-        let lw = ww as f32 / k;
-        let lh = wh as f32 / k;
-        // Fond assombri.
-        ui.fill_alpha(0.0, 0.0, lw, lh, (6, 7, 13), 132);
-        let panel_w = (lw - 140.0).clamp(700.0, 820.0);
-        let panel_h = 462.0;
-        let px = ((lw - panel_w) * 0.5).max(12.0);
-        let py = ((lh - panel_h) * 0.5).max(16.0);
-        ui.rounded_alpha(
-            px + 3.0,
-            py + 8.0,
-            panel_w,
-            panel_h,
-            [20.0; 4],
-            (0, 0, 0),
-            120,
-        );
-        ui.rounded_border(
-            px,
-            py,
-            panel_w,
-            panel_h,
-            [16.0; 4],
-            1.4,
-            (68, 69, 75),
-            (22, 23, 29),
-        );
-        ui.text(
-            px + 28.0,
-            py + 20.0,
-            "PIPELINE DE RECOMPILATION AOT",
-            STYLE_HEADING,
-            (248, 249, 253),
-        );
-        let mut subtitle = match state.recompile_job.as_ref() {
-            Some(job) => format!("{} — Code source SNES 65816 vers C11 natif", job.name),
-            None => "Code source SNES 65816 vers C11 natif".to_string(),
-        };
-        if !state.recompile_queue.is_empty() {
-            let next = state
-                .recompile_queue
-                .front()
-                .map(|(_, n)| n.as_str())
-                .unwrap_or("");
-            subtitle.push_str(&format!(
-                " — file : {} (prochain : {})",
-                state.recompile_queue.len(),
-                next
-            ));
-        }
-        let subtitle = fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
-        ui.text(
-            px + 28.0,
-            py + 51.0,
-            &subtitle,
-            STYLE_SMALL,
-            (143, 144, 148),
-        );
-        let close_cx = px + panel_w - 30.0;
-        let close_cy = py + 30.0;
-        ui.line(
-            close_cx - 5.0,
-            close_cy - 5.0,
-            close_cx + 5.0,
-            close_cy + 5.0,
-            1.8,
-            (169, 170, 174),
-        );
-        ui.line(
-            close_cx + 5.0,
-            close_cy - 5.0,
-            close_cx - 5.0,
-            close_cy + 5.0,
-            1.8,
-            (169, 170, 174),
-        );
-        state.hit_pipeline_close = Some(Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0));
-        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (47, 48, 54));
-
-        let job = state.recompile_job.as_ref();
-        let running = job.map(|j| j.is_running()).unwrap_or(false);
-        let finished_ok = job
-            .and_then(|j| j.finished.as_ref())
-            .map(|r| r.is_ok())
-            .unwrap_or(false);
-        let finished_err = job
-            .and_then(|j| j.finished.as_ref())
-            .map(|r| r.is_err())
-            .unwrap_or(false);
-        let progress = job.map(|j| j.progress.clone()).unwrap_or_default();
-        let percent = if finished_ok {
-            100u8
-        } else {
-            progress.percent.min(100)
-        };
-        let step = if finished_ok { 4u8 } else { progress.step };
-        let elapsed = job
-            .and_then(|j| j.elapsed)
-            .or_else(|| job.map(|j| j.started.elapsed().as_secs_f32()))
-            .unwrap_or(0.0);
-        let blocks = progress.blocks;
-        let instructions = progress.instructions;
-
-        let left_x = px + 28.0;
-        let left_w = panel_w * 0.54;
-        let (status_text, status_color) = if !running && job.is_none() {
-            ("Prêt à recompiler".to_string(), (232, 233, 237))
-        } else if finished_ok {
-            ("Recompilation terminée (100%)".to_string(), (132, 224, 172))
-        } else if finished_err {
-            ("Échec de la recompilation".to_string(), (244, 132, 124))
-        } else {
-            (
-                format!("Compilation en cours... ({percent}%)"),
-                (241, 242, 246),
-            )
-        };
-        ui.text(left_x, py + 98.0, &status_text, STYLE_BODY, status_color);
-        let bar_x = left_x;
-        let bar_y = py + 124.0;
-        let bar_w = left_w;
-        ui.rounded(bar_x, bar_y, bar_w, 8.0, [4.0; 4], (40, 41, 47));
-        if percent > 0 {
-            let fill_w = (bar_w * percent as f32 / 100.0).max(6.0).min(bar_w);
-            ui.rounded(bar_x, bar_y, fill_w, 8.0, [4.0; 4], C_ACCENT);
-        }
-        let detail_line = if running {
-            format!(
-                "{} ({percent}%) - {}",
-                progress.detail,
-                progress_step_detail(step)
-            )
-        } else if finished_ok {
-            format!("{} ({percent}%) - {:.1} s", progress.detail, elapsed)
-        } else if let Some(Err(e)) = job.and_then(|j| j.finished.as_ref()) {
-            format!("{} ({percent}%) - {e}", progress.detail)
-        } else {
-            "Sélectionnez Recompiler (C11) pour lancer le pipeline.".to_string()
-        };
-        let fitted = fit_text(&detail_line, STYLE_SMALL, left_w);
-        ui.text(left_x, py + 142.0, &fitted, STYLE_SMALL, (139, 140, 144));
-
-        let area_y = py + 172.0;
-        let area_h = panel_h - 172.0 - 68.0;
-        if state.pipeline_show_logs {
-            ui.rounded_border(
-                left_x,
-                area_y,
-                left_w,
-                area_h,
-                [10.0; 4],
-                1.0,
-                (45, 46, 52),
-                (17, 18, 24),
-            );
-            ui.text(
-                left_x + 12.0,
-                area_y + 9.0,
-                "LOGS",
-                STYLE_SMALL,
-                (245, 197, 66),
-            );
-            let lines: Vec<String> = job
-                .map(|j| j.logs.iter().rev().take(13).rev().cloned().collect())
-                .unwrap_or_default();
-            if lines.is_empty() {
-                ui.text(
-                    left_x + 12.0,
-                    area_y + 30.0,
-                    "Aucun log pour l'instant.",
-                    STYLE_SMALL,
-                    (126, 127, 131),
-                );
-            } else {
-                let max_w = left_w - 24.0;
-                for (i, line) in lines.iter().enumerate() {
-                    let fit = fit_text(line, STYLE_SMALL, max_w);
-                    ui.text(
-                        left_x + 12.0,
-                        area_y + 28.0 + i as f32 * 17.0,
-                        &fit,
-                        STYLE_SMALL,
-                        (200, 201, 205),
-                    );
-                }
-            }
-        } else {
-            let step_labels = [
-                if blocks > 0 {
-                    format!("Analyse CFG 65816 ({} blocs de base)", format_count(blocks))
-                } else {
-                    "Analyse CFG 65816".to_string()
-                },
-                "Génération C11 par banque (LoROM / HiROM)".to_string(),
-                format!(
-                    "Compilation C ({})",
-                    if cfg!(target_os = "windows") {
-                        "sfc_game.dll"
-                    } else if cfg!(target_os = "macos") {
-                        "libsfc_game.dylib"
-                    } else {
-                        "libsfc_game.so"
-                    }
-                ),
-                "Liaison et vérification de la bibliothèque".to_string(),
-                "Chargement dynamique (dlopen)".to_string(),
-            ];
-            for (i, label) in step_labels.iter().enumerate() {
-                let y = area_y + i as f32 * 31.0;
-                let is_done =
-                    finished_ok || (step > i as u8) || (finished_err && progress.step > i as u8);
-                let is_active = running && step == i as u8;
-                let icon_cx = left_x + 8.0;
-                let icon_cy = y + 6.0;
-                if is_done {
-                    ui.line(
-                        icon_cx - 4.0,
-                        icon_cy,
-                        icon_cx - 1.0,
-                        icon_cy + 3.5,
-                        1.8,
-                        (110, 220, 158),
-                    );
-                    ui.line(
-                        icon_cx - 1.0,
-                        icon_cy + 3.5,
-                        icon_cx + 5.0,
-                        icon_cy - 3.5,
-                        1.8,
-                        (110, 220, 158),
-                    );
-                } else if is_active {
-                    ui.ring(icon_cx, icon_cy, 5.0, 1.7, (245, 197, 66));
-                } else {
-                    ui.rounded_border(
-                        icon_cx - 4.5,
-                        icon_cy - 4.5,
-                        9.0,
-                        9.0,
-                        [2.0; 4],
-                        1.4,
-                        (97, 98, 104),
-                        (29, 30, 36),
-                    );
-                }
-                let fit = fit_text(label, STYLE_SMALL, left_w - 26.0);
-                ui.text(
-                    left_x + 20.0,
-                    y,
-                    &fit,
-                    STYLE_SMALL,
-                    if is_done {
-                        (222, 223, 227)
-                    } else if is_active {
-                        (245, 246, 250)
-                    } else {
-                        (150, 151, 155)
-                    },
-                );
-                if is_active && step == 2 {
-                    ui.text(
-                        left_x + 20.0,
-                        y + 15.0,
-                        "Compilation des modules natifs...",
-                        STYLE_SMALL,
-                        (123, 124, 128),
-                    );
-                }
-            }
-        }
-
-        // Colonne droite : télémétrie + aperçu de code.
-        let right_x = px + panel_w - 28.0 - 280.0;
-        let card_w = 134.0;
-        let card_h = 68.0;
-        let cards: [PipelineCard; 4] = [
-            (
-                "Blocs C11",
-                if blocks > 0 {
-                    format_count(blocks)
-                } else {
-                    "—".to_string()
-                },
-                "traduits",
-                (126, 222, 166),
-            ),
-            (
-                "Instructions",
-                if instructions > 0 {
-                    format_count(instructions)
-                } else {
-                    "—".to_string()
-                },
-                "C11",
-                (245, 197, 66),
-            ),
-            (
-                "Temps écoulé",
-                format!("{elapsed:.1} s"),
-                if running { "en cours" } else { "total" },
-                (161, 162, 166),
-            ),
-            (
-                "Optimisations",
-                opt_label(self.settings.opt_level).to_string(),
-                "ABI v3",
-                (161, 162, 166),
-            ),
-        ];
-        for (i, (title, value, sub, sub_color)) in cards.iter().enumerate() {
-            let cx = right_x + (i % 2) as f32 * (card_w + 12.0);
-            let cy = py + 98.0 + (i / 2) as f32 * (card_h + 10.0);
-            ui.rounded_border(
-                cx,
-                cy,
-                card_w,
-                card_h,
-                [10.0; 4],
-                1.0,
-                (49, 50, 56),
-                (32, 33, 39),
-            );
-            ui.text(cx + 11.0, cy + 8.0, title, STYLE_SMALL, (140, 141, 145));
-            let value_fit = fit_text(value, STYLE_BODY, card_w - 22.0);
-            ui.text(
-                cx + 11.0,
-                cy + 24.0,
-                &value_fit,
-                STYLE_BODY,
-                (245, 246, 250),
-            );
-            ui.text(cx + 11.0, cy + 49.0, sub, STYLE_SMALL, *sub_color);
-        }
-        let code_x = right_x;
-        let code_y = py + 98.0 + 2.0 * (card_h + 10.0) + 2.0;
-        let code_w = card_w * 2.0 + 12.0;
-        let code_h = area_y + area_h - code_y;
-        ui.rounded_border(
-            code_x,
-            code_y,
-            code_w,
-            code_h,
-            [10.0; 4],
-            1.0,
-            (45, 46, 52),
-            (17, 18, 24),
-        );
-        let code_lines = [
-            ("static void sfc_blk_80_8000(", (150, 198, 255)),
-            ("    SfcCpuState *cpu,", (211, 212, 216)),
-            ("    SfcRuntimeApi *rt) {", (211, 212, 216)),
-            ("    sfc_exec_readop(cpu, rt,", (211, 212, 216)),
-            ("        SFC_OP_LDA,", (211, 212, 216)),
-            ("        SFC_MODE_IMM);", (211, 212, 216)),
-            ("}", (211, 212, 216)),
-        ];
-        for (i, (line, color)) in code_lines.iter().enumerate() {
-            let fit = fit_text(line, STYLE_SMALL, code_w - 20.0);
-            ui.text(
-                code_x + 10.0,
-                code_y + 10.0 + i as f32 * 16.0,
-                &fit,
-                STYLE_SMALL,
-                *color,
-            );
-        }
-
-        // Pied : séparateur + boutons.
-        let footer_y = py + panel_h - 58.0;
-        ui.fill(px + 20.0, footer_y, panel_w - 40.0, 1.0, (47, 48, 54));
-        let btn_y = footer_y + 13.0;
-        let logs_label = if state.pipeline_show_logs {
-            "Masquer les logs"
-        } else {
-            "Voir les logs"
-        };
-        let logs_w = text_width(&display_text(logs_label), STYLE_SMALL) + 28.0;
-        let logs_x = px + panel_w - 26.0 - logs_w;
-        ui.rounded_border(
-            logs_x,
-            btn_y,
-            logs_w,
-            32.0,
-            [8.0; 4],
-            1.1,
-            (65, 66, 72),
-            (38, 39, 45),
-        );
-        ui.text_center(
-            logs_x + logs_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
-            logs_label,
-            STYLE_SMALL,
-            (229, 230, 234),
-        );
-        state.hit_pipeline_logs = Some(Hit::new(logs_x, btn_y, logs_w, 32.0, 0));
-        let cancel_label = if running { "Annuler" } else { "Fermer" };
-        let cancel_w = text_width(&display_text(cancel_label), STYLE_SMALL) + 28.0;
-        let cancel_x = logs_x - 10.0 - cancel_w;
-        ui.rounded_border(
-            cancel_x,
-            btn_y,
-            cancel_w,
-            32.0,
-            [8.0; 4],
-            1.1,
-            (65, 66, 72),
-            (38, 39, 45),
-        );
-        ui.text_center(
-            cancel_x + cancel_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
-            cancel_label,
-            STYLE_SMALL,
-            (229, 230, 234),
-        );
-        state.hit_pipeline_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
-    }
-
-    fn open_bso_editor(&self, state: &mut LibraryState) {
-        let Some((rom, title)) = state
-            .current_entry()
-            .map(|e| (e.path.clone(), e.name_display.clone()))
-        else {
-            return;
-        };
-        let config = discover_bso(&rom)
-            .and_then(|p| fs::read_to_string(p).ok())
-            .map(|t| parse_bso(&t).config)
-            .unwrap_or_else(|| WidescreenConfig {
-                // Nouveau profil : 352×224 en PAR 8:7 (lignes actives
-                // complètes) pour remplir directement le cadre 16:9.
-                overscan: true,
-                pixel_aspect: true,
-                ..WidescreenConfig::default()
-            });
-        state.bso_editor = Some(BsoEditorState {
-            rom,
-            title,
-            config,
-            selected: 0,
-            hits: Vec::new(),
-            hit_save: None,
-            hit_cancel: None,
-            hit_close: None,
-            message: None,
-        });
-        state.status.clear();
-        state.status_until = None;
-    }
-
-    fn save_bso_editor(&self, state: &mut LibraryState) {
-        let Some((result, bso_text)) = state
-            .bso_editor
-            .as_ref()
-            .map(|ed| (bso_editor_save(ed), ed.config.to_bso_string()))
-        else {
-            return;
-        };
-        match result {
-            Ok(path) => {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("bso")
-                    .to_string();
-                state.status = format!("BSO enregistré : {name} ({bso_text})");
-                state.status_error = false;
-                state.status_until = Some(Instant::now() + Duration::from_secs(4));
-                state.detail_for = None;
-                state.bso_editor = None;
-            }
-            Err(e) => {
-                if let Some(editor) = state.bso_editor.as_mut() {
-                    editor.message = Some(e);
-                }
-            }
-        }
-    }
-
-    fn open_project_picker(&self, state: &mut LibraryState) {
-        let Some(entry) = state.current_entry().cloned() else {
-            return;
-        };
-        let expected = self.load_cartridge_for_rom(&entry.path).ok().map(|cart| {
-            (
-                format!("{:016x}", sfcrecomp_recomp::codegen::fnv1a64(&cart.rom)),
-                cart.rom.len() as u64,
-            )
-        });
-        let mut projects: Vec<(PathBuf, ProjectSummary)> = Vec::new();
-        if let Some(cfg) = crate::config_path() {
-            if let Some(parent) = cfg.parent() {
-                let base = parent.join("recompiled");
-                if let Ok(read) = fs::read_dir(&base) {
-                    for e in read.flatten() {
-                        let dir = e.path();
-                        if dir.is_dir() {
-                            if let Some(summary) = read_project_summary(&dir) {
-                                projects.push((dir, summary));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        projects.sort_by(|a, b| a.0.file_name().cmp(&b.0.file_name()));
-        let auto_dir =
-            compiled_project_dir(&entry.path).filter(|d| d.join("manifest.json").is_file());
-        let auto_summary = auto_dir.as_deref().and_then(read_project_summary);
-        let key = rom_pref_key(&entry.path);
-        let manual = state.prefs.projects.get(&key).cloned();
-        let forced_interp = manual.as_deref() == Some("");
-        let manual_dir = manual
-            .as_deref()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from);
-        let auto_detail = match (&auto_dir, &auto_summary) {
-            (Some(dir), Some(summary)) => format!(
-                "Projet par défaut : {} — {} — {} blocs",
-                dir.file_name().and_then(|n| n.to_str()).unwrap_or("projet"),
-                summary.title,
-                summary.blocks
-            ),
-            (Some(dir), None) => format!("Projet par défaut : {}", dir.display()),
-            (None, _) => "Aucun projet par défaut (interpréteur)".to_string(),
-        };
-        let mut choices = vec![
-            ProjectChoice {
-                label: "Automatique".to_string(),
-                detail: auto_detail,
-                badge: None,
-                kind: ProjectChoiceKind::Auto,
-                current: manual.is_none(),
-            },
-            ProjectChoice {
-                label: "Interpréteur (sans projet C11)".to_string(),
-                detail: "Forcer le backend interpréteur pour cette ROM".to_string(),
-                badge: None,
-                kind: ProjectChoiceKind::Interpreter,
-                current: forced_interp,
-            },
-        ];
-        for (dir, summary) in projects {
-            let compatible = expected
-                .as_ref()
-                .map(|(h, l)| *h == summary.hash && *l == summary.rom_len)
-                .unwrap_or(false);
-            let name = dir
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("projet")
-                .to_string();
-            let title = if summary.title.trim().is_empty() || summary.title == "?" {
-                name.clone()
-            } else {
-                summary.title.clone()
-            };
-            let hash_short: String = summary.hash.chars().take(8).collect();
-            let abi = if summary.abi_version == 3 {
-                String::new()
-            } else {
-                format!(" — ABI v{}", summary.abi_version)
-            };
-            let detail = format!(
-                "{} — {}… — {} blocs{}",
-                title, hash_short, summary.blocks, abi
-            );
-            let badge = if compatible {
-                Some(("Compatible".to_string(), (24, 60, 46), (126, 222, 166)))
-            } else {
-                Some(("Incompatible".to_string(), (74, 53, 30), (248, 186, 98)))
-            };
-            let current = manual_dir
-                .as_ref()
-                .map(|m| paths_equal(m, &dir))
-                .unwrap_or(false);
-            choices.push(ProjectChoice {
-                label: name,
-                detail,
-                badge,
-                kind: ProjectChoiceKind::Project { dir, compatible },
-                current,
-            });
-        }
-        let selected = choices.iter().position(|c| c.current).unwrap_or(0);
-        state.project_picker = Some(ProjectPickerState {
-            rom: entry.path,
-            title: entry.name_display,
-            choices,
-            selected,
-            scroll: 0,
-            hits: Vec::new(),
-            hit_use: None,
-            hit_cancel: None,
-            hit_close: None,
-        });
-        state.status.clear();
-        state.status_until = None;
-    }
-
-    fn apply_project_picker(state: &mut LibraryState) {
-        let Some(choice) = state
-            .project_picker
-            .as_ref()
-            .and_then(|p| p.choices.get(p.selected))
-            .cloned()
-        else {
-            return;
-        };
-        let Some(rom) = state.project_picker.as_ref().map(|p| p.rom.clone()) else {
-            return;
-        };
-        let key = rom_pref_key(&rom);
-        let msg = match choice.kind {
-            ProjectChoiceKind::Auto => {
-                state.prefs.projects.remove(&key);
-                "Projet C11 : automatique".to_string()
-            }
-            ProjectChoiceKind::Interpreter => {
-                state.prefs.projects.insert(key, String::new());
-                "Projet C11 : interpréteur forcé".to_string()
-            }
-            ProjectChoiceKind::Project { dir, compatible } => {
-                if !compatible {
-                    state.set_status(
-                        format!("Projet incompatible avec la ROM : {}", choice.label),
-                        true,
-                    );
-                    return;
-                }
-                let saved = dir.to_string_lossy().into_owned();
-                state.prefs.projects.insert(key, saved);
-                format!(
-                    "Projet C11 : {}",
-                    dir.file_name().and_then(|n| n.to_str()).unwrap_or("projet")
-                )
-            }
-        };
-        state.prefs.save();
-        state.project_picker = None;
-        state.detail_for = None;
-        state.set_status(msg, false);
-    }
-
-    fn draw_project_picker_modal(&self, ui: &Ui, state: &mut LibraryState) {
-        let (ww, wh) = self.ui_window_pixels();
-        let k = (wh as f32 / UI_HEIGHT).max(0.35);
-        let lw = ww as f32 / k;
-        let lh = wh as f32 / k;
-        ui.fill_alpha(0.0, 0.0, lw, lh, (6, 7, 13), 132);
-        let panel_w = (lw - 180.0).clamp(680.0, 880.0);
-        let panel_h = (lh - 150.0).clamp(400.0, 520.0);
-        let px = ((lw - panel_w) * 0.5).max(12.0);
-        let py = ((lh - panel_h) * 0.5).max(16.0);
-        ui.rounded_alpha(
-            px + 3.0,
-            py + 8.0,
-            panel_w,
-            panel_h,
-            [20.0; 4],
-            (0, 0, 0),
-            120,
-        );
-        ui.rounded_border(
-            px,
-            py,
-            panel_w,
-            panel_h,
-            [16.0; 4],
-            1.4,
-            (68, 69, 75),
-            (22, 23, 29),
-        );
-        ui.text(
-            px + 28.0,
-            py + 20.0,
-            "PROJETS RECOMPILES",
-            STYLE_HEADING,
-            (248, 249, 253),
-        );
-        let close_cx = px + panel_w - 30.0;
-        let close_cy = py + 30.0;
-        ui.line(
-            close_cx - 5.0,
-            close_cy - 5.0,
-            close_cx + 5.0,
-            close_cy + 5.0,
-            1.8,
-            (169, 170, 174),
-        );
-        ui.line(
-            close_cx + 5.0,
-            close_cy - 5.0,
-            close_cx - 5.0,
-            close_cy + 5.0,
-            1.8,
-            (169, 170, 174),
-        );
-        let close_hit = Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0);
-        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (47, 48, 54));
-
-        let Some(picker) = state.project_picker.as_mut() else {
-            return;
-        };
-        picker.hit_close = Some(close_hit);
-        let subtitle = format!(
-            "{} — {} projet(s) dans <config>/recompiled",
-            picker.title,
-            picker.choices.len().saturating_sub(2)
-        );
-        let subtitle = fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
-        ui.text(
-            px + 28.0,
-            py + 52.0,
-            &subtitle,
-            STYLE_SMALL,
-            (143, 144, 148),
-        );
-
-        let body_x = px + 24.0;
-        let body_y = py + 88.0;
-        let body_w = panel_w - 48.0;
-        let body_h = panel_h - 88.0 - 70.0;
-        ui.rounded_border(
-            body_x,
-            body_y,
-            body_w,
-            body_h,
-            [10.0; 4],
-            1.0,
-            (45, 46, 52),
-            (17, 18, 24),
-        );
-        let row_h = 44.0;
-        let rows = (((body_h - 8.0) / row_h).floor() as usize).max(1);
-        let total = picker.choices.len();
-        if picker.selected < picker.scroll {
-            picker.scroll = picker.selected;
-        }
-        if picker.selected >= picker.scroll + rows {
-            picker.scroll = picker.selected + 1 - rows;
-        }
-        let max_scroll = total.saturating_sub(rows);
-        picker.scroll = picker.scroll.min(max_scroll);
-        picker.hits.clear();
-        for i in 0..rows {
-            let idx = picker.scroll + i;
-            if idx >= total {
-                break;
-            }
-            let row_y = body_y + 4.0 + i as f32 * row_h;
-            let choice = &picker.choices[idx];
-            let selected = idx == picker.selected;
-            let bg = if selected { (38, 39, 45) } else { (27, 28, 34) };
-            let border = if selected { C_ACCENT } else { (50, 51, 57) };
-            ui.rounded_border(
-                body_x + 4.0,
-                row_y,
-                body_w - 8.0,
-                row_h - 4.0,
-                [8.0; 4],
-                1.2,
-                border,
-                bg,
-            );
-            let badge_text = if choice.current {
-                if matches!(
-                    choice.kind,
-                    ProjectChoiceKind::Project {
-                        compatible: false,
-                        ..
-                    }
-                ) {
-                    Some((
-                        "Actuel · incompatible".to_string(),
-                        (74, 53, 30),
-                        (248, 186, 98),
-                    ))
-                } else {
-                    Some(("Actuel".to_string(), (43, 44, 50), (204, 205, 209)))
-                }
-            } else {
-                choice.badge.clone()
-            };
-            let badge_w = badge_text
-                .as_ref()
-                .map(|(t, _, _)| text_width(&display_text(t), STYLE_SMALL) + 18.0)
-                .unwrap_or(0.0);
-            let text_w = body_w - 8.0 - 24.0 - badge_w - 12.0;
-            let label = fit_text(&choice.label, STYLE_BODY, text_w);
-            ui.text(
-                body_x + 16.0,
-                row_y + 6.0,
-                &label,
-                STYLE_BODY,
-                if selected {
-                    (245, 246, 250)
-                } else {
-                    (222, 223, 227)
-                },
-            );
-            let detail = fit_text(&choice.detail, STYLE_SMALL, text_w);
-            ui.text(
-                body_x + 16.0,
-                row_y + 25.0,
-                &detail,
-                STYLE_SMALL,
-                (143, 144, 148),
-            );
-            if let Some((text, bg, fg)) = badge_text {
-                draw_badge_right(ui, body_x + body_w - 16.0, row_y + 9.0, &text, bg, fg);
-            }
-            picker.hits.push(Hit::new(
-                body_x + 4.0,
-                row_y,
-                body_w - 8.0,
-                row_h - 4.0,
-                idx,
-            ));
-        }
-        if total > rows {
-            let track_x = body_x + body_w - 8.0;
-            let track_y = body_y + 8.0;
-            let track_h = body_h - 16.0;
-            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (33, 34, 40));
-            let thumb_h = ((rows as f32 / total as f32) * track_h).max(22.0);
-            let t = if max_scroll > 0 {
-                picker.scroll as f32 / max_scroll as f32
-            } else {
-                0.0
-            };
-            let thumb_y = track_y + t.clamp(0.0, 1.0) * (track_h - thumb_h);
-            ui.rounded(track_x, thumb_y, 4.0, thumb_h, [2.0; 4], C_ACCENT);
-        }
-
-        let btn_y = py + panel_h - 46.0;
-        let use_label = "Utiliser";
-        let use_w = text_width(&display_text(use_label), STYLE_SMALL) + 28.0;
-        let use_x = px + panel_w - 24.0 - use_w;
-        ui.rounded(use_x, btn_y, use_w, 32.0, [8.0; 4], C_ACCENT);
-        ui.text_center(
-            use_x + use_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
-            use_label,
-            STYLE_SMALL,
-            (27, 22, 5),
-        );
-        picker.hit_use = Some(Hit::new(use_x, btn_y, use_w, 32.0, 0));
-        let cancel_label = "Fermer (Échap)";
-        let cancel_w = text_width(&display_text(cancel_label), STYLE_SMALL) + 28.0;
-        let cancel_x = use_x - 10.0 - cancel_w;
-        ui.rounded_border(
-            cancel_x,
-            btn_y,
-            cancel_w,
-            32.0,
-            [8.0; 4],
-            1.1,
-            (65, 66, 72),
-            (38, 39, 45),
-        );
-        ui.text_center(
-            cancel_x + cancel_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
-            cancel_label,
-            STYLE_SMALL,
-            (229, 230, 234),
-        );
-        picker.hit_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
-        ui.text(
-            px + 28.0,
-            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
-            "Flèches : choisir — Entrée : utiliser",
-            STYLE_SMALL,
-            (123, 124, 128),
-        );
-    }
-
-    fn open_log_viewer(&self, state: &mut LibraryState) {
-        let Some(entry) = state.current_entry().cloned() else {
-            return;
-        };
-        let Some(path) = recompile_log_path_for(&entry.path, &state.prefs) else {
-            state.set_status("Aucun journal de recompilation pour ce jeu", true);
-            return;
-        };
-        match read_log_lines(&path) {
-            Ok(lines) => {
-                state.log_viewer = Some(LogViewerState {
-                    title: entry.name_display.clone(),
-                    path,
-                    lines,
-                    scroll: usize::MAX,
-                    hit_close: None,
-                });
-                state.status.clear();
-                state.status_until = None;
-            }
-            Err(_) => {
-                state.set_status("Aucun journal de recompilation pour ce jeu", true);
-            }
-        }
-    }
-
-    fn draw_log_viewer_modal(&self, ui: &Ui, state: &mut LibraryState) {
-        let (ww, wh) = self.ui_window_pixels();
-        let k = (wh as f32 / UI_HEIGHT).max(0.35);
-        let lw = ww as f32 / k;
-        let lh = wh as f32 / k;
-        ui.fill_alpha(0.0, 0.0, lw, lh, (6, 7, 13), 132);
-        let panel_w = (lw - 120.0).clamp(700.0, 960.0);
-        let panel_h = (lh - 120.0).clamp(420.0, 600.0);
-        let px = ((lw - panel_w) * 0.5).max(12.0);
-        let py = ((lh - panel_h) * 0.5).max(16.0);
-        ui.rounded_alpha(
-            px + 3.0,
-            py + 8.0,
-            panel_w,
-            panel_h,
-            [20.0; 4],
-            (0, 0, 0),
-            120,
-        );
-        ui.rounded_border(
-            px,
-            py,
-            panel_w,
-            panel_h,
-            [16.0; 4],
-            1.4,
-            (68, 69, 75),
-            (22, 23, 29),
-        );
-        ui.text(
-            px + 28.0,
-            py + 20.0,
-            "JOURNAL DE RECOMPILATION",
-            STYLE_HEADING,
-            (248, 249, 253),
-        );
-        let close_cx = px + panel_w - 30.0;
-        let close_cy = py + 30.0;
-        ui.line(
-            close_cx - 5.0,
-            close_cy - 5.0,
-            close_cx + 5.0,
-            close_cy + 5.0,
-            1.8,
-            (169, 170, 174),
-        );
-        ui.line(
-            close_cx + 5.0,
-            close_cy - 5.0,
-            close_cx - 5.0,
-            close_cy + 5.0,
-            1.8,
-            (169, 170, 174),
-        );
-        let close_hit = Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0);
-        ui.fill(px + 20.0, py + 78.0, panel_w - 40.0, 1.0, (47, 48, 54));
-
-        let body_x = px + 28.0;
-        let body_y = py + 90.0;
-        let body_w = panel_w - 56.0;
-        let body_h = panel_h - 90.0 - 46.0;
-        ui.rounded_border(
-            body_x,
-            body_y,
-            body_w,
-            body_h,
-            [10.0; 4],
-            1.0,
-            (45, 46, 52),
-            (17, 18, 24),
-        );
-        let Some(viewer) = state.log_viewer.as_mut() else {
-            return;
-        };
-        viewer.hit_close = Some(close_hit);
-        let subtitle = format!("{} — {}", viewer.title, viewer.path.display());
-        let subtitle = fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
-        ui.text(
-            px + 28.0,
-            py + 52.0,
-            &subtitle,
-            STYLE_SMALL,
-            (143, 144, 148),
-        );
-
-        let line_h = 16.0;
-        let rows = (((body_h - 16.0) / line_h).floor() as usize).max(1);
-        let total = viewer.lines.len();
-        let max_scroll = total.saturating_sub(rows);
-        viewer.scroll = viewer.scroll.min(max_scroll);
-        let text_x = body_x + 12.0;
-        let text_w = body_w - 34.0;
-        for i in 0..rows {
-            let idx = viewer.scroll + i;
-            if idx >= total {
-                break;
-            }
-            let line = &viewer.lines[idx];
-            let fit = fit_text(line, STYLE_SMALL, text_w);
-            let color = if line.contains("Erreur")
-                || line.contains("Échec")
-                || line.contains("échec")
-                || line.contains("illisible")
-            {
-                (244, 132, 124)
-            } else if line.contains("Bibliothèque prête") || line.contains("Journal :") {
-                (132, 224, 172)
-            } else if line.contains("annul") || line.contains("Annul") {
-                (240, 180, 110)
-            } else {
-                (207, 208, 212)
-            };
-            ui.text(
-                text_x,
-                body_y + 9.0 + i as f32 * line_h,
-                &fit,
-                STYLE_SMALL,
-                color,
-            );
-        }
-        if total > rows {
-            let track_x = body_x + body_w - 10.0;
-            let track_y = body_y + 8.0;
-            let track_h = body_h - 16.0;
-            ui.rounded(track_x, track_y, 4.0, track_h, [2.0; 4], (33, 34, 40));
-            let thumb_h = ((rows as f32 / total as f32) * track_h).max(24.0);
-            let t = if max_scroll > 0 {
-                viewer.scroll as f32 / max_scroll as f32
-            } else {
-                0.0
-            };
-            let thumb_y = track_y + t.clamp(0.0, 1.0) * (track_h - thumb_h);
-            ui.rounded(track_x, thumb_y, 4.0, thumb_h, [2.0; 4], C_ACCENT);
-        }
-        ui.text(
-            px + 28.0,
-            py + panel_h - 34.0,
-            "Flèches / PgUp-PgDn / Home-Fin : défiler — Échap : fermer",
-            STYLE_SMALL,
-            (123, 124, 128),
-        );
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn handle_bso_editor_input(
-        &mut self,
-        state: &mut LibraryState,
-        up: bool,
-        down: bool,
-        left: bool,
-        right: bool,
-        confirm: bool,
-        back: bool,
-    ) {
-        let click = state.pending_click.take().map(|(mx, my)| {
-            let k = state.ui_k.max(0.1);
-            (mx / k, my / k)
-        });
-        let mut save = false;
-        let mut cancel = false;
-        if let Some(editor) = state.bso_editor.as_mut() {
-            if confirm {
-                save = true;
-            }
-            if back {
-                cancel = true;
-            }
-            if !save && !cancel {
-                if up {
-                    editor.selected = (editor.selected + BSO_EDITOR_ROWS - 1) % BSO_EDITOR_ROWS;
-                }
-                if down {
-                    editor.selected = (editor.selected + 1) % BSO_EDITOR_ROWS;
-                }
-                if left {
-                    bso_adjust_row(&mut editor.config, editor.selected, -1);
-                    editor.message = None;
-                }
-                if right {
-                    bso_adjust_row(&mut editor.config, editor.selected, 1);
-                    editor.message = None;
-                }
-                if let Some((vx, vy)) = click {
-                    if editor
-                        .hit_close
-                        .map(|h| h.contains(vx, vy))
-                        .unwrap_or(false)
-                        || editor
-                            .hit_cancel
-                            .map(|h| h.contains(vx, vy))
-                            .unwrap_or(false)
-                    {
-                        cancel = true;
-                    } else if editor.hit_save.map(|h| h.contains(vx, vy)).unwrap_or(false) {
-                        save = true;
-                    } else {
-                        for hit in &editor.hits {
-                            if hit.contains(vx, vy) {
-                                if editor.selected == hit.idx {
-                                    bso_adjust_row(&mut editor.config, hit.idx, 1);
-                                    editor.message = None;
-                                } else {
-                                    editor.selected = hit.idx;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if cancel {
-            state.bso_editor = None;
-        } else if save {
-            self.save_bso_editor(state);
-        }
-    }
-
-    fn draw_bso_editor_modal(&self, ui: &Ui, state: &mut LibraryState) {
-        let (ww, wh) = self.ui_window_pixels();
-        let k = (wh as f32 / UI_HEIGHT).max(0.35);
-        let lw = ww as f32 / k;
-        let lh = wh as f32 / k;
-        let Some(editor) = state.bso_editor.as_mut() else {
-            return;
-        };
-        ui.fill_alpha(0.0, 0.0, lw, lh, (6, 7, 13), 140);
-        let panel_w = (lw - 180.0).clamp(600.0, 760.0);
-        let row_h = 30.0;
-        let panel_h = 76.0 + BSO_EDITOR_ROWS as f32 * row_h + 120.0;
-        let px = ((lw - panel_w) * 0.5).max(12.0);
-        let py = ((lh - panel_h) * 0.5).max(8.0);
-        ui.rounded_alpha(
-            px + 3.0,
-            py + 8.0,
-            panel_w,
-            panel_h,
-            [20.0; 4],
-            (0, 0, 0),
-            120,
-        );
-        ui.rounded_border(
-            px,
-            py,
-            panel_w,
-            panel_h,
-            [16.0; 4],
-            1.4,
-            (68, 69, 75),
-            (22, 23, 29),
-        );
-        ui.text(
-            px + 28.0,
-            py + 20.0,
-            "Éditeur BSO",
-            STYLE_HEADING,
-            (248, 249, 253),
-        );
-        let subtitle = fit_text(
-            &format!("{} — widescreen par ROM (format bsnes-hd)", editor.title),
-            STYLE_SMALL,
-            panel_w - 92.0,
-        );
-        ui.text(
-            px + 28.0,
-            py + 49.0,
-            &subtitle,
-            STYLE_SMALL,
-            (143, 144, 148),
-        );
-        let close_cx = px + panel_w - 30.0;
-        let close_cy = py + 30.0;
-        ui.line(
-            close_cx - 5.0,
-            close_cy - 5.0,
-            close_cx + 5.0,
-            close_cy + 5.0,
-            1.8,
-            (169, 170, 174),
-        );
-        ui.line(
-            close_cx + 5.0,
-            close_cy - 5.0,
-            close_cx - 5.0,
-            close_cy + 5.0,
-            1.8,
-            (169, 170, 174),
-        );
-        editor.hit_close = Some(Hit::new(close_cx - 14.0, close_cy - 14.0, 28.0, 28.0, 0));
-        ui.fill(px + 20.0, py + 70.0, panel_w - 40.0, 1.0, (47, 48, 54));
-
-        let rows_top = py + 80.0;
-        let left = px + 28.0;
-        let right = px + panel_w - 26.0;
-        editor.hits.clear();
-        for row in 0..BSO_EDITOR_ROWS {
-            let ry = rows_top + row as f32 * row_h;
-            let selected = row == editor.selected;
-            if selected {
-                ui.rounded_alpha(
-                    px + 16.0,
-                    ry,
-                    panel_w - 32.0,
-                    row_h - 2.0,
-                    [7.0; 4],
-                    (41, 42, 48),
-                    170,
-                );
-            }
-            let text_y = ry + (row_h - 2.0 - STYLE_SMALL.cap()) * 0.5;
-            ui.text(
-                left,
-                text_y,
-                bso_row_label(row),
-                STYLE_SMALL,
-                if selected {
-                    (246, 247, 251)
-                } else {
-                    (212, 213, 217)
-                },
-            );
-            let value = bso_row_value(&editor.config, row);
-            let fit = fit_text(&value, STYLE_SMALL, panel_w * 0.46);
-            ui.text_right(
-                right - 36.0,
-                text_y,
-                &fit,
-                STYLE_SMALL,
-                if selected {
-                    (238, 239, 243)
-                } else {
-                    (178, 179, 183)
-                },
-            );
-            let chev_color = if selected {
-                (150, 174, 235)
-            } else {
-                (113, 114, 120)
-            };
-            icon_chevron_left(ui, right - 24.0, ry + (row_h - 2.0) * 0.5, chev_color);
-            icon_chevron_right(ui, right - 8.0, ry + (row_h - 2.0) * 0.5, chev_color);
-            editor
-                .hits
-                .push(Hit::new(px + 16.0, ry, panel_w - 32.0, row_h - 2.0, row));
-        }
-
-        let hint_y = rows_top + BSO_EDITOR_ROWS as f32 * row_h + 6.0;
-        if let Some(message) = &editor.message {
-            let fit = fit_text(message, STYLE_SMALL, panel_w - 56.0);
-            ui.text(px + 28.0, hint_y, &fit, STYLE_SMALL, (246, 138, 130));
-        } else {
-            let preview = format!(
-                "{} : {}",
-                bso_editor_path(&editor.rom)
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or(".bso"),
-                editor.config.to_bso_string()
-            );
-            let fit = fit_text(&preview, STYLE_SMALL, panel_w - 56.0);
-            ui.text(px + 28.0, hint_y, &fit, STYLE_SMALL, (129, 130, 134));
-        }
-
-        let btn_y = py + panel_h - 46.0;
-        let save_label = "Enregistrer (Entrée)";
-        let save_w = text_width(&display_text(save_label), STYLE_SMALL) + 30.0;
-        let save_x = right - save_w;
-        ui.rounded(save_x, btn_y, save_w, 32.0, [8.0; 4], C_ACCENT);
-        ui.text_center(
-            save_x + save_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
-            save_label,
-            STYLE_SMALL,
-            (27, 22, 5),
-        );
-        editor.hit_save = Some(Hit::new(save_x, btn_y, save_w, 32.0, 0));
-        let cancel_label = "Annuler (Échap)";
-        let cancel_w = text_width(&display_text(cancel_label), STYLE_SMALL) + 30.0;
-        let cancel_x = save_x - 10.0 - cancel_w;
-        ui.rounded_border(
-            cancel_x,
-            btn_y,
-            cancel_w,
-            32.0,
-            [8.0; 4],
-            1.1,
-            (64, 65, 71),
-            (37, 38, 44),
-        );
-        ui.text_center(
-            cancel_x + cancel_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
-            cancel_label,
-            STYLE_SMALL,
-            (226, 227, 231),
-        );
-        editor.hit_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
-        ui.text(
-            px + 28.0,
-            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
-            "Flèches : modifier",
-            STYLE_SMALL,
-            (119, 120, 124),
-        );
-    }
-
-    // -----------------------------------------------------------------------
-    // Événements et entrées
-    // -----------------------------------------------------------------------
 
     fn poll_library_events(&mut self, state: &mut LibraryState) {
         let mut ev = [0u8; 256];
@@ -3530,30 +2029,13 @@ impl Frontend {
                     self.window_close = true;
                 }
                 SDL_EVENT_TEXT_INPUT => {
-                    if state.view == LibView::Library {
-                        let e = unsafe {
-                            std::ptr::read_unaligned(ev.as_ptr() as *const UiTextInputEvent)
-                        };
-                        if !e.text.is_null() {
-                            let text = unsafe { CStr::from_ptr(e.text) }.to_string_lossy();
-                            for ch in text.chars() {
-                                if state.pending_text.len() >= 48 {
-                                    break;
-                                }
-                                if ch.is_ascii_alphanumeric()
-                                    || ch == ' '
-                                    || ch == '-'
-                                    || ch == '_'
-                                    || ch == '\''
-                                    || matches!(
-                                        ch,
-                                        'é' | 'è' | 'ê' | 'ë' | 'à' | 'â' | 'ç' | 'ù' | 'û'
-                                    )
-                                {
-                                    state.pending_text.push(ch);
-                                }
-                            }
-                        }
+                    let e =
+                        unsafe { std::ptr::read_unaligned(ev.as_ptr() as *const UiTextInputEvent) };
+                    if !e.text.is_null() {
+                        let text = unsafe { CStr::from_ptr(e.text) }.to_string_lossy();
+                        let room = 48usize.saturating_sub(state.pending_text.chars().count());
+                        let typed = text.chars().filter(|c| !c.is_control()).take(room);
+                        state.pending_text.extend(typed);
                     }
                 }
                 SDL_EVENT_MOUSE_BUTTON_DOWN => {
@@ -3609,7 +2091,7 @@ impl Frontend {
         mask
     }
 
-    fn handle_library_input(&mut self, state: &mut LibraryState) -> Option<PathBuf> {
+    fn handle_library_input(&mut self, state: &mut LibraryState) -> Option<Launch> {
         let mask = self.library_key_mask();
         let edges = mask & !state.prev_keys;
         state.prev_keys = mask;
@@ -3658,192 +2140,13 @@ impl Frontend {
 
         let typed = std::mem::take(&mut state.pending_text);
 
-        if state.project_picker.is_some() {
-            if let Some((mx, my)) = state.pending_click.take() {
-                let k = state.ui_k.max(0.1);
-                let vx = mx / k;
-                let vy = my / k;
-                let (close_click, use_click, rows) = {
-                    let p = state.project_picker.as_ref()?;
-                    (
-                        p.hit_close.map(|h| h.contains(vx, vy)).unwrap_or(false)
-                            || p.hit_cancel.map(|h| h.contains(vx, vy)).unwrap_or(false),
-                        p.hit_use.map(|h| h.contains(vx, vy)).unwrap_or(false),
-                        p.hits.clone(),
-                    )
-                };
-                if close_click {
-                    state.project_picker = None;
-                    return None;
-                }
-                if use_click {
-                    Self::apply_project_picker(state);
-                    return None;
-                }
-                for hit in rows {
-                    if hit.contains(vx, vy) {
-                        if let Some(p) = state.project_picker.as_mut() {
-                            p.selected = hit.idx;
-                        }
-                        break;
-                    }
-                }
-                return None;
-            }
-            let n = state
-                .project_picker
-                .as_ref()
-                .map(|p| p.choices.len())
-                .unwrap_or(0);
-            let mut apply = false;
-            let mut close = false;
-            if let Some(p) = state.project_picker.as_mut() {
-                if up && p.selected > 0 {
-                    p.selected -= 1;
-                }
-                if down && p.selected + 1 < n {
-                    p.selected += 1;
-                }
-                if edges & B_HOME != 0 {
-                    p.selected = 0;
-                }
-                if edges & B_END != 0 {
-                    p.selected = n.saturating_sub(1);
-                }
-                if edges & B_PAGEUP != 0 {
-                    p.selected = p.selected.saturating_sub(5);
-                }
-                if edges & B_PAGEDOWN != 0 {
-                    p.selected = (p.selected + 5).min(n.saturating_sub(1));
-                }
-                if confirm {
-                    apply = true;
-                }
-                if back || edges & B_P != 0 {
-                    close = true;
-                }
-            }
-            if apply {
-                Self::apply_project_picker(state);
-            } else if close {
-                state.project_picker = None;
-            }
+        if state.view == LibView::Settings && state.settings.is_capturing() {
+            self.handle_settings_input(state, Nav::default());
             return None;
         }
-
-        if state.log_viewer.is_some() {
-            if let Some((mx, my)) = state.pending_click.take() {
-                let k = state.ui_k.max(0.1);
-                let vx = mx / k;
-                let vy = my / k;
-                let close = state
-                    .log_viewer
-                    .as_ref()
-                    .and_then(|v| v.hit_close)
-                    .map(|h| h.contains(vx, vy))
-                    .unwrap_or(false);
-                if close {
-                    state.log_viewer = None;
-                    return None;
-                }
-            }
-            let page = 16usize;
-            let mut closed = false;
-            if let Some(v) = state.log_viewer.as_mut() {
-                if up {
-                    v.scroll = v.scroll.saturating_sub(1);
-                }
-                if down {
-                    v.scroll = v.scroll.saturating_add(1);
-                }
-                if edges & B_PAGEUP != 0 {
-                    v.scroll = v.scroll.saturating_sub(page);
-                }
-                if edges & B_PAGEDOWN != 0 {
-                    v.scroll = v.scroll.saturating_add(page);
-                }
-                if edges & B_HOME != 0 {
-                    v.scroll = 0;
-                }
-                if edges & B_END != 0 {
-                    v.scroll = usize::MAX;
-                }
-                if back || confirm || edges & B_J != 0 {
-                    closed = true;
-                }
-            }
-            if closed {
-                state.log_viewer = None;
-            }
-            return None;
-        }
-
-        if state.pipeline_open {
-            if let Some((mx, my)) = state.pending_click.take() {
-                let k = state.ui_k.max(0.1);
-                let vx = mx / k;
-                let vy = my / k;
-                if state
-                    .hit_pipeline_close
-                    .map(|h| h.contains(vx, vy))
-                    .unwrap_or(false)
-                {
-                    self.hide_or_close_pipeline(state);
-                } else if state
-                    .hit_pipeline_cancel
-                    .map(|h| h.contains(vx, vy))
-                    .unwrap_or(false)
-                {
-                    let running = state
-                        .recompile_job
-                        .as_ref()
-                        .map(|j| j.is_running())
-                        .unwrap_or(false);
-                    if running {
-                        Self::cancel_recompile_job(state);
-                    } else {
-                        self.hide_or_close_pipeline(state);
-                    }
-                } else if state
-                    .hit_pipeline_logs
-                    .map(|h| h.contains(vx, vy))
-                    .unwrap_or(false)
-                {
-                    state.pipeline_show_logs = !state.pipeline_show_logs;
-                }
-            }
-            if back {
-                self.hide_or_close_pipeline(state);
-            } else if confirm {
-                let finished = state
-                    .recompile_job
-                    .as_ref()
-                    .map(|j| !j.is_running())
-                    .unwrap_or(true);
-                if finished {
-                    self.hide_or_close_pipeline(state);
-                }
-            }
-            return None;
-        }
-
-        if state.bso_editor.is_some() {
-            self.handle_bso_editor_input(state, up, down, left, right, confirm, back);
-            return None;
-        }
-
-        if state.view == LibView::Settings {
-            if state.settings.is_capturing() {
-                self.handle_settings_input(state, Nav::default());
-                return None;
-            }
-            if back || edges & B_S != 0 {
-                state.view = LibView::Library;
-                state.search_focused = false;
-                return None;
-            }
+        if state.view != LibView::Library {
             let axis = |less: bool, more: bool| i32::from(more) - i32::from(less);
-            let nav = Nav {
+            let mut nav = Nav {
                 vertical: axis(up, down),
                 horizontal: axis(left, right),
                 page: axis(
@@ -3852,34 +2155,48 @@ impl Frontend {
                 ),
                 confirm,
             };
+            if state.view == LibView::Game {
+                // Start lance le jeu au lieu de valider la ligne.
+                let play = pad_edges & (1 << 3) != 0;
+                nav.confirm &= !play;
+                let keys = GameKeys {
+                    nav,
+                    play,
+                    back,
+                    erase: edges & B_BACKSPACE != 0,
+                    typed,
+                };
+                return self.handle_game_input(state, keys);
+            }
+            if back || state.view == LibView::Settings && edges & B_S != 0 {
+                state.open_tab(0);
+                return None;
+            }
+            if state.view == LibView::Build {
+                return self.handle_build_input(state, nav).map(Launch::from);
+            }
             self.handle_settings_input(state, nav);
             return None;
         }
 
-        // Recherche : saisie directe (sauf si le premier caractère est un
-        // raccourci et que rien n'est encore filtré) ou après clic dans le champ.
-        let mut hotkeys_allowed = !state.search_focused;
-        if !typed.is_empty() {
-            let lower = typed.to_ascii_lowercase();
-            let first = lower.chars().next().unwrap_or(' ');
-            let first_is_hotkey = matches!(first, 'f' | 's' | 't');
-            let accept = state.search_focused || !state.search.is_empty() || !first_is_hotkey;
-            if accept {
-                state.search_focused = true;
-                hotkeys_allowed = false;
-                for ch in typed.chars() {
-                    if state.search.len() >= 40 {
-                        break;
-                    }
-                    let folded = search_key(&ch.to_string());
-                    if !folded.is_empty() {
-                        state.search.push_str(&folded);
-                        let disp = display_text(&ch.to_string());
-                        state.search_display.push_str(&disp);
-                    }
+        // Recherche : `/` ou un clic dans le champ. Sinon les lettres sont des
+        // raccourcis.
+        let hotkeys_allowed = !state.search_focused;
+        if state.search_focused {
+            for ch in typed.chars() {
+                let folded = search_key(&ch.to_string());
+                if state.search.len() < 40 && !folded.is_empty() {
+                    state.search.push_str(&folded);
+                    state
+                        .search_display
+                        .push_str(&display_text(&ch.to_string()));
                 }
+            }
+            if !typed.is_empty() {
                 state.rebuild();
             }
+        } else if typed.contains('/') {
+            state.search_focused = true;
         }
 
         if back {
@@ -3938,16 +2255,16 @@ impl Frontend {
             self.start_recompile_job(state);
             return None;
         }
-        if hotkeys_allowed && edges & B_E != 0 || pad_edges & (1 << 9) != 0 {
-            self.open_bso_editor(state);
-            return None;
-        }
-        if hotkeys_allowed && edges & B_J != 0 {
-            self.open_log_viewer(state);
-            return None;
-        }
-        if hotkeys_allowed && edges & B_P != 0 {
-            self.open_project_picker(state);
+        let sheet = [
+            (pad_edges & (1 << 9) != 0, 0),
+            (hotkeys_allowed && edges & B_E != 0, 1),
+            (hotkeys_allowed && edges & (B_P | B_J) != 0, 4),
+        ];
+        if let Some((_, tab)) = sheet.into_iter().find(|(pressed, _)| *pressed) {
+            self.open_sheet(state, tab);
+            if edges & B_J != 0 {
+                state.game.iter_mut().for_each(GameView::show_log);
+            }
             return None;
         }
 
@@ -3994,7 +2311,7 @@ impl Frontend {
             }
             if let Some(hit) = state.hit_play {
                 if hit.contains(vx, vy) {
-                    return state.current_entry().map(|e| e.path.clone());
+                    return state.current_entry().map(|e| e.path.clone().into());
                 }
             }
             if let Some(hit) = state.hit_recompile {
@@ -4003,14 +2320,8 @@ impl Frontend {
                     return None;
                 }
             }
-            if let Some(hit) = state.hit_bso {
-                if hit.contains(vx, vy) {
-                    self.open_bso_editor(state);
-                    return None;
-                }
-            }
-            if state.hit_projects.is_some_and(|h| h.contains(vx, vy)) {
-                self.open_project_picker(state);
+            if state.hit_sheet.is_some_and(|h| h.contains(vx, vy)) {
+                self.open_sheet(state, 0);
                 return None;
             }
             for (i, hit) in state.hit_engine.into_iter().enumerate() {
@@ -4032,13 +2343,13 @@ impl Frontend {
                     state.selected = hit.idx;
                     state.detail_for = None;
                     if click_launch {
-                        return state.current_entry().map(|e| e.path.clone());
+                        return state.current_entry().map(|e| e.path.clone().into());
                     }
                     break;
                 }
             }
             if click_launch {
-                return state.current_entry().map(|e| e.path.clone());
+                return state.current_entry().map(|e| e.path.clone().into());
             }
         }
 
@@ -4076,7 +2387,7 @@ impl Frontend {
                 state.detail_for = None;
             }
             if confirm {
-                return state.current_entry().map(|e| e.path.clone());
+                return state.current_entry().map(|e| e.path.clone().into());
             }
         }
         None
@@ -4207,7 +2518,9 @@ impl Frontend {
             1 => match row {
                 0 | 1 => {
                     self.port_devices[row] = Self::cycle_port_device(self.port_devices[row], dir);
-                    self.settings.ports[row] = self.port_devices[row];
+                    if !self.local_ports[row] {
+                        self.settings.ports[row] = self.port_devices[row];
+                    }
                 }
                 _ => return,
             },
@@ -4252,7 +2565,9 @@ impl Frontend {
                         InputDevice::None,
                     ];
                     self.port_devices[row] = DEVICES[value.min(DEVICES.len() - 1)];
-                    self.settings.ports[row] = self.port_devices[row];
+                    if !self.local_ports[row] {
+                        self.settings.ports[row] = self.port_devices[row];
+                    }
                 }
                 _ => return,
             },
@@ -5250,17 +3565,31 @@ impl Frontend {
 
     fn launch_library_game(
         &mut self,
-        rom: &Path,
-        project_dir: Option<&Path>,
+        launch: &Launch,
+        prefs: &mut LibraryPrefs,
     ) -> Result<(), String> {
-        let mut cart = self.load_cartridge_for_rom(rom)?;
-        if let Some(message) = sfcrecomp_core::firmware::attach_and_describe(&mut cart) {
-            eprintln!("sfcrecomp: {message}");
+        let rom = launch.rom.as_path();
+        let mut game = prefs.game(rom);
+        let mut cart = self.load_cartridge_for_rom(rom, prefs)?;
+        if let Some(chip) = cart.unsupported_chip() {
+            return Err(unsupported_message(chip));
+        }
+        self.set_state_dir_for_rom(rom);
+        let state = match launch.slot.and_then(|slot| self.state_slot_path(slot)) {
+            Some(path) => Some(fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?),
+            None => None,
+        };
+        let builtin = game.builtin_dsp && cart.coprocessor == Coprocessor::Dsp1;
+        if !builtin {
+            if let Some(message) = sfcrecomp_core::firmware::attach_and_describe(&mut cart) {
+                eprintln!("sfcrecomp: {message}");
+            }
         }
         let mut snes = Snes::new(cart, None);
-        self.port_devices = self.settings.ports;
-        for (port, device) in self.port_devices.iter().enumerate() {
-            snes.set_port_device(port, *device);
+        for port in 0..2 {
+            self.local_ports[port] = game.ports[port].is_some();
+            self.port_devices[port] = game.ports[port].unwrap_or(self.settings.ports[port]);
+            snes.set_port_device(port, self.port_devices[port]);
         }
         let mut bso_attached = false;
         if let Some(bso) = discover_bso(rom) {
@@ -5284,7 +3613,10 @@ impl Frontend {
                         snes.bus.cheats = cheats;
                     }
                 }
-                Err(e) => eprintln!("sfcrecomp: fichier de triches ignoré : {e}"),
+                Err(e) => {
+                    eprintln!("sfcrecomp: fichier de triches ignoré : {e}");
+                    self.show_game_toast("Triches ignorées : un code n’est pas valide");
+                }
             }
         }
         // SRAM persistante identique au chemin CLI.
@@ -5299,22 +3631,44 @@ impl Frontend {
         }
         // Backend C11 : projet effectif (choix manuel ou projet par défaut
         // du pipeline) ; en cas de manifeste/ROM invalide, repli interpréteur.
-        if let Some(dir) = project_dir {
-            match sfcrecomp_recomp::attach_recompiled(&mut snes, dir) {
+        if let Some(dir) = effective_project_dir(rom, prefs) {
+            match sfcrecomp_recomp::attach_recompiled(&mut snes, &dir) {
                 Ok(()) => eprintln!("sfcrecomp: backend recompilé actif ({})", dir.display()),
-                Err(e) => eprintln!(
-                    "sfcrecomp: projet recompilé {} ignoré, repli interpréteur : {e}",
-                    dir.display()
-                ),
+                Err(e) => {
+                    eprintln!(
+                        "sfcrecomp: projet recompilé {} ignoré, repli interpréteur : {e}",
+                        dir.display()
+                    );
+                    self.show_game_toast("Code C ignoré : ce jeu est à recompiler");
+                }
             }
         }
-        self.set_state_dir_for_rom(rom);
         self.set_bso_attached(bso_attached);
         self.ui_stop_text();
         self.menu_open = false;
         self.prev_hotkeys = 0;
         self.quit = false;
-        let result = self.run(&mut snes, None);
+        if let Some(image) = game.image {
+            self.settings.shared_image = Some(self.settings.image_sound());
+            self.settings.set_image_sound(image);
+        }
+        let result = self.run_with_state(&mut snes, None, state.as_deref());
+        // Ce qui a changé pendant la partie reste propre au jeu.
+        let before = game.clone();
+        for port in 0..2 {
+            if self.local_ports[port] {
+                game.ports[port] = Some(self.port_devices[port]);
+            }
+        }
+        self.local_ports = [false; 2];
+        self.port_devices = self.settings.ports;
+        if let Some(shared) = self.settings.shared_image.take() {
+            game.image = Some(self.settings.image_sound());
+            self.settings.set_image_sound(shared);
+        }
+        if game != before {
+            prefs.set_game(rom, game);
+        }
         if sram_enabled && snes.has_battery_sram() && snes.take_sram_dirty() {
             let srm = Self::library_sram_path(rom);
             let _ = fs::write(&srm, snes.sram());
@@ -5347,16 +3701,14 @@ impl Frontend {
             let page = page.trim_start_matches(':').parse().unwrap_or(0);
             state.settings.open_page(page);
         }
-        if start_mode.eq_ignore_ascii_case("bso") {
-            self.open_bso_editor(&mut state);
+        // `jeu` ou `jeu:3` pour un onglet précis de la fiche.
+        if let Some(tab) = start_mode.strip_prefix("jeu") {
+            let tab = tab.trim_start_matches(':').parse().unwrap_or(0);
+            self.open_sheet(&mut state, tab);
         }
-        if start_mode.eq_ignore_ascii_case("log") {
-            self.open_log_viewer(&mut state);
+        if start_mode == "recompilation" {
+            state.open_tab(2);
         }
-        if start_mode.eq_ignore_ascii_case("projects") {
-            self.open_project_picker(&mut state);
-        }
-        let auto_pipeline = start_mode.eq_ignore_ascii_case("pipeline");
         self.quit = false;
         self.window_close = false;
         self.menu_open = false;
@@ -5380,7 +3732,7 @@ impl Frontend {
                 Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
             })
             .collect();
-        if auto_pipeline {
+        if start_mode == "pipeline" {
             self.start_recompile_job(&mut state);
         }
         let mut frame_no = 0u64;
@@ -5411,24 +3763,18 @@ impl Frontend {
             } else {
                 self.handle_library_input(&mut state)
             };
-            if let Some(path) = launch {
+            if let Some(launch) = launch {
                 state.search_focused = false;
-                let project_dir = effective_project_dir(&path, &state.prefs);
-                let problem = state.detail.as_ref().and_then(|d| d.problem.clone());
-                let launched = match problem {
-                    Some(reason) => Err(reason),
-                    None => self.launch_library_game(&path, project_dir.as_deref()),
-                };
-                match launched {
+                match self.launch_library_game(&launch, &mut state.prefs) {
                     Ok(()) => {
                         state
                             .prefs
                             .recent
-                            .insert(rom_pref_key(&path), epoch_seconds());
+                            .insert(rom_pref_key(&launch.rom), epoch_seconds());
                         state.prefs.save();
                         if state.sort == Sort::Played || FILTERS[state.filter].0 == Filter::Recent {
                             state.rebuild();
-                            state.selected = 0;
+                            state.select_game(&launch.rom);
                         }
                     }
                     Err(e) => {
@@ -5441,6 +3787,7 @@ impl Frontend {
                 }
                 self.quit = false;
                 state.detail_for = None;
+                state.game.iter_mut().for_each(GameView::refresh);
                 state.prev_keys = 0;
             }
             self.refresh_library_detail(&mut state);
@@ -5477,42 +3824,9 @@ impl Frontend {
     }
 }
 
-fn draw_badge_right(
-    ui: &Ui,
-    right: f32,
-    y: f32,
-    text: &str,
-    bg: (u8, u8, u8),
-    fg: (u8, u8, u8),
-) -> f32 {
-    let clean = display_text(text);
-    let tw = text_width(&clean, STYLE_SMALL);
-    let w = tw + 16.0;
-    let x = right - w;
-    ui.rounded(x, y, w, 20.0, [5.0; 4], bg);
-    ui.text(
-        x + 8.0,
-        y + (20.0 - STYLE_SMALL.cap()) * 0.5,
-        &clean,
-        STYLE_SMALL,
-        fg,
-    );
-    w
-}
-
 fn opt_label(level: sfcrecomp_recomp::OptLevel) -> &'static str {
     let found = super::OPT_LEVELS.iter().find(|(l, ..)| *l == level);
     found.map_or("", |(_, _, label)| label)
-}
-
-fn progress_step_detail(step: u8) -> &'static str {
-    match step {
-        0 => "Analyse CFG",
-        1 => "Génération C11",
-        2 => "Compilation C",
-        3 => "Liaison",
-        _ => "Bibliothèque prête",
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5758,6 +4072,29 @@ mod tests {
                 ("/tmp/roms/b.sfc".to_string(), String::new()),
             ]),
             recent: BTreeMap::from([("/tmp/roms/a\u{e9} b.sfc".to_string(), 1_800_000_000)]),
+            games: BTreeMap::from([
+                (
+                    "/tmp/roms/a.sfc".to_string(),
+                    GamePrefs {
+                        ports: [None, Some(InputDevice::Mouse)],
+                        image: Some(ImageSound {
+                            aspect: AspectMode::Classic4x3,
+                            filter: FilterMode::Scanlines,
+                            volume: 65,
+                        }),
+                        builtin_dsp: true,
+                        patch: Some(PathBuf::from("/tmp/patchs/a b.bps")),
+                    },
+                ),
+                (
+                    "/tmp/roms/b.sfc".to_string(),
+                    GamePrefs {
+                        // Aucun patch, même s'il y en a un à côté du jeu.
+                        patch: Some(PathBuf::new()),
+                        ..GamePrefs::default()
+                    },
+                ),
+            ]),
         };
         let text = prefs.to_text();
         let parsed = LibraryPrefs::from_text(&text);
@@ -5765,6 +4102,8 @@ mod tests {
         assert_eq!(parsed.favorites, prefs.favorites);
         assert_eq!(parsed.projects, prefs.projects);
         assert_eq!(parsed.recent, prefs.recent);
+        assert_eq!(parsed.games, prefs.games);
+        assert_eq!(parsed.patch_for(Path::new("/tmp/roms/b.sfc")), None);
     }
 
     #[test]
@@ -5779,6 +4118,7 @@ mod tests {
   "title": "Jeu \"Test\"",
   "rom_fnv1a64": "0123456789abcdef",
   "rom_len": 32768,
+  "library": "libsfc_game.so",
   "blocks": [
     {"function": "a"},
     {"function": "b"}
@@ -5791,6 +4131,10 @@ mod tests {
         assert_eq!(summary.rom_len, 32768);
         assert_eq!(summary.abi_version, 3);
         assert_eq!(summary.blocks, 2);
+        // Sans sa bibliothèque, ou d'une autre version, il ne sert pas.
+        assert!(!project_usable(&dir));
+        fs::write(dir.join("libsfc_game.so"), "").unwrap();
+        assert!(project_usable(&dir));
 
         let rom = PathBuf::from("/tmp/rom-test.sfc");
         let key = rom_pref_key(&rom);
@@ -5847,7 +4191,7 @@ mod tests {
     }
 
     #[test]
-    fn recompile_queue_dedupes_and_formats_badge() {
+    fn recompile_queue_ignores_a_game_already_waiting() {
         let mut q = VecDeque::new();
         assert!(queue_recompile_entry(&mut q, Path::new("/roms/a.sfc"), "A"));
         assert!(queue_recompile_entry(&mut q, Path::new("/roms/b.sfc"), "B"));
@@ -5859,9 +4203,6 @@ mod tests {
         assert_eq!(q.len(), 2);
         assert_eq!(q.pop_front().unwrap().1, "A");
         assert_eq!(q.pop_front().unwrap().1, "B");
-        assert_eq!(recompile_badge_label(42, 0), "AOT 42%");
-        assert_eq!(recompile_badge_label(42, 2), "AOT 42% (+2)");
-        assert_eq!(recompile_badge_label(120, 1), "AOT 100% (+1)");
     }
 
     #[test]
@@ -6044,23 +4385,19 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
         let rom = dir.join("game.sfc");
         fs::write(&rom, b"dummy").unwrap();
-        let editor = BsoEditorState {
-            rom: rom.clone(),
-            title: "game".to_string(),
-            config: cfg.clone(),
-            selected: 0,
-            hits: Vec::new(),
-            hit_save: None,
-            hit_cancel: None,
-            hit_close: None,
-            message: None,
-        };
-        let path = bso_editor_save(&editor).expect("sauvegarde");
+        let path = save_bso(&rom, &cfg).expect("sauvegarde");
         assert_eq!(path, dir.join("game.bso"));
         let text = fs::read_to_string(&path).unwrap();
         assert_eq!(text.trim(), cfg.to_bso_string());
         assert_eq!(parse_bso(&text).config, cfg);
-        assert_eq!(bso_editor_path(&rom), path);
+        // L'original n'est copié qu'une fois, et nos propres fichiers jamais.
+        save_bso(&rom, &cfg).unwrap();
+        assert!(!dir.join("game.bso.bak").exists());
+        fs::write(&path, "w2 // original").unwrap();
+        save_bso(&rom, &cfg).unwrap();
+        save_bso(&rom, &WidescreenConfig::default()).unwrap();
+        let kept = fs::read_to_string(dir.join("game.bso.bak")).unwrap();
+        assert_eq!(kept, "w2 // original");
         let _ = fs::remove_dir_all(&dir);
     }
 

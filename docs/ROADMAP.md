@@ -76,6 +76,10 @@ Ce plan fixe les priorités ; les jalons M0 à M7 ci-dessous gardent le détail.
 
 ### Points d'arrêt récents (à relire rapidement)
 
+- **2027-01-02 — version 0.2, étape 4** : page Recompilation (file d'attente,
+  projet remplacé seulement s'il est complet) et fiche par jeu en cinq onglets
+  (moteur, patch, ports, image et son, écran large, triches, sauvegardes,
+  projet C) ; les anciennes fenêtres sont retirées. Suite : menu en jeu.
 - **2027-01-02 — version 0.2, étape 3** : réglages complets en six catégories
   (touches et manettes, volume et délai, firmwares DSP, compilateur avec essai,
   taille de l'interface, rembobinage) — voir `docs/UI.md`. Suite : écran de
