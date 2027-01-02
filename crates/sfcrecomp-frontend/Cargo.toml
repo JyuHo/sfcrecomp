@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+fontdue.workspace = true
 libloading.workspace = true
 sfcrecomp-core = { path = "../sfcrecomp-core" }
 sfcrecomp-recomp = { path = "../sfcrecomp-recomp" }

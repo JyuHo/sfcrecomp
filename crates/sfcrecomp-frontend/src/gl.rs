@@ -53,6 +53,8 @@ pub(super) const GL_COLOR_ATTACHMENT0: u32 = 0x8CE0;
 pub(super) const GL_FRAMEBUFFER_COMPLETE: u32 = 0x8CD5;
 pub(super) const GL_RENDERER: u32 = 0x1F01;
 pub(super) const GL_FUNC_ADD: u32 = 0x8006;
+const GL_RED: u32 = 0x1903;
+const GL_R8: u32 = 0x8229;
 
 macro_rules! gl_fns {
     ($( $name:ident : $ty:ty ),* $(,)?) => {
@@ -140,6 +142,19 @@ gl_fns! {
     glDeleteFramebuffers: unsafe extern "system" fn(i32, *const u32),
 }
 
+/// Forme lissée : rectangle arrondi, cercle, contour ou trait incliné.
+pub(super) struct Shape {
+    pub(super) center: (f32, f32),
+    pub(super) half: (f32, f32),
+    /// Haut gauche, haut droit, bas droit, bas gauche.
+    pub(super) radii: [f32; 4],
+    /// Épaisseur du contour, ou 0 pour une forme pleine.
+    pub(super) stroke: f32,
+    pub(super) angle: f32,
+    pub(super) color: (u8, u8, u8),
+    pub(super) alpha: u8,
+}
+
 pub(super) struct GlBackend {
     pub(super) fns: GlFns,
     rect_program: u32,
@@ -152,6 +167,13 @@ pub(super) struct GlBackend {
     tex_vbo: u32,
     tex_u_viewport: i32,
     tex_u_sampler: i32,
+    shape_program: u32,
+    shape_u: [i32; 5],
+    text_program: u32,
+    text_u_viewport: i32,
+    text_u_sampler: i32,
+    text_u_color: i32,
+    text_tex: u32,
     pub(super) game_tex: u32,
     game_tex_w: i32,
     game_tex_h: i32,
@@ -195,6 +217,34 @@ out vec4 oColor;
 void main() { oColor = texture(uTex, vUV); }
 "#;
 
+/// Rectangle à coins arrondis, plein ou en contour, avec bord lissé. `vUV` est
+/// la position en pixels depuis le centre de la forme.
+const SHAPE_FS: &str = r#"#version 330 core
+uniform vec2 uHalf;
+uniform vec4 uRadii;
+uniform float uStroke;
+uniform vec4 uColor;
+in vec2 vUV;
+out vec4 oColor;
+void main() {
+    float r = vUV.y < 0.0 ? (vUV.x < 0.0 ? uRadii.x : uRadii.y)
+                          : (vUV.x < 0.0 ? uRadii.w : uRadii.z);
+    vec2 q = abs(vUV) - uHalf + r;
+    float d = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - r;
+    float a = clamp(0.5 - d, 0.0, 1.0);
+    if (uStroke > 0.0) a *= clamp(0.5 + d + uStroke, 0.0, 1.0);
+    oColor = vec4(uColor.rgb, uColor.a * a);
+}
+"#;
+
+const TEXT_FS: &str = r#"#version 330 core
+uniform sampler2D uTex;
+uniform vec4 uColor;
+in vec2 vUV;
+out vec4 oColor;
+void main() { oColor = vec4(uColor.rgb, uColor.a * texture(uTex, vUV).r); }
+"#;
+
 impl GlBackend {
     pub(super) fn new(sdl: &Sdl) -> Result<Self, String> {
         let fns = GlFns::load(sdl)?;
@@ -220,6 +270,13 @@ impl GlBackend {
             tex_vbo: 0,
             tex_u_viewport: -1,
             tex_u_sampler: -1,
+            shape_program: 0,
+            shape_u: [-1; 5],
+            text_program: 0,
+            text_u_viewport: -1,
+            text_u_sampler: -1,
+            text_u_color: -1,
+            text_tex: 0,
             game_tex: 0,
             game_tex_w: 0,
             game_tex_h: 0,
@@ -228,7 +285,37 @@ impl GlBackend {
         };
         gl.rect_program = gl.compile_program(RECT_VS, RECT_FS, &[])?;
         gl.tex_program = gl.compile_program(TEX_VS, TEX_FS, &[])?;
+        gl.text_program = gl.compile_program(TEX_VS, TEXT_FS, &[])?;
+        gl.shape_program = gl.compile_program(TEX_VS, SHAPE_FS, &[])?;
         unsafe {
+            gl.shape_u = [c"uViewport", c"uHalf", c"uRadii", c"uStroke", c"uColor"]
+                .map(|name| (gl.fns.glGetUniformLocation)(gl.shape_program, name.as_ptr()));
+            gl.text_u_viewport =
+                (gl.fns.glGetUniformLocation)(gl.text_program, c"uViewport".as_ptr());
+            gl.text_u_sampler = (gl.fns.glGetUniformLocation)(gl.text_program, c"uTex".as_ptr());
+            gl.text_u_color = (gl.fns.glGetUniformLocation)(gl.text_program, c"uColor".as_ptr());
+            let side = super::text::atlas_size() as i32;
+            (gl.fns.glGenTextures)(1, &mut gl.text_tex);
+            (gl.fns.glBindTexture)(GL_TEXTURE_2D, gl.text_tex);
+            for (name, value) in [
+                (GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE),
+                (GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE),
+                (GL_TEXTURE_MIN_FILTER, GL_NEAREST),
+                (GL_TEXTURE_MAG_FILTER, GL_NEAREST),
+            ] {
+                (gl.fns.glTexParameteri)(GL_TEXTURE_2D, name, value as i32);
+            }
+            (gl.fns.glTexImage2D)(
+                GL_TEXTURE_2D,
+                0,
+                GL_R8 as i32,
+                side,
+                side,
+                0,
+                GL_RED,
+                GL_UNSIGNED_BYTE,
+                std::ptr::null(),
+            );
             gl.rect_u_viewport =
                 (gl.fns.glGetUniformLocation)(gl.rect_program, c"uViewport".as_ptr());
             gl.rect_u_color = (gl.fns.glGetUniformLocation)(gl.rect_program, c"uColor".as_ptr());
@@ -574,6 +661,125 @@ impl GlBackend {
         }
     }
 
+    /// Dessine une forme lissée, en pixels.
+    pub(super) fn draw_shape(&self, shape: &Shape, win_w: i32, win_h: i32) {
+        // Un pixel de plus de chaque côté pour le bord lissé.
+        let (hw, hh) = (shape.half.0 + 1.0, shape.half.1 + 1.0);
+        let (sin, cos) = shape.angle.sin_cos();
+        let mut data = [0f32; 24];
+        let corners = [
+            (-hw, -hh),
+            (hw, -hh),
+            (hw, hh),
+            (-hw, -hh),
+            (hw, hh),
+            (-hw, hh),
+        ];
+        for (out, (u, v)) in data.chunks_exact_mut(4).zip(corners) {
+            out[0] = shape.center.0 + u * cos - v * sin;
+            out[1] = shape.center.1 + u * sin + v * cos;
+            out[2] = u;
+            out[3] = v;
+        }
+        let [u_viewport, u_half, u_radii, u_stroke, u_color] = self.shape_u;
+        let [r0, r1, r2, r3] = shape.radii;
+        let (r, g, b) = shape.color;
+        unsafe {
+            (self.fns.glEnable)(GL_BLEND);
+            (self.fns.glBlendEquation)(GL_FUNC_ADD);
+            (self.fns.glBlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.fns.glDisable)(GL_FRAMEBUFFER_SRGB);
+            (self.fns.glDisable)(GL_DEPTH_TEST);
+            (self.fns.glUseProgram)(self.shape_program);
+            (self.fns.glUniform2f)(u_viewport, win_w.max(1) as f32, win_h.max(1) as f32);
+            (self.fns.glUniform2f)(u_half, shape.half.0, shape.half.1);
+            (self.fns.glUniform4f)(u_radii, r0, r1, r2, r3);
+            (self.fns.glUniform1f)(u_stroke, shape.stroke);
+            (self.fns.glUniform4f)(
+                u_color,
+                r as f32 / 255.0,
+                g as f32 / 255.0,
+                b as f32 / 255.0,
+                shape.alpha as f32 / 255.0,
+            );
+            (self.fns.glBindVertexArray)(self.tex_vao);
+            (self.fns.glBindBuffer)(GL_ARRAY_BUFFER, self.tex_vbo);
+            (self.fns.glBufferData)(
+                GL_ARRAY_BUFFER,
+                std::mem::size_of_val(&data) as isize,
+                data.as_ptr() as *const c_void,
+                GL_DYNAMIC_DRAW,
+            );
+            (self.fns.glDrawArrays)(GL_TRIANGLES, 0, 6);
+            (self.fns.glBindVertexArray)(0);
+            (self.fns.glDisable)(GL_BLEND);
+        }
+    }
+
+    /// Copie un glyphe dans l'atlas de texte.
+    pub(super) fn upload_glyph(&self, u: usize, v: usize, w: usize, h: usize, coverage: &[u8]) {
+        if w == 0 || h == 0 || coverage.len() != w * h {
+            return;
+        }
+        unsafe {
+            (self.fns.glActiveTexture)(GL_TEXTURE0);
+            (self.fns.glBindTexture)(GL_TEXTURE_2D, self.text_tex);
+            (self.fns.glPixelStorei)(GL_UNPACK_ALIGNMENT, 1);
+            (self.fns.glTexSubImage2D)(
+                GL_TEXTURE_2D,
+                0,
+                u as i32,
+                v as i32,
+                w as i32,
+                h as i32,
+                GL_RED,
+                GL_UNSIGNED_BYTE,
+                coverage.as_ptr() as *const c_void,
+            );
+        }
+    }
+
+    /// Dessine des glyphes de l'atlas (sommets x, y, u, v) d'une seule couleur.
+    pub(super) fn draw_glyphs(&self, data: &[f32], color: (u8, u8, u8), win_w: i32, win_h: i32) {
+        if data.is_empty() {
+            return;
+        }
+        unsafe {
+            (self.fns.glEnable)(GL_BLEND);
+            (self.fns.glBlendEquation)(GL_FUNC_ADD);
+            (self.fns.glBlendFunc)(GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);
+            (self.fns.glDisable)(GL_FRAMEBUFFER_SRGB);
+            (self.fns.glDisable)(GL_DEPTH_TEST);
+            (self.fns.glUseProgram)(self.text_program);
+            (self.fns.glUniform2f)(
+                self.text_u_viewport,
+                win_w.max(1) as f32,
+                win_h.max(1) as f32,
+            );
+            (self.fns.glUniform4f)(
+                self.text_u_color,
+                color.0 as f32 / 255.0,
+                color.1 as f32 / 255.0,
+                color.2 as f32 / 255.0,
+                1.0,
+            );
+            (self.fns.glActiveTexture)(GL_TEXTURE0);
+            (self.fns.glBindTexture)(GL_TEXTURE_2D, self.text_tex);
+            (self.fns.glUniform1i)(self.text_u_sampler, 0);
+            (self.fns.glBindVertexArray)(self.tex_vao);
+            (self.fns.glBindBuffer)(GL_ARRAY_BUFFER, self.tex_vbo);
+            (self.fns.glBufferData)(
+                GL_ARRAY_BUFFER,
+                std::mem::size_of_val(data) as isize,
+                data.as_ptr() as *const c_void,
+                GL_DYNAMIC_DRAW,
+            );
+            (self.fns.glDrawArrays)(GL_TRIANGLES, 0, (data.len() / 4) as i32);
+            (self.fns.glBindVertexArray)(0);
+            (self.fns.glDisable)(GL_BLEND);
+        }
+    }
+
     pub(super) fn screenshot_bmp(&self, path: &Path, w: i32, h: i32) -> Result<(), String> {
         if w <= 0 || h <= 0 {
             return Err("dimensions de capture invalides".to_string());
@@ -603,6 +809,18 @@ impl GlBackend {
         if self.game_tex != 0 {
             unsafe { (self.fns.glDeleteTextures)(1, &self.game_tex) };
             self.game_tex = 0;
+        }
+        if self.text_tex != 0 {
+            unsafe { (self.fns.glDeleteTextures)(1, &self.text_tex) };
+            self.text_tex = 0;
+        }
+        if self.shape_program != 0 {
+            unsafe { (self.fns.glDeleteProgram)(self.shape_program) };
+            self.shape_program = 0;
+        }
+        if self.text_program != 0 {
+            unsafe { (self.fns.glDeleteProgram)(self.text_program) };
+            self.text_program = 0;
         }
         if self.rect_program != 0 {
             unsafe { (self.fns.glDeleteProgram)(self.rect_program) };

@@ -4,8 +4,9 @@
 Actions — 2027-01-01.*
 
 Le dépôt ne contient aucune ROM, aucun firmware ni asset commercial : les
-paquets ne contiennent que le binaire `sfcrecomp`, la licence MIT, le README
-et la documentation `docs/`.
+paquets ne contiennent que le binaire `sfcrecomp`, la licence MIT, les
+licences des polices embarquées (`licences/`), le README et la documentation
+`docs/`.
 
 ## Prérequis
 
@@ -39,7 +40,7 @@ SKIP_BUILD=1 TARGET=linux-x86_64 OUT_DIR=/tmp/dist ./scripts/package-release.sh
 Le script produit :
 
 - `dist/sfcrecomp-<version>-<target>.tar.gz` contenant
-  `sfcrecomp`, `README.md`, `LICENSE` et `docs/` ;
+  `sfcrecomp`, `README.md`, `LICENSE`, `licences/` et `docs/` ;
 - `dist/sfcrecomp-<version>-<target>.tar.gz.sha256` (format `sha256sum`).
 
 Vérification :

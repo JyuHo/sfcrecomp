@@ -34,6 +34,9 @@ New-Item -ItemType Directory -Force -Path $Stage | Out-Null
 Copy-Item $Bin (Join-Path $Stage "sfcrecomp.exe")
 Copy-Item (Join-Path $Root "README.md") $Stage
 Copy-Item (Join-Path $Root "LICENSE") $Stage
+$LicencesDest = Join-Path $Stage "licences"
+New-Item -ItemType Directory -Force -Path $LicencesDest | Out-Null
+Copy-Item (Join-Path $Root "crates\sfcrecomp-frontend\assets\fonts\*-OFL.txt") $LicencesDest
 $DocsDest = Join-Path $Stage "docs"
 New-Item -ItemType Directory -Force -Path $DocsDest | Out-Null
 Copy-Item (Join-Path $Root "docs\*") $DocsDest -Recurse -Force

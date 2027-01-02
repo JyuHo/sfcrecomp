@@ -14,10 +14,13 @@ chargé dynamiquement via `SDL_GL_*` (aucune dépendance à la compilation),
 avec repli automatique sur `SDL_Renderer` (pilote `dummy`, CI, OpenGL
 indisponible ou `SFCRECOMP_BACKEND=sdl`).
 
-Aucune ressource graphique tierce n'est embarquée : polices bitmap intégrées
-(majuscules/minuscules + accents courants), icônes vectorielles dessinées par
-rectangles, jaquettes de cartouches SNES procédurales (motif et palette dérivés
-du nom de fichier, aucune image copyrightée).
+Le texte utilise deux polices libres embarquées, **Inter** et **Rubik** (SIL
+OFL 1.1, voir `crates/sfcrecomp-frontend/assets/fonts/`), réduites aux
+caractères latins : 82 Ko au total. Les glyphes sont calculés à leur taille
+exacte en pixels puis gardés dans un atlas (module `text`) ; les arrondis,
+traits et cercles sont lissés par un shader. Le repli `SDL_Renderer` garde le
+texte lissé et dessine les arrondis par segments. Icônes et jaquettes de
+cartouches sont dessinées par le programme, sans aucune image copyrightée.
 
 ## Fenêtre 1 — Bibliothèque et inspecteur C11
 
@@ -353,13 +356,14 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 ## Architecture
 
 - `crates/sfcrecomp-frontend/src/library.rs` : peintre vectoriel immédiat
-  (`Ui` : rectangles arrondis, dégradés, cercles/anneaux, polygones, texte
-  bitmap multi-échelle), icônes, cartouche procédurale, état de la
+  (`Ui` : rectangles arrondis, dégradés, cercles/anneaux, polygones, texte), icônes, cartouche procédurale, état de la
   bibliothèque, inspecteur C11, overlay F1, modale pipeline, scan/filtres/
   préférences, lancement de jeu.
 - `crates/sfcrecomp-frontend/src/lib.rs` : fenêtre, sélection du backend
-  OpenGL/SDL, texture de jeu, police bitmap (minuscules + accents), réglages,
+  OpenGL/SDL, texture de jeu, polices vectorielles, réglages,
   audio, entrées, boucle de jeu, hotkeys/overlay, capture optionnelle.
+- `crates/sfcrecomp-frontend/src/text.rs` : polices embarquées, mesure, césure et
+  atlas de glyphes.
 - `crates/sfcrecomp-frontend/src/gl.rs` : backend OpenGL 3.3 core dynamique
   (programmes rectangle/texture, upload BGRA de la frame, rendu UI, capture
   BMP).

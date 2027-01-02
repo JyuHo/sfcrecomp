@@ -32,6 +32,8 @@ rm -rf "$STAGE" "$ARCHIVE" "$ARCHIVE.sha256"
 mkdir -p "$STAGE"
 cp "$BIN" "$STAGE/sfcrecomp"
 cp README.md LICENSE "$STAGE/"
+mkdir -p "$STAGE/licences"
+cp crates/sfcrecomp-frontend/assets/fonts/*-OFL.txt "$STAGE/licences/"
 cp -R docs "$STAGE/docs"
 chmod 755 "$STAGE/sfcrecomp"
 

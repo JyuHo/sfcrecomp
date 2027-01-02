@@ -76,6 +76,10 @@ Ce plan fixe les priorités ; les jalons M0 à M7 ci-dessous gardent le détail.
 
 ### Points d'arrêt récents (à relire rapidement)
 
+- **2027-01-02 — version 0.2, étape 1** : texte vectoriel (Inter et Rubik
+  embarquées, accents complets) et formes lissées dans toute l'interface — voir
+  `docs/UI.md`. Suite : thèmes, puis bibliothèque, réglages, menu en jeu et
+  premier lancement selon la maquette.
 - **2027-01-02 — SA-1** : puce complète, accès mémoire calés au cycle sur MesenCE
   (37 ROMs locales sur 39 identiques sur 600 images), jeux recompilables, save
   states v6. Les cartouches à pile et coprocesseur (*Super Mario Kart*, SA-1)

@@ -3,10 +3,9 @@
 //! Bibliothèque virtualisée (scan récursif, recherche, filtres
 //! région/favoris, tri), fiche détails avec lancement de jeu, récompilation C11
 //! en arrière-plan, page Réglages (réglages globaux existants) et retour à la
-//! bibliothèque sur Échap. Aucune dépendance nouvelle : chargeur SDL3
-//! dynamique, police bitmap intégrée (minuscules + accents courants), rendu
-//! vectoriel par rectangles ; les jaquettes sont des illustrations SNES
-//! procédurales (aucune image copyrightée dans le dépôt).
+//! bibliothèque sur Échap. Chargeur SDL3 dynamique, polices libres embarquées
+//! (module `text`), rendu vectoriel par rectangles ; les jaquettes sont des
+//! illustrations procédurales (aucune image copyrightée dans le dépôt).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
@@ -26,7 +25,9 @@ use sfcrecomp_core::widescreen::{
     parse_bso,
 };
 
-use super::{DebugPage, DebugVramFormat, FRect, Frontend, InputDevice, SDL_EVENT_QUIT, glyph_rows};
+use super::gl::Shape;
+use super::text::{Face, TextStyle, display_text, fit_text, text_width};
+use super::{DebugPage, DebugVramFormat, FRect, Frontend, InputDevice, SDL_EVENT_QUIT};
 
 // Scancodes SDL3 utilisés par la bibliothèque.
 const SC_E: c_int = 8;
@@ -92,15 +93,9 @@ const C_DIM: (u8, u8, u8) = (108, 121, 142);
 const C_ACCENT: (u8, u8, u8) = (86, 126, 255);
 const C_GOLD: (u8, u8, u8) = (247, 197, 92);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct TextStyle {
-    sx: f32,
-    sy: f32,
-}
-
-const STYLE_BODY: TextStyle = TextStyle { sx: 2.0, sy: 2.0 };
-const STYLE_HEADING: TextStyle = TextStyle { sx: 2.0, sy: 3.0 };
-const STYLE_SMALL: TextStyle = TextStyle { sx: 1.5, sy: 2.0 };
+const STYLE_BODY: TextStyle = TextStyle::new(18.0, Face::Regular);
+const STYLE_HEADING: TextStyle = TextStyle::new(24.0, Face::Title);
+const STYLE_SMALL: TextStyle = TextStyle::new(15.5, Face::Regular);
 
 type PipelineCard = (&'static str, String, &'static str, (u8, u8, u8));
 
@@ -124,46 +119,6 @@ fn fold_ascii(c: char) -> char {
 /// Convertit un texte en ASCII majuscule affichable par la police bitmap.
 fn ascii_display(s: &str) -> String {
     s.chars().map(fold_ascii).collect()
-}
-
-/// Conserve la casse et les accents courants pris en charge par la police.
-fn display_text(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            'é' | 'è' | 'ê' | 'à' | 'ç' => out.push(c),
-            '…' => out.push_str("..."),
-            '—' | '–' | '·' => out.push('-'),
-            '’' | '‘' => out.push('\''),
-            '“' | '”' => out.push('"'),
-            '«' => out.push_str("<<"),
-            '»' => out.push_str(">>"),
-            '→' => out.push_str("->"),
-            '←' => out.push_str("<-"),
-            '×' => out.push('x'),
-            'Œ' => out.push_str("OE"),
-            'œ' => out.push_str("oe"),
-            'Æ' => out.push_str("AE"),
-            'æ' => out.push_str("ae"),
-            'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' => out.push('A'),
-            'Ç' => out.push('C'),
-            'È' | 'É' | 'Ê' | 'Ë' => out.push('E'),
-            'Ì' | 'Í' | 'Î' | 'Ï' => out.push('I'),
-            'Ñ' => out.push('N'),
-            'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' => out.push('O'),
-            'Ù' | 'Ú' | 'Û' | 'Ü' => out.push('U'),
-            'Ý' | 'Ÿ' => out.push('Y'),
-            'á' | 'â' | 'ã' | 'ä' | 'å' => out.push('a'),
-            'í' | 'î' | 'ï' => out.push('i'),
-            'ñ' => out.push('n'),
-            'ó' | 'ô' | 'õ' | 'ö' => out.push('o'),
-            'ú' | 'û' | 'ü' => out.push('u'),
-            'ý' | 'ÿ' => out.push('y'),
-            c if c.is_ascii_graphic() || c == ' ' => out.push(c),
-            _ => out.push('?'),
-        }
-    }
-    out
 }
 
 fn search_key(s: &str) -> String {
@@ -444,10 +399,9 @@ fn wrap_words(text: &str, max_chars: usize, max_lines: usize) -> Vec<String> {
             } else {
                 // Mot trop long : découpe dure.
                 let mut rest = word;
-                while rest.chars().count() > max_chars {
-                    let cut: String = rest.chars().take(max_chars).collect();
-                    lines.push(cut);
-                    rest = &rest[max_chars..];
+                while let Some((cut, _)) = rest.char_indices().nth(max_chars) {
+                    lines.push(rest[..cut].to_string());
+                    rest = &rest[cut..];
                 }
                 *current = rest.to_string();
             }
@@ -1253,6 +1207,63 @@ struct Ui<'a> {
     k: f32,
 }
 
+/// Segments de pixels réels couverts par un polygone, par niveau d'opacité.
+fn polygon_coverage(pts: &[(f32, f32)], k: f32) -> [(u8, Vec<FRect>); 4] {
+    const SUB: i32 = 4;
+    let mut out = [64u8, 128, 191, 255].map(|a| (a, Vec::new()));
+    let pts: Vec<(f32, f32)> = pts.iter().map(|p| (p.0 * k, p.1 * k)).collect();
+    if pts.len() < 3 {
+        return out;
+    }
+    let bounds = |f: fn(&(f32, f32)) -> f32| {
+        let (lo, hi) = pts
+            .iter()
+            .map(f)
+            .fold((f32::MAX, f32::MIN), |(lo, hi), v| (lo.min(v), hi.max(v)));
+        (lo.floor() as i32, hi.ceil() as i32)
+    };
+    let ((min_x, max_x), (min_y, max_y)) = (bounds(|p| p.0), bounds(|p| p.1));
+    for row in min_y..max_y {
+        let mut hits = vec![0i32; (max_x - min_x).max(0) as usize];
+        for sub in 0..SUB {
+            let cy = row as f32 + (sub as f32 + 0.5) / SUB as f32;
+            let mut xs: Vec<f32> = (0..pts.len())
+                .filter_map(|i| {
+                    let ((x1, y1), (x2, y2)) = (pts[i], pts[(i + 1) % pts.len()]);
+                    ((y1 <= cy) != (y2 <= cy)).then_some(x1 + (cy - y1) / (y2 - y1) * (x2 - x1))
+                })
+                .collect();
+            xs.sort_by(f32::total_cmp);
+            for pair in xs.chunks_exact(2) {
+                // Échantillons dont le centre tombe entre les deux bords.
+                let sample = |x: f32| ((x - min_x as f32) * SUB as f32 - 0.5).ceil() as i32;
+                for s in sample(pair[0])..sample(pair[1]) {
+                    if let Some(hit) = hits.get_mut((s / SUB) as usize) {
+                        *hit += 1;
+                    }
+                }
+            }
+        }
+        let level = |hit: i32| ((hit + 2) / SUB) as usize;
+        let mut col = 0;
+        while col < hits.len() {
+            let (start, l) = (col, level(hits[col]));
+            while col < hits.len() && level(hits[col]) == l {
+                col += 1;
+            }
+            if l > 0 {
+                out[l - 1].1.push(FRect {
+                    x: (min_x + start as i32) as f32,
+                    y: row as f32,
+                    w: (col - start) as f32,
+                    h: 1.0,
+                });
+            }
+        }
+    }
+    out
+}
+
 fn lerp_color(a: (u8, u8, u8), b: (u8, u8, u8), t: f32) -> (u8, u8, u8) {
     let t = t.clamp(0.0, 1.0);
     (
@@ -1303,40 +1314,6 @@ fn rounded_spans(x: f32, y: f32, w: f32, h: f32, r: [f32; 4], out: &mut Vec<FRec
             });
         }
     }
-}
-
-fn text_rects(text: &str, x: f32, y: f32, style: TextStyle) -> Vec<FRect> {
-    let mut rects = Vec::new();
-    let mut cx = x;
-    for ch in text.chars() {
-        if ch == ' ' {
-            cx += 4.0 * style.sx;
-            continue;
-        }
-        let rows = glyph_rows(ch);
-        for (ry, row) in rows.iter().enumerate() {
-            for col in 0..5 {
-                if row & (1 << (4 - col)) != 0 {
-                    rects.push(FRect {
-                        x: cx + col as f32 * style.sx,
-                        y: y + ry as f32 * style.sy,
-                        w: style.sx,
-                        h: style.sy,
-                    });
-                }
-            }
-        }
-        cx += 6.0 * style.sx;
-    }
-    rects
-}
-
-fn text_width(text: &str, style: TextStyle) -> f32 {
-    let mut w = 0.0f32;
-    for ch in text.chars() {
-        w += if ch == ' ' { 4.0 } else { 6.0 } * style.sx;
-    }
-    if w > 0.0 { w - style.sx } else { 0.0 }
 }
 
 const OAM_WIDTH: [u8; 16] = [8, 8, 8, 16, 16, 32, 16, 16, 16, 32, 64, 32, 64, 64, 32, 32];
@@ -1495,9 +1472,22 @@ impl<'a> Ui<'a> {
     }
 
     fn rounded(&self, x: f32, y: f32, w: f32, h: f32, radii: [f32; 4], color: (u8, u8, u8)) {
-        let mut spans = Vec::new();
-        rounded_spans(x, y, w, h, radii, &mut spans);
-        self.fill_logical(&spans, color, 255);
+        self.rounded_alpha(x, y, w, h, radii, color, 255);
+    }
+
+    /// Dessine une forme lissée en coordonnées logiques ; `false` sans OpenGL.
+    fn shape(&self, mut shape: Shape) -> bool {
+        let Some(gl) = &self.fe.gl_backend else {
+            return false;
+        };
+        let k = self.k;
+        shape.center = (shape.center.0 * k, shape.center.1 * k);
+        shape.half = (shape.half.0 * k, shape.half.1 * k);
+        shape.radii = shape.radii.map(|r| r * k);
+        shape.stroke *= k;
+        let (ww, wh) = self.fe.ui_window_pixels();
+        gl.draw_shape(&shape, ww, wh);
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1511,9 +1501,26 @@ impl<'a> Ui<'a> {
         color: (u8, u8, u8),
         alpha: u8,
     ) {
-        let mut spans = Vec::new();
-        rounded_spans(x, y, w, h, radii, &mut spans);
-        self.fill_logical(&spans, color, alpha);
+        // Bords calés sur les pixels réels, pour des côtés droits nets.
+        let snap = |v: f32| (v * self.k).round() / self.k;
+        let (x0, y0, x1, y1) = (snap(x), snap(y), snap(x + w), snap(y + h));
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let drawn = self.shape(Shape {
+            center: ((x0 + x1) * 0.5, (y0 + y1) * 0.5),
+            half: ((x1 - x0) * 0.5, (y1 - y0) * 0.5),
+            radii: clamp_radii(w, h, radii),
+            stroke: 0.0,
+            angle: 0.0,
+            color,
+            alpha,
+        });
+        if !drawn {
+            let mut spans = Vec::new();
+            rounded_spans(x, y, w, h, radii, &mut spans);
+            self.fill_logical(&spans, color, alpha);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1647,6 +1654,17 @@ impl<'a> Ui<'a> {
     }
 
     fn ring(&self, cx: f32, cy: f32, radius: f32, thickness: f32, color: (u8, u8, u8)) {
+        if self.shape(Shape {
+            center: (cx, cy),
+            half: (radius, radius),
+            radii: [radius; 4],
+            stroke: thickness,
+            angle: 0.0,
+            color,
+            alpha: 255,
+        }) {
+            return;
+        }
         let mut rects = Vec::new();
         let r_out = radius;
         let r_in = (radius - thickness).max(0.0);
@@ -1690,6 +1708,17 @@ impl<'a> Ui<'a> {
         let dx = x1 - x0;
         let dy = y1 - y0;
         let len = (dx * dx + dy * dy).sqrt();
+        if self.shape(Shape {
+            center: ((x0 + x1) * 0.5, (y0 + y1) * 0.5),
+            half: ((len + thickness) * 0.5, thickness * 0.5),
+            radii: [thickness * 0.5; 4],
+            stroke: 0.0,
+            angle: dy.atan2(dx),
+            color,
+            alpha: 255,
+        }) {
+            return;
+        }
         let steps_n = (len / (thickness * 0.5).max(0.75)).ceil().max(1.0) as i32;
         let half = thickness * 0.5;
         let mut rects = Vec::with_capacity(steps_n as usize);
@@ -1707,55 +1736,19 @@ impl<'a> Ui<'a> {
         self.fill_logical(&rects, color, 255);
     }
 
+    /// Polygone plein, lissé par 4 × 4 échantillons par pixel réel.
     fn polygon(&self, pts: &[(f32, f32)], color: (u8, u8, u8)) {
-        if pts.len() < 3 {
-            return;
+        for (alpha, rects) in polygon_coverage(pts, self.k) {
+            self.fe
+                .fill_rects_rgba(&rects, color.0, color.1, color.2, alpha, alpha < 255);
         }
-        let min_y = pts
-            .iter()
-            .map(|p| p.1)
-            .fold(f32::INFINITY, f32::min)
-            .floor() as i32;
-        let max_y = pts
-            .iter()
-            .map(|p| p.1)
-            .fold(f32::NEG_INFINITY, f32::max)
-            .ceil() as i32;
-        let mut rects = Vec::new();
-        for row in min_y..max_y {
-            let cy = row as f32 + 0.5;
-            let mut xs = Vec::new();
-            for i in 0..pts.len() {
-                let (x1, y1) = pts[i];
-                let (x2, y2) = pts[(i + 1) % pts.len()];
-                if (y1 <= cy && y2 > cy) || (y2 <= cy && y1 > cy) {
-                    let t = (cy - y1) / (y2 - y1);
-                    xs.push(x1 + t * (x2 - x1));
-                }
-            }
-            xs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let mut i = 0;
-            while i + 1 < xs.len() {
-                let x0 = xs[i];
-                let x1 = xs[i + 1];
-                if x1 > x0 {
-                    rects.push(FRect {
-                        x: x0,
-                        y: row as f32,
-                        w: x1 - x0,
-                        h: 1.0,
-                    });
-                }
-                i += 2;
-            }
-        }
-        self.fill_logical(&rects, color, 255);
     }
 
     fn text(&self, x: f32, y: f32, text: &str, style: TextStyle, color: (u8, u8, u8)) -> f32 {
         let clean = display_text(text);
-        let rects = text_rects(&clean, x, y, style);
-        self.fill_logical(&rects, color, 255);
+        let scaled = TextStyle::new(style.size * self.k, style.face);
+        self.fe
+            .draw_text(&clean, x * self.k, y * self.k, scaled, color);
         text_width(&clean, style)
     }
 
@@ -1769,22 +1762,6 @@ impl<'a> Ui<'a> {
         let clean = display_text(text);
         let w = text_width(&clean, style);
         self.text(right - w, y, &clean, style, color);
-    }
-
-    fn fit_text(text: &str, style: TextStyle, max_width: f32) -> String {
-        let clean = display_text(text);
-        if text_width(&clean, style) <= max_width {
-            return clean;
-        }
-        let max_chars = ((max_width / (6.0 * style.sx)).floor() as usize).max(4);
-        let mut chars: Vec<char> = clean.chars().collect();
-        if chars.len() > max_chars {
-            chars.truncate(max_chars.saturating_sub(3));
-            chars.push('.');
-            chars.push('.');
-            chars.push('.');
-        }
-        chars.into_iter().collect()
     }
 }
 
@@ -2761,7 +2738,7 @@ impl Frontend {
                 next
             ));
         }
-        let subtitle = Ui::fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
+        let subtitle = fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
         ui.text(
             px + 28.0,
             py + 51.0,
@@ -2859,7 +2836,7 @@ impl Frontend {
         } else {
             "Sélectionnez Recompiler (C11) pour lancer le pipeline.".to_string()
         };
-        let fitted = Ui::fit_text(&detail_line, STYLE_SMALL, left_w);
+        let fitted = fit_text(&detail_line, STYLE_SMALL, left_w);
         ui.text(left_x, py + 142.0, &fitted, STYLE_SMALL, (128, 142, 164));
 
         let area_y = py + 172.0;
@@ -2896,7 +2873,7 @@ impl Frontend {
             } else {
                 let max_w = left_w - 24.0;
                 for (i, line) in lines.iter().enumerate() {
-                    let fit = Ui::fit_text(line, STYLE_SMALL, max_w);
+                    let fit = fit_text(line, STYLE_SMALL, max_w);
                     ui.text(
                         left_x + 12.0,
                         area_y + 28.0 + i as f32 * 17.0,
@@ -2965,7 +2942,7 @@ impl Frontend {
                         (24, 30, 42),
                     );
                 }
-                let fit = Ui::fit_text(label, STYLE_SMALL, left_w - 26.0);
+                let fit = fit_text(label, STYLE_SMALL, left_w - 26.0);
                 ui.text(
                     left_x + 20.0,
                     y,
@@ -3043,7 +3020,7 @@ impl Frontend {
                 (27, 33, 47),
             );
             ui.text(cx + 11.0, cy + 8.0, title, STYLE_SMALL, (130, 143, 164));
-            let value_fit = Ui::fit_text(value, STYLE_BODY, card_w - 22.0);
+            let value_fit = fit_text(value, STYLE_BODY, card_w - 22.0);
             ui.text(
                 cx + 11.0,
                 cy + 24.0,
@@ -3077,7 +3054,7 @@ impl Frontend {
             ("}", (200, 214, 232)),
         ];
         for (i, (line, color)) in code_lines.iter().enumerate() {
-            let fit = Ui::fit_text(line, STYLE_SMALL, code_w - 20.0);
+            let fit = fit_text(line, STYLE_SMALL, code_w - 20.0);
             ui.text(
                 code_x + 10.0,
                 code_y + 10.0 + i as f32 * 16.0,
@@ -3110,7 +3087,7 @@ impl Frontend {
         );
         ui.text_center(
             logs_x + logs_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             logs_label,
             STYLE_SMALL,
             (224, 231, 243),
@@ -3131,7 +3108,7 @@ impl Frontend {
         );
         ui.text_center(
             cancel_x + cancel_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             cancel_label,
             STYLE_SMALL,
             (224, 231, 243),
@@ -3169,7 +3146,7 @@ impl Frontend {
             ui.rounded_border(bx, by, bw, bh, [15.0; 4], 1.2, (78, 104, 180), (24, 33, 54));
             ui.text_center(
                 bx + bw * 0.5,
-                by + (bh - STYLE_SMALL.sy * 7.0) * 0.5,
+                by + (bh - STYLE_SMALL.cap()) * 0.5,
                 &label,
                 STYLE_SMALL,
                 (206, 219, 255),
@@ -3187,7 +3164,7 @@ impl Frontend {
         ui.rounded(pill_x, pill_y, pill_w, pill_h, [15.0; 4], (31, 37, 51));
         ui.text(
             pill_x + 16.0,
-            pill_y + (pill_h - STYLE_BODY.sy * 7.0) * 0.5,
+            pill_y + (pill_h - STYLE_BODY.cap()) * 0.5,
             &count_text,
             STYLE_BODY,
             (230, 236, 246),
@@ -3250,7 +3227,7 @@ impl Frontend {
         );
         let text_x = search_x + 42.0;
         let text_max_w = search_w - 58.0;
-        let text_y = search_y + (search_h - STYLE_BODY.sy * 7.0) * 0.5;
+        let text_y = search_y + (search_h - STYLE_BODY.cap()) * 0.5;
         let shown = if state.search_display.is_empty() {
             if state.search.is_empty() {
                 format!(
@@ -3263,7 +3240,7 @@ impl Frontend {
         } else {
             state.search_display.clone()
         };
-        let fitted = Ui::fit_text(&shown, STYLE_BODY, text_max_w);
+        let fitted = fit_text(&shown, STYLE_BODY, text_max_w);
         let show_placeholder = state.search.is_empty();
         let color = if show_placeholder {
             (118, 131, 154)
@@ -3278,7 +3255,7 @@ impl Frontend {
                     text_x + tw + 2.0,
                     text_y,
                     1.6,
-                    STYLE_BODY.sy * 7.0,
+                    STYLE_BODY.cap(),
                     (140, 170, 255),
                 );
             }
@@ -3368,7 +3345,7 @@ impl Frontend {
                 "star" => icon_star(ui, icon_cx, cy, 8.2, false, fg, C_SIDEBAR),
                 _ => {}
             }
-            let text_y = y + (item_h - STYLE_BODY.sy * 7.0) * 0.5;
+            let text_y = y + (item_h - STYLE_BODY.cap()) * 0.5;
             ui.text(label_x, text_y, label, STYLE_BODY, fg);
             ui.text_right(
                 item_x + item_w - 14.0,
@@ -3413,7 +3390,7 @@ impl Frontend {
             (190, 199, 214)
         };
         icon_gear(ui, icon_cx, settings_y + item_h * 0.5, fg);
-        let text_y = settings_y + (item_h - STYLE_BODY.sy * 7.0) * 0.5;
+        let text_y = settings_y + (item_h - STYLE_BODY.cap()) * 0.5;
         ui.text(label_x, text_y, "Réglages", STYLE_BODY, fg);
         ui.text_right(
             item_x + item_w - 14.0,
@@ -3491,7 +3468,7 @@ impl Frontend {
         icon_sort(ui, sort_x + 14.0, sort_y + sort_h * 0.5, (168, 179, 198));
         ui.text(
             sort_x + 34.0,
-            sort_y + (sort_h - STYLE_SMALL.sy * 7.0) * 0.5,
+            sort_y + (sort_h - STYLE_SMALL.cap()) * 0.5,
             &sort_clean,
             STYLE_SMALL,
             (205, 214, 230),
@@ -3641,7 +3618,7 @@ impl Frontend {
             // Titre (2 lignes max).
             let title_x = x + 14.0;
             let title_y = y + art_h + 12.0;
-            let max_chars = (((card_w - 28.0) / (6.0 * STYLE_BODY.sx)).floor() as usize).max(4);
+            let max_chars = (((card_w - 28.0) / (STYLE_BODY.average())).floor() as usize).max(4);
             let lines = wrap_words(&entry.name_display, max_chars, 2);
             for (i, line) in lines.iter().enumerate() {
                 ui.text(
@@ -3681,7 +3658,7 @@ impl Frontend {
             }
             ui.text_right(
                 x + card_w - 14.0,
-                badge_y + (22.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                badge_y + (22.0 - STYLE_SMALL.cap()) * 0.5,
                 &format_size(entry.size),
                 STYLE_SMALL,
                 (150, 162, 182),
@@ -3809,7 +3786,7 @@ impl Frontend {
         // Titre + nom de fichier.
         let title_x = x + 20.0;
         let title_y = y + preview_h + 17.0;
-        let max_chars = (((w - 40.0) / (6.0 * STYLE_HEADING.sx)).floor() as usize).max(4);
+        let max_chars = (((w - 40.0) / (STYLE_HEADING.average())).floor() as usize).max(4);
         let lines = wrap_words(&detail.title, max_chars, 2);
         for (i, line) in lines.iter().enumerate() {
             ui.text(
@@ -3821,7 +3798,7 @@ impl Frontend {
             );
         }
         let filename_y = title_y + lines.len() as f32 * 25.0 + 3.0;
-        let file_fit = Ui::fit_text(&detail.file_name, STYLE_SMALL, w - 40.0);
+        let file_fit = fit_text(&detail.file_name, STYLE_SMALL, w - 40.0);
         ui.text(title_x, filename_y, &file_fit, STYLE_SMALL, (120, 133, 156));
 
         // Boutons (calculés depuis le bas du panneau).
@@ -3869,7 +3846,7 @@ impl Frontend {
             if *label == "Statut AOT" {
                 aot_hit = Some(Hit::new(title_x, row_y, w - 40.0, row_h, 0));
             }
-            let text_y = row_y + (row_h - STYLE_SMALL.sy * 7.0) * 0.5;
+            let text_y = row_y + (row_h - STYLE_SMALL.cap()) * 0.5;
             ui.text(label_x, text_y, label, STYLE_SMALL, (130, 143, 164));
             let pill_y = row_y + (row_h - 20.0) * 0.5;
             match *label {
@@ -3917,7 +3894,7 @@ impl Frontend {
                 }
                 "DAT" => {
                     if detail.dat_matched {
-                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
                         draw_badge_right(
                             ui,
                             value_right,
@@ -3927,7 +3904,7 @@ impl Frontend {
                             (126, 222, 166),
                         );
                     } else {
-                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
                         ui.text_right(
                             value_right - 4.0,
                             text_y,
@@ -3939,7 +3916,7 @@ impl Frontend {
                 }
                 "BSO Widescreen" => {
                     if detail.bso {
-                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
                         draw_badge_right(
                             ui,
                             value_right,
@@ -3960,7 +3937,7 @@ impl Frontend {
                 }
                 "Patch" => {
                     if detail.patch_active {
-                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
                         draw_badge_right(
                             ui,
                             value_right,
@@ -3981,7 +3958,7 @@ impl Frontend {
                 }
                 "Statut AOT" => {
                     if detail.aot_compiled {
-                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
                         draw_badge_right(
                             ui,
                             value_right,
@@ -3991,7 +3968,7 @@ impl Frontend {
                             (126, 222, 166),
                         );
                     } else if value.starts_with("Interpréteur") {
-                        let fit = Ui::fit_text(value, STYLE_SMALL, w * 0.48);
+                        let fit = fit_text(value, STYLE_SMALL, w * 0.48);
                         draw_badge_right(
                             ui,
                             value_right,
@@ -4022,7 +3999,7 @@ impl Frontend {
             }
         }
         if let Some(err) = &detail.error {
-            let short = Ui::fit_text(&format!("Erreur ROM : {err}"), STYLE_SMALL, w - 40.0);
+            let short = fit_text(&format!("Erreur ROM : {err}"), STYLE_SMALL, w - 40.0);
             ui.fill(
                 title_x + 1.0,
                 info_y + info_h - 16.0,
@@ -4084,7 +4061,7 @@ impl Frontend {
         icon_play(ui, content_x + 8.0, btn_cy + 1.0, 16.0, (255, 255, 255));
         ui.text(
             content_x + 26.0,
-            primary_y + (44.0 - STYLE_HEADING.sy * 7.0) * 0.5,
+            primary_y + (44.0 - STYLE_HEADING.cap()) * 0.5,
             play_label,
             STYLE_HEADING,
             (255, 255, 255),
@@ -4136,7 +4113,7 @@ impl Frontend {
         icon_code(ui, recomp_x + 9.0, secondary_y + 22.0, (224, 231, 243));
         ui.text(
             recomp_x + 30.0,
-            secondary_y + (44.0 - STYLE_HEADING.sy * 7.0) * 0.5,
+            secondary_y + (44.0 - STYLE_HEADING.cap()) * 0.5,
             &recomp_label,
             STYLE_HEADING,
             (230, 236, 246),
@@ -4261,7 +4238,7 @@ impl Frontend {
                     C_ACCENT,
                 );
             }
-            let text_y = row_y + (row_h - STYLE_BODY.sy * 7.0) * 0.5;
+            let text_y = row_y + (row_h - STYLE_BODY.cap()) * 0.5;
             ui.text(
                 rows_x + 26.0,
                 text_y,
@@ -4347,7 +4324,7 @@ impl Frontend {
         };
         let key_y = footer_top + 9.0;
         let key_h = 24.0;
-        let label_y = footer_top + (lh - footer_top - STYLE_BODY.sy * 7.0) * 0.5;
+        let label_y = footer_top + (lh - footer_top - STYLE_BODY.cap()) * 0.5;
         let mut x = 16.0;
         for (key, label) in hints.iter() {
             if x > lw - 40.0 {
@@ -4376,7 +4353,7 @@ impl Frontend {
             } else {
                 ui.text_center(
                     x + key_w * 0.5,
-                    key_y + (key_h - STYLE_SMALL.sy * 7.0) * 0.5,
+                    key_y + (key_h - STYLE_SMALL.cap()) * 0.5,
                     key,
                     STYLE_SMALL,
                     (208, 218, 234),
@@ -4679,7 +4656,7 @@ impl Frontend {
             picker.title,
             picker.choices.len().saturating_sub(2)
         );
-        let subtitle = Ui::fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
+        let subtitle = fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
         ui.text(
             px + 28.0,
             py + 52.0,
@@ -4758,7 +4735,7 @@ impl Frontend {
                 .map(|(t, _, _)| text_width(&display_text(t), STYLE_SMALL) + 18.0)
                 .unwrap_or(0.0);
             let text_w = body_w - 8.0 - 24.0 - badge_w - 12.0;
-            let label = Ui::fit_text(&choice.label, STYLE_BODY, text_w);
+            let label = fit_text(&choice.label, STYLE_BODY, text_w);
             ui.text(
                 body_x + 16.0,
                 row_y + 6.0,
@@ -4770,7 +4747,7 @@ impl Frontend {
                     (214, 224, 238)
                 },
             );
-            let detail = Ui::fit_text(&choice.detail, STYLE_SMALL, text_w);
+            let detail = fit_text(&choice.detail, STYLE_SMALL, text_w);
             ui.text(
                 body_x + 16.0,
                 row_y + 25.0,
@@ -4820,7 +4797,7 @@ impl Frontend {
         );
         ui.text_center(
             use_x + use_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             use_label,
             STYLE_SMALL,
             (255, 255, 255),
@@ -4841,7 +4818,7 @@ impl Frontend {
         );
         ui.text_center(
             cancel_x + cancel_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             cancel_label,
             STYLE_SMALL,
             (224, 231, 243),
@@ -4849,7 +4826,7 @@ impl Frontend {
         picker.hit_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
         ui.text(
             px + 28.0,
-            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             "Flèches : choisir — Entrée : utiliser",
             STYLE_SMALL,
             (112, 125, 147),
@@ -4958,7 +4935,7 @@ impl Frontend {
         };
         viewer.hit_close = Some(close_hit);
         let subtitle = format!("{} — {}", viewer.title, viewer.path.display());
-        let subtitle = Ui::fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
+        let subtitle = fit_text(&display_text(&subtitle), STYLE_SMALL, panel_w - 120.0);
         ui.text(
             px + 28.0,
             py + 52.0,
@@ -4980,7 +4957,7 @@ impl Frontend {
                 break;
             }
             let line = &viewer.lines[idx];
-            let fit = Ui::fit_text(line, STYLE_SMALL, text_w);
+            let fit = fit_text(line, STYLE_SMALL, text_w);
             let color = if line.contains("Erreur")
                 || line.contains("Échec")
                 || line.contains("échec")
@@ -5140,7 +5117,7 @@ impl Frontend {
             STYLE_HEADING,
             (246, 249, 255),
         );
-        let subtitle = Ui::fit_text(
+        let subtitle = fit_text(
             &format!("{} — widescreen par ROM (format bsnes-hd)", editor.title),
             STYLE_SMALL,
             panel_w - 92.0,
@@ -5191,7 +5168,7 @@ impl Frontend {
                     170,
                 );
             }
-            let text_y = ry + (row_h - 2.0 - STYLE_SMALL.sy * 7.0) * 0.5;
+            let text_y = ry + (row_h - 2.0 - STYLE_SMALL.cap()) * 0.5;
             ui.text(
                 left,
                 text_y,
@@ -5204,7 +5181,7 @@ impl Frontend {
                 },
             );
             let value = bso_row_value(&editor.config, row);
-            let fit = Ui::fit_text(&value, STYLE_SMALL, panel_w * 0.46);
+            let fit = fit_text(&value, STYLE_SMALL, panel_w * 0.46);
             ui.text_right(
                 right - 36.0,
                 text_y,
@@ -5230,7 +5207,7 @@ impl Frontend {
 
         let hint_y = rows_top + BSO_EDITOR_ROWS as f32 * row_h + 6.0;
         if let Some(message) = &editor.message {
-            let fit = Ui::fit_text(message, STYLE_SMALL, panel_w - 56.0);
+            let fit = fit_text(message, STYLE_SMALL, panel_w - 56.0);
             ui.text(px + 28.0, hint_y, &fit, STYLE_SMALL, (246, 138, 130));
         } else {
             let preview = format!(
@@ -5241,7 +5218,7 @@ impl Frontend {
                     .unwrap_or(".bso"),
                 editor.config.to_bso_string()
             );
-            let fit = Ui::fit_text(&preview, STYLE_SMALL, panel_w - 56.0);
+            let fit = fit_text(&preview, STYLE_SMALL, panel_w - 56.0);
             ui.text(px + 28.0, hint_y, &fit, STYLE_SMALL, (116, 132, 158));
         }
 
@@ -5261,7 +5238,7 @@ impl Frontend {
         );
         ui.text_center(
             save_x + save_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             save_label,
             STYLE_SMALL,
             (255, 255, 255),
@@ -5282,7 +5259,7 @@ impl Frontend {
         );
         ui.text_center(
             cancel_x + cancel_w * 0.5,
-            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             cancel_label,
             STYLE_SMALL,
             (220, 228, 240),
@@ -5290,7 +5267,7 @@ impl Frontend {
         editor.hit_cancel = Some(Hit::new(cancel_x, btn_y, cancel_w, 32.0, 0));
         ui.text(
             px + 28.0,
-            btn_y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            btn_y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             "Flèches : modifier",
             STYLE_SMALL,
             (108, 122, 146),
@@ -5313,7 +5290,7 @@ impl Frontend {
         } else {
             lw - main_x - 24.0
         };
-        let text = Ui::fit_text(&state.status, STYLE_SMALL, max_w - 32.0);
+        let text = fit_text(&state.status, STYLE_SMALL, max_w - 32.0);
         let tw = text_width(&text, STYLE_SMALL);
         let w = (tw + 32.0).min(max_w);
         let x = main_x + (max_w - w) * 0.5;
@@ -5327,7 +5304,7 @@ impl Frontend {
         ui.rounded_border(x, y, w, 32.0, [10.0; 4], 1.2, border, (26, 33, 48));
         ui.text(
             x + 16.0,
-            y + (32.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+            y + (32.0 - STYLE_SMALL.cap()) * 0.5,
             &text,
             STYLE_SMALL,
             (228, 235, 247),
@@ -6176,7 +6153,7 @@ impl Frontend {
                 snap.setini,
                 snap.frame_margin
             );
-            let subtitle = Ui::fit_text(&subtitle, STYLE_SMALL, panel_w - 110.0);
+            let subtitle = fit_text(&subtitle, STYLE_SMALL, panel_w - 110.0);
             ui.text(
                 px + 24.0,
                 py + 44.0,
@@ -6365,7 +6342,7 @@ impl Frontend {
                         (120, 134, 158),
                     ));
                     for (i, (line, color)) in lines.iter().enumerate() {
-                        let fit = Ui::fit_text(line, STYLE_SMALL, _right_w);
+                        let fit = fit_text(line, STYLE_SMALL, _right_w);
                         ui.text(
                             right_x,
                             body_y + 30.0 + i as f32 * 18.0,
@@ -6495,7 +6472,7 @@ impl Frontend {
                         ),
                     ];
                     for (i, line) in lines.iter().enumerate() {
-                        let fit = Ui::fit_text(line, STYLE_SMALL, right_w);
+                        let fit = fit_text(line, STYLE_SMALL, right_w);
                         ui.text(
                             right_x,
                             body_y + 30.0 + i as f32 * 18.0,
@@ -6616,7 +6593,7 @@ impl Frontend {
                         format!("#{r:02X}{g:02X}{b:02X}"),
                     ];
                     for (i, line) in lines.iter().enumerate() {
-                        let fit = Ui::fit_text(line, STYLE_SMALL, right_w);
+                        let fit = fit_text(line, STYLE_SMALL, right_w);
                         ui.text(
                             right_x,
                             body_y + 30.0 + i as f32 * 18.0,
@@ -6835,7 +6812,7 @@ impl Frontend {
                         150,
                     );
                 }
-                let text_y = ry + (row_h - STYLE_BODY.sy * 7.0) * 0.5;
+                let text_y = ry + (row_h - STYLE_BODY.cap()) * 0.5;
                 ui.text(
                     left,
                     text_y,
@@ -7027,7 +7004,7 @@ impl Frontend {
             );
             ui.text_center(
                 apply_x + apply_w * 0.5,
-                btn_y + (34.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                btn_y + (34.0 - STYLE_SMALL.cap()) * 0.5,
                 apply_label,
                 STYLE_SMALL,
                 (255, 255, 255),
@@ -7048,7 +7025,7 @@ impl Frontend {
             );
             ui.text_center(
                 close_x + close_w * 0.5,
-                btn_y + (34.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                btn_y + (34.0 - STYLE_SMALL.cap()) * 0.5,
                 close_label,
                 STYLE_SMALL,
                 (220, 228, 240),
@@ -7085,14 +7062,14 @@ impl Frontend {
             ui.rounded_border(x, y, w, 30.0, [9.0; 4], 1.2, (108, 138, 255), (22, 28, 42));
             ui.text_center(
                 lw * 0.5,
-                y + (30.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                y + (30.0 - STYLE_SMALL.cap()) * 0.5,
                 &clean,
                 STYLE_SMALL,
                 (235, 240, 250),
             );
         }
         if let Some((msg, _)) = toast {
-            let fit = Ui::fit_text(msg, STYLE_SMALL, (lw - 80.0).max(120.0));
+            let fit = fit_text(msg, STYLE_SMALL, (lw - 80.0).max(120.0));
             let tw = text_width(&fit, STYLE_SMALL);
             let w = (tw + 32.0).min(lw - 40.0);
             let x = (lw - w) * 0.5;
@@ -7101,7 +7078,7 @@ impl Frontend {
             ui.rounded_border(x, y, w, 30.0, [9.0; 4], 1.2, (76, 104, 180), (22, 28, 42));
             ui.text_center(
                 lw * 0.5,
-                y + (30.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+                y + (30.0 - STYLE_SMALL.cap()) * 0.5,
                 &fit,
                 STYLE_SMALL,
                 (232, 238, 248),
@@ -7301,7 +7278,7 @@ fn draw_badge(ui: &Ui, x: f32, y: f32, text: &str, bg: (u8, u8, u8), fg: (u8, u8
     ui.rounded(x, y, w, 22.0, [5.0; 4], bg);
     ui.text(
         x + 9.0,
-        y + (22.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+        y + (22.0 - STYLE_SMALL.cap()) * 0.5,
         &clean,
         STYLE_SMALL,
         fg,
@@ -7324,7 +7301,7 @@ fn draw_badge_right(
     ui.rounded(x, y, w, 20.0, [5.0; 4], bg);
     ui.text(
         x + 8.0,
-        y + (20.0 - STYLE_SMALL.sy * 7.0) * 0.5,
+        y + (20.0 - STYLE_SMALL.cap()) * 0.5,
         &clean,
         STYLE_SMALL,
         fg,
@@ -7389,7 +7366,7 @@ fn overlay_segments(
         }
         ui.text_center(
             x + w * 0.5,
-            y + (h - STYLE_SMALL.sy * 7.0) * 0.5,
+            y + (h - STYLE_SMALL.cap()) * 0.5,
             opt,
             STYLE_SMALL,
             if i == selected {
@@ -7475,7 +7452,7 @@ fn overlay_pill_cycle(
     );
     ui.text_center(
         x + w * 0.5,
-        y + (h - STYLE_SMALL.sy * 7.0) * 0.5 - 1.0,
+        y + (h - STYLE_SMALL.cap()) * 0.5 - 1.0,
         &clean,
         STYLE_SMALL,
         (232, 238, 248),
@@ -7516,10 +7493,28 @@ mod tests {
         assert_eq!(region_from_name("Jeu (F)"), "EUROPE");
         assert_eq!(ascii_display("Écran déjà vu"), "ECRAN DEJA VU");
         assert_eq!(display_text("Réglages & Entrée"), "Réglages & Entrée");
-        assert_eq!(display_text("… — → ×"), "... - -> x");
+        assert_eq!(display_text("… — → ×"), "… — → ×");
         assert_eq!(search_key("ActRaiser (U)"), "actraiser (u)");
         assert_eq!(format_count(11337), "11 337");
         assert_eq!(format_size(196_608), "192 Ko");
+    }
+
+    #[test]
+    fn polygon_coverage_keeps_the_area() {
+        let area = |pts: &[(f32, f32)], k: f32| -> f32 {
+            polygon_coverage(pts, k)
+                .iter()
+                .flat_map(|(a, rects)| rects.iter().map(move |r| r.w * r.h * *a as f32 / 255.0))
+                .sum()
+        };
+        let triangle = [(0.0, 0.0), (20.0, 10.0), (0.0, 20.0)];
+        assert!((area(&triangle, 1.0) - 200.0).abs() < 8.0);
+        assert!((area(&triangle, 2.0) - 800.0).abs() < 16.0);
+        assert_eq!(
+            area(&[(1.0, 1.0), (4.0, 1.0), (4.0, 3.0), (1.0, 3.0)], 1.0),
+            6.0
+        );
+        assert_eq!(area(&triangle[..2], 1.0), 0.0);
     }
 
     #[test]
