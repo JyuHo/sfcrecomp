@@ -92,6 +92,7 @@ pub(crate) fn mapping_to_u8(mapping: Mapping) -> u8 {
         Mapping::LoRom => 0,
         Mapping::HiRom => 1,
         Mapping::ExLoRom => 2,
+        Mapping::LoRomSatellaview => 4,
         Mapping::ExHiRom => 3,
     }
 }
@@ -102,6 +103,7 @@ pub(crate) fn mapping_from_u8(v: u8) -> Result<Mapping, String> {
         0 => Ok(Mapping::LoRom),
         1 => Ok(Mapping::HiRom),
         2 => Ok(Mapping::ExLoRom),
+        4 => Ok(Mapping::LoRomSatellaview),
         3 => Ok(Mapping::ExHiRom),
         _ => Err(format!("état invalide : mapping cartouche inconnu ({v})")),
     }

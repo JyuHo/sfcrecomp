@@ -608,6 +608,15 @@ Validation locale (2026-12-31) sur `radeonsi` (AMD BC-250) :
   écrit dans `<config>/recompiled/<stem>-<hash>/` en fin de pipeline
   (succès/échec/annulation), test unitaire
   `recompile_log_is_persisted_in_project_dir`.
+- **Matrice de démarrage de la ludothèque (2027-01-02)** : un dump par titre, 600
+  frames sans entrées, soit 3 031 titres : 2 761 animés, 256 à l'image fixe, 14
+  BIOS de copieurs refusés. Parmi les 256, 55 exigent un matériel non émulé
+  (SA-1, SuperFX, S-DD1, SPC7110, S-RTC…). Les autres, comparés à MesenCE, sont
+  identiques (écran fixe aussi sur la référence) sauf :
+  - *Popeye*, *Derby Stallion 96* et *Sound Novel Tsukuru*, corrigés (mapping) ;
+  - quatre titres Satellaview, matériel que MesenCE émule et pas sfcrecomp ;
+  - quatre programmes amateurs non élucidés : *Golf (A&S NES Hack)*, *Maze*,
+    *Qwertie's Mode 7 Test* et *Mickey Madness Demo*.
 - **Outil de campagne `tools/campagne.py` (2027-01-02)** : un rapport par jeu,
   sur des copies des ROMs, en parallèle (`--jobs`) :
 

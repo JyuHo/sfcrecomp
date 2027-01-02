@@ -71,6 +71,9 @@ Ce plan fixe les priorités ; les jalons M0 à M6 ci-dessous gardent le détail.
 
 ### Points d'arrêt récents (à relire rapidement)
 
+- **2027-01-02 — matrice de démarrage** : 3 031 titres passés, mapping corrigé
+  pour trois jeux commerciaux (cartouches à port Satellaview, header `$32` sous
+  4 Mio) — voir `docs/TESTING.md`.
 - **2027-01-02 — DSP-1 sans firmware** : les 32 commandes réécrites, réponses
   identiques à celles d'un DSP-1B ; *Super Mario Kart* et *Pilotwings* jouables
   sans firmware, save states v5 — voir `docs/DSP1.md`.

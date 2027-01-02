@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use sfcrecomp_core::cartridge::{Cartridge, Mapping};
+use sfcrecomp_core::cartridge::Cartridge;
 use sfcrecomp_core::cpu::{AddrMode, Op, decode};
 
 use crate::overrides::SceneGate;
@@ -394,41 +394,7 @@ fn scan_jump_table_extended(
 fn rom_byte_direct(cart: &Cartridge, addr24: u32) -> Option<u8> {
     let bank = (addr24 >> 16) as u8;
     let off = (addr24 & 0xFFFF) as u16;
-    if bank == 0x7E || bank == 0x7F {
-        return None;
-    }
-    let raw: u32 = match cart.mapping {
-        Mapping::LoRom => {
-            let direct = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
-            if direct && off < 0x8000 {
-                return None;
-            }
-            (((bank & 0x7F) as u32) << 15) | (off as u32 & 0x7FFF)
-        }
-        Mapping::HiRom => {
-            let direct = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
-            if direct && off < 0x8000 {
-                return None;
-            }
-            (((bank & 0x3F) as u32) << 16) | off as u32
-        }
-        Mapping::ExLoRom => {
-            if off < 0x8000 || !(bank <= 0x7D || bank >= 0x80) {
-                return None;
-            }
-            let base = (((bank & 0x7F) as u32) << 15) | (off as u32 & 0x7FFF);
-            if bank < 0x80 { 0x40_0000 + base } else { base }
-        }
-        Mapping::ExHiRom => {
-            let upper = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
-            if upper && off < 0x8000 {
-                return None;
-            }
-            let base = (((bank & 0x3F) as u32) << 16) | off as u32;
-            let second = (0x40..=0x7D).contains(&bank) || bank <= 0x3F;
-            if second { 0x40_0000 + base } else { base }
-        }
-    };
+    let raw = cart.unmirrored_rom_offset(bank, off)?;
     cart.rom.get(raw as usize).copied()
 }
 

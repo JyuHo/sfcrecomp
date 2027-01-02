@@ -44,7 +44,8 @@ L'ordre des sections est fixe pour une version donnée :
    (`u64`). La trace de debug `Cpu::trace` n'est pas sérialisée.
 3. **Bus, PPU et APU** :
    - **Identité de cartouche** : FNV-1a 64 des octets ROM, longueur ROM
-     (`u64`), mapping (`u8` : 0 LoROM, 1 HiROM, 2 ExLoROM, 3 ExHiROM), offset
+     (`u64`), mapping (`u8` : 0 LoROM, 1 HiROM, 2 ExLoROM, 3 ExHiROM,
+     4 LoROM Satellaview), offset
      d'en-tête (`u32`), checksum (`u16`), version (`u8`), région cartouche
      (`u8`). La ROM elle-même n'est **pas** recopiée dans le snapshot.
    - **Coprocesseur (v2, v4, v5)** : discriminant `Coprocessor` (`u8` : `0` aucun,

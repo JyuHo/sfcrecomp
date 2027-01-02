@@ -25,6 +25,9 @@ pub enum Mapping {
     LoRom,
     HiRom,
     ExLoRom,
+    /// LoROM de plus de 2 Mio à port Satellaview (*Derby Stallion 96*,
+    /// *Sound Novel Tsukuru*) : le troisième Mio est en `$80-$9F`.
+    LoRomSatellaview,
     ExHiRom,
 }
 
@@ -34,6 +37,7 @@ impl fmt::Display for Mapping {
             Mapping::LoRom => write!(f, "LoROM"),
             Mapping::HiRom => write!(f, "HiROM"),
             Mapping::ExLoRom => write!(f, "ExLoROM"),
+            Mapping::LoRomSatellaview => write!(f, "LoROM Satellaview"),
             Mapping::ExHiRom => write!(f, "ExHiROM"),
         }
     }
@@ -298,7 +302,13 @@ impl Cartridge {
         let map_mode_slow = map_mode & !0x10;
         match mapping {
             Mapping::HiRom if map_mode_slow == 0x25 => mapping = Mapping::ExHiRom,
-            Mapping::LoRom if map_mode_slow == 0x22 => mapping = Mapping::ExLoRom,
+            // Certains headers LoROM annoncent $32 sans dépasser 4 Mio (*Popeye*).
+            Mapping::LoRom if map_mode_slow == 0x22 && data.len() > 0x40_0000 => {
+                mapping = Mapping::ExLoRom
+            }
+            Mapping::LoRom if data.len() > 0x20_0000 && has_satellaview_slot(&data) => {
+                mapping = Mapping::LoRomSatellaview
+            }
             _ => {}
         }
         let coprocessor = Coprocessor::from_header(rom_type, map_mode).refine_by_title(&title);
@@ -353,7 +363,7 @@ impl Cartridge {
         }
         let board = match self.mapping {
             Mapping::HiRom | Mapping::ExHiRom => Dsp1Board::HiRom,
-            Mapping::LoRom | Mapping::ExLoRom => {
+            Mapping::LoRom | Mapping::ExLoRom | Mapping::LoRomSatellaview => {
                 if self.rom.len() > 0x10_0000 {
                     Dsp1Board::LoRomLarge
                 } else {
@@ -398,10 +408,16 @@ impl Cartridge {
     /// Offset ROM correspondant à une adresse CPU dans la cartouche, ou `None`
     /// si l'adresse n'est pas mappée sur la ROM.
     pub fn rom_offset(&self, bank: u8, addr: u16) -> Option<usize> {
+        let offset = self.unmirrored_rom_offset(bank, addr)?;
+        Some(mirror_offset(offset, self.rom.len() as u32))
+    }
+
+    /// Comme [`Self::rom_offset`], sans replier les miroirs : l'offset peut
+    /// dépasser la taille de la ROM.
+    pub fn unmirrored_rom_offset(&self, bank: u8, addr: u16) -> Option<u32> {
         if bank == 0x7E || bank == 0x7F {
             return None;
         }
-        let len = self.rom.len() as u32;
         match self.mapping {
             Mapping::LoRom => {
                 // $00-$3F/$80-$BF : $8000-$FFFF ; $40-$7D/$C0-$FF : banque complète.
@@ -409,24 +425,32 @@ impl Cartridge {
                 if direct && addr < 0x8000 {
                     return None;
                 }
-                let offset = (((bank & 0x7F) as u32) << 15) | (addr as u32 & 0x7FFF);
-                Some(mirror_offset(offset, len))
+                Some((((bank & 0x7F) as u32) << 15) | (addr as u32 & 0x7FFF))
             }
             Mapping::HiRom => {
                 let direct = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
                 if direct && addr < 0x8000 {
                     return None;
                 }
-                let offset = (((bank & 0x3F) as u32) << 16) | addr as u32;
-                Some(mirror_offset(offset, len))
+                Some((((bank & 0x3F) as u32) << 16) | addr as u32)
+            }
+            Mapping::LoRomSatellaview => {
+                // $C0-$EF est le port d'extension, vide.
+                let base = match bank {
+                    0x00..=0x1F => 0,
+                    0x20..=0x3F | 0xA0..=0xBF => 0x10_0000,
+                    0x80..=0x9F => 0x20_0000,
+                    _ => return None,
+                };
+                let offset = (((bank & 0x1F) as u32) << 15) | (addr as u32 & 0x7FFF);
+                (addr >= 0x8000).then_some(base + offset)
             }
             Mapping::ExLoRom => {
                 if addr < 0x8000 || !(bank <= 0x7D || bank >= 0x80) {
                     return None;
                 }
                 let base = (((bank & 0x7F) as u32) << 15) | (addr as u32 & 0x7FFF);
-                let offset = if bank < 0x80 { 0x40_0000 + base } else { base };
-                Some(mirror_offset(offset, len))
+                Some(if bank < 0x80 { 0x40_0000 + base } else { base })
             }
             Mapping::ExHiRom => {
                 let upper = bank <= 0x3F || (0x80..=0xBF).contains(&bank);
@@ -437,8 +461,7 @@ impl Cartridge {
                 // Banques $40-$7D et $00-$3F:$8000-$FFFF = seconde moitié
                 // (à partir de 0x400000) ; $C0-$FF et $80-$BF = première.
                 let second = (0x40..=0x7D).contains(&bank) || bank <= 0x3F;
-                let offset = if second { 0x40_0000 + base } else { base };
-                Some(mirror_offset(offset, len))
+                Some(if second { 0x40_0000 + base } else { base })
             }
         }
     }
@@ -451,7 +474,7 @@ impl Cartridge {
         }
         let len = size as u32;
         match self.mapping {
-            Mapping::LoRom | Mapping::ExLoRom => {
+            Mapping::LoRom | Mapping::ExLoRom | Mapping::LoRomSatellaview => {
                 let full_bank = self.rom.len() < 2 * 1024 * 1024;
                 let addr_ok = addr < 0x8000 || full_bank;
                 if ((0x70..=0x7D).contains(&bank) || bank >= 0xF0) && addr_ok {
@@ -563,6 +586,11 @@ fn header_score(rom: &[u8], base: usize, expected: Mapping) -> i32 {
 }
 
 /// Détecte le mapping LoROM/HiROM par score de header (heuristique M1).
+/// Cartouche à port Satellaview : code de jeu `Z??J` dans le header étendu.
+fn has_satellaview_slot(rom: &[u8]) -> bool {
+    rom[0x7FB2] == b'Z' && rom[0x7FB5] == b'J' && rom[0x7FDA] == 0x33
+}
+
 fn detect_mapping(rom: &[u8]) -> (Mapping, usize) {
     const LOROM: usize = 0x7FC0;
     const HIROM: usize = 0xFFC0;
@@ -728,6 +756,46 @@ mod tests {
         assert_eq!(cart.rom_offset(0x7E, 0x8000), None);
         // Miroir de taille : ROM 64 Ko -> offset répété tous les 64 Ko.
         assert_eq!(cart.rom_offset(0x02, 0x8000), Some(0));
+    }
+
+    #[test]
+    fn exlorom_requires_more_than_4_mib() {
+        let mut rom = make_lorom(&[0; 0x17_0000]);
+        rom[0x7FD5] = 0x32;
+        let cart = Cartridge::from_bytes(rom.clone()).unwrap();
+        assert_eq!(cart.mapping, Mapping::LoRom);
+        assert_eq!(cart.rom_offset(0x00, 0xFF80), Some(0x7F80));
+        rom.resize(0x60_0000, 0);
+        let cart = Cartridge::from_bytes(rom).unwrap();
+        assert_eq!(cart.mapping, Mapping::ExLoRom);
+    }
+
+    #[test]
+    fn satellaview_slot_moves_the_third_mebibyte() {
+        let mut rom = make_lorom(&[0; 0x2F_0000]);
+        assert_eq!(
+            Cartridge::from_bytes(rom.clone()).unwrap().mapping,
+            Mapping::LoRom
+        );
+        rom[0x7FB2..0x7FB6].copy_from_slice(b"ZXXJ");
+        rom[0x7FDA] = 0x33;
+        let cart = Cartridge::from_bytes(rom.clone()).unwrap();
+        assert_eq!(cart.mapping, Mapping::LoRomSatellaview);
+        for (bank, offset) in [
+            (0x00, Some(0x0_0000)),
+            (0x3F, Some(0x1F_8000)),
+            (0x80, Some(0x20_0000)),
+            (0x9F, Some(0x2F_8000)),
+            (0xA0, Some(0x10_0000)),
+            (0xC0, None),
+        ] {
+            assert_eq!(cart.rom_offset(bank, 0x8000), offset, "${bank:02X}");
+        }
+        assert_eq!(cart.sram_offset(0x70, 0x0000), Some(0));
+        // Jusqu'à 2 Mio, le câblage reste celui d'une LoROM.
+        rom.truncate(0x20_0000);
+        let cart = Cartridge::from_bytes(rom).unwrap();
+        assert_eq!(cart.mapping, Mapping::LoRom);
     }
 
     #[test]

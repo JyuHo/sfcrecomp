@@ -2702,7 +2702,7 @@ mod tests {
     fn test_cart(mapping: Mapping, sram_code: u8) -> Cartridge {
         let mut rom = vec![0u8; 0x10000];
         match mapping {
-            Mapping::LoRom | Mapping::ExLoRom => {
+            Mapping::LoRom | Mapping::ExLoRom | Mapping::LoRomSatellaview => {
                 let h = &mut rom[0x7FC0..0x8000];
                 h[0x15] = if mapping == Mapping::ExLoRom {
                     0x22
