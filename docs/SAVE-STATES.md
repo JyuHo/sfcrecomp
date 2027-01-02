@@ -188,9 +188,11 @@ sfcrecomp run --headless --frames 60 --load-state avant_boss.state --hash-frames
   config utilisateur, à côté de `settings.conf`). Écriture atomique
   (`.slotN.tmp` + rename), erreurs affichées en toast sans quitter le jeu.
 - **Rewind** : maintenir `F4` rembobine dans un tampon circulaire de
-  snapshots (par défaut 16 snapshots toutes les 6 frames ≈ 96 frames /
-  1,6 s de jeu, ~50 Mo ; réglable via `SFCRECOMP_REWIND_SLOTS` et
-  `SFCRECOMP_REWIND_INTERVAL`, `SFCRECOMP_REWIND_SLOTS=0` désactive). Chaque
+  snapshots : un toutes les 12 frames, sur 10 s par défaut (aucun, 10 ou 30 s
+  dans les réglages ; `SFCRECOMP_REWIND_SLOTS` et `SFCRECOMP_REWIND_INTERVAL`
+  gardent la priorité, `SFCRECOMP_REWIND_SLOTS=0` désactive). Seul le dernier
+  snapshot est gardé entier (~3,3 Mo), les autres sous forme de différences :
+  ~2 Mo pour 30 s sur six jeux essayés, plafonnés à 192 Mo. Chaque
   pas restaure un snapshot et vide la file audio du frontend pour éviter un
   mélange avec l'audio d'avant le rembobinage. Le tampon est vidé au
   chargement d'un slot.

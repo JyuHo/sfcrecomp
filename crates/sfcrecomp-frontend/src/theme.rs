@@ -25,13 +25,6 @@ impl ThemeMode {
         }
     }
 
-    pub(super) fn other(self) -> Self {
-        match self {
-            Self::Dark => Self::Light,
-            Self::Light => Self::Dark,
-        }
-    }
-
     pub(super) fn colors(self) -> &'static Theme {
         match self {
             Self::Dark => &DARK,

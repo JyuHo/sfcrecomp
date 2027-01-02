@@ -15,6 +15,161 @@ pub struct RecompileReport {
     pub compiler: String,
 }
 
+/// Niveau d'optimisation demandé au compilateur C.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OptLevel {
+    Light,
+    #[default]
+    Balanced,
+    Strong,
+}
+
+impl OptLevel {
+    #[cfg(not(target_os = "windows"))]
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Light => "-O1",
+            Self::Balanced => "-O2",
+            Self::Strong => "-O3",
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn flag(self) -> &'static str {
+        match self {
+            Self::Light => "/O1",
+            Self::Balanced => "/O2",
+            Self::Strong => "/O2 /Ob3",
+        }
+    }
+}
+
+/// Réglages de la compilation C. `SFCRECOMP_CC` et `SFCRECOMP_JOBS` gardent
+/// la priorité.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompileOptions {
+    /// Programme à lancer (GCC ou Clang) ; `None` : détection. Ignoré sous
+    /// Windows, où seul MSVC est utilisé.
+    pub compiler: Option<String>,
+    pub opt_level: OptLevel,
+    /// Fichiers compilés en même temps ; `None` : choix automatique.
+    pub jobs: Option<usize>,
+}
+
+/// Compilateur C présent sur la machine.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompilerInfo {
+    /// Valeur à donner à [`CompileOptions::compiler`].
+    pub command: String,
+    /// Nom et version, par exemple `GCC 15.2.1`.
+    pub label: String,
+}
+
+/// Nom et version d'après la première ligne de `--version`.
+#[cfg(not(target_os = "windows"))]
+fn compiler_label(version: &str) -> String {
+    let line = version.lines().next().unwrap_or("");
+    let name = if line.to_ascii_lowercase().contains("clang") {
+        "Clang"
+    } else {
+        "GCC"
+    };
+    let number = line
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | '-'))
+        .find(|w| w.contains('.') && w.starts_with(|c: char| c.is_ascii_digit()));
+    match number {
+        Some(number) => format!("{name} {number}"),
+        None => name.to_string(),
+    }
+}
+
+/// Compilateurs utilisables, celui de la détection automatique en premier.
+#[cfg(not(target_os = "windows"))]
+pub fn detect_compilers() -> Vec<CompilerInfo> {
+    let forced = std::env::var("SFCRECOMP_CC").ok().filter(|v| !v.is_empty());
+    let names = match &forced {
+        Some(cc) => vec![cc.as_str()],
+        None => vec!["cc", "gcc", "clang"],
+    };
+    let mut found: Vec<CompilerInfo> = Vec::new();
+    for command in names {
+        let Ok(out) = Command::new(command).arg("--version").output() else {
+            continue;
+        };
+        let label = compiler_label(&String::from_utf8_lossy(&out.stdout));
+        // `cc` est le plus souvent un autre nom de GCC ou de Clang.
+        if out.status.success() && !found.iter().any(|c| c.label == label) {
+            found.push(CompilerInfo {
+                command: command.to_string(),
+                label,
+            });
+        }
+    }
+    found
+}
+
+/// Compilateurs utilisables : MSVC s'il est installé ou dans le `PATH`.
+#[cfg(target_os = "windows")]
+pub fn detect_compilers() -> Vec<CompilerInfo> {
+    let found = find_vcvars().is_some() || Command::new("cl").output().is_ok();
+    found
+        .then(|| CompilerInfo {
+            command: "cl".to_string(),
+            label: "Microsoft Visual C++".to_string(),
+        })
+        .into_iter()
+        .collect()
+}
+
+/// Compile une petite bibliothèque dans un dossier temporaire, avec les mêmes
+/// commandes qu'un jeu. Renvoie le compilateur utilisé.
+pub fn check_compiler(options: &CompileOptions) -> Result<String, String> {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "sfcrecomp-essai-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let export = if cfg!(target_os = "windows") {
+        "__declspec(dllexport) "
+    } else {
+        ""
+    };
+    let source = format!("#include <stdint.h>\n{export}uint32_t essai(void) {{ return 1u; }}\n");
+    let result = std::fs::create_dir(&dir)
+        .and_then(|()| std::fs::write(dir.join("essai.c"), source))
+        .map_err(|e| format!("{}: {e}", dir.display()))
+        .and_then(|()| {
+            let lib = dir.join(library_filename());
+            let compiler = compile_sources(
+                &dir,
+                &lib,
+                &["essai.c".to_string()],
+                options,
+                &mut |_, _| true,
+            )?;
+            match lib.is_file() {
+                true => Ok(compiler),
+                false => Err(format!("`{compiler}` n'a produit aucune bibliothèque")),
+            }
+        });
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+fn compile_sources(
+    dir: &Path,
+    lib_path: &Path,
+    sources: &[String],
+    options: &CompileOptions,
+    progress: &mut dyn FnMut(usize, usize) -> bool,
+) -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    return compile_msvc(dir, lib_path, sources, options, progress);
+    #[cfg(not(target_os = "windows"))]
+    compile_unix(dir, lib_path, sources, options, progress)
+}
+
 /// Étape de progression de la recompilation (UI-3 / Pipeline AOT).
 ///
 /// `step` : 0 analyse CFG, 1 génération C11, 2 compilation C,
@@ -61,9 +216,12 @@ fn library_filename() -> &'static str {
 }
 
 #[cfg(not(target_os = "windows"))]
-fn find_unix_compiler() -> Option<String> {
+fn find_unix_compiler(chosen: Option<&str>) -> Option<String> {
     if let Some(cc) = std::env::var_os("SFCRECOMP_CC") {
         return Some(cc.to_string_lossy().into_owned());
+    }
+    if let Some(cc) = chosen.filter(|cc| !cc.is_empty()) {
+        return Some(cc.to_string());
     }
     for name in ["cc", "gcc", "clang"] {
         if Command::new(name)
@@ -84,9 +242,10 @@ fn compile_unix(
     dir: &Path,
     lib_path: &Path,
     sources: &[String],
+    options: &CompileOptions,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<String, String> {
-    let compiler = find_unix_compiler()
+    let compiler = find_unix_compiler(options.compiler.as_deref())
         .ok_or_else(|| "aucun compilateur C trouvé (cc/gcc/clang ou SFCRECOMP_CC)".to_string())?;
     let jobs: Vec<String> = sources
         .iter()
@@ -95,6 +254,7 @@ fn compile_unix(
     let max_jobs = std::env::var("SFCRECOMP_JOBS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
+        .or(options.jobs)
         .filter(|n| *n > 0)
         .unwrap_or_else(|| {
             std::thread::available_parallelism()
@@ -107,6 +267,7 @@ fn compile_unix(
     if !progress(done_sources, total_sources) {
         return Err("recompilation annulée".to_string());
     }
+    let opt = options.opt_level.flag();
     for chunk in sources.chunks(max_jobs) {
         let base_done = done_sources;
         let (errors, cancelled) = std::thread::scope(|scope| {
@@ -121,7 +282,7 @@ fn compile_unix(
                         let out = Command::new(&compiler)
                             .current_dir(dir)
                             .args([
-                                "-O2", "-std=c11", "-Wall", "-Wextra", "-fPIC", "-I.", "-c",
+                                opt, "-std=c11", "-Wall", "-Wextra", "-fPIC", "-I.", "-c",
                                 src, "-o", obj,
                             ])
                             .output()
@@ -235,6 +396,7 @@ fn compile_msvc(
     dir: &Path,
     lib_path: &Path,
     sources: &[String],
+    options: &CompileOptions,
     progress: &mut dyn FnMut(usize, usize) -> bool,
 ) -> Result<String, String> {
     let total_sources = sources.len();
@@ -247,7 +409,8 @@ fn compile_msvc(
         .and_then(|n| n.to_str())
         .unwrap_or("sfc_game.dll");
     let args = format!(
-        "/nologo /O2 /std:c11 /W4 /LD /I. {} /Fe:{}",
+        "/nologo {} /std:c11 /W4 /LD /I. {} /Fe:{}",
+        options.opt_level.flag(),
         sources.join(" "),
         lib_name
     );
@@ -309,6 +472,16 @@ pub fn recompile_cart_with_profile_and_progress(
     cart: &Cartridge,
     out_dir: &Path,
     profile: Option<&OverrideProfile>,
+    progress: impl FnMut(RecompileProgress) -> bool,
+) -> Result<RecompileReport, String> {
+    recompile_with(cart, out_dir, profile, &CompileOptions::default(), progress)
+}
+
+fn recompile_with(
+    cart: &Cartridge,
+    out_dir: &Path,
+    profile: Option<&OverrideProfile>,
+    options: &CompileOptions,
     mut progress: impl FnMut(RecompileProgress) -> bool,
 ) -> Result<RecompileReport, String> {
     emit_progress(&mut progress, 2, 0, "Analyse CFG 65816…", 0, 0)?;
@@ -351,8 +524,7 @@ pub fn recompile_cart_with_profile_and_progress(
         instruction_count,
     )?;
     let mut compile_progress = |done: usize, total: usize| -> bool {
-        let ratio = done.checked_div(total).unwrap_or(1).min(1);
-        let pct = (30 + 58 * ratio) as u8;
+        let pct = 30 + (58 * done).checked_div(total).unwrap_or(58) as u8;
         progress(RecompileProgress {
             percent: pct.min(88),
             step: 2,
@@ -361,10 +533,7 @@ pub fn recompile_cart_with_profile_and_progress(
             instructions: instruction_count,
         })
     };
-    #[cfg(target_os = "windows")]
-    let compiler = compile_msvc(out_dir, &lib_path, &sources, &mut compile_progress)?;
-    #[cfg(not(target_os = "windows"))]
-    let compiler = compile_unix(out_dir, &lib_path, &sources, &mut compile_progress)?;
+    let compiler = compile_sources(out_dir, &lib_path, &sources, options, &mut compile_progress)?;
     emit_progress(
         &mut progress,
         93,
@@ -401,19 +570,64 @@ pub fn recompile_cart_with_overrides(
     out_dir: &Path,
     overrides_path: Option<&Path>,
 ) -> Result<RecompileReport, String> {
-    recompile_cart_with_overrides_and_progress(cart, out_dir, overrides_path, |_| true)
+    let options = CompileOptions::default();
+    recompile_cart_with_overrides_and_progress(cart, out_dir, overrides_path, &options, |_| true)
 }
 
-/// Variante de [`recompile_cart_with_overrides`] avec progression/annulation.
+/// Variante de [`recompile_cart_with_overrides`] avec réglages de compilation,
+/// progression et annulation.
 pub fn recompile_cart_with_overrides_and_progress(
     cart: &Cartridge,
     out_dir: &Path,
     overrides_path: Option<&Path>,
-    mut progress: impl FnMut(RecompileProgress) -> bool,
+    options: &CompileOptions,
+    progress: impl FnMut(RecompileProgress) -> bool,
 ) -> Result<RecompileReport, String> {
     let profile = match overrides_path {
         Some(path) => Some(OverrideProfile::load(path)?),
         None => None,
     };
-    recompile_cart_with_profile_and_progress(cart, out_dir, profile.as_ref(), &mut progress)
+    recompile_with(cart, out_dir, profile.as_ref(), options, progress)
+}
+
+#[cfg(all(test, not(target_os = "windows")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compiler_labels_keep_name_and_version() {
+        let label = |v| compiler_label(v);
+        assert_eq!(label("cc (GCC) 15.2.1 20260103\nCopyright"), "GCC 15.2.1");
+        assert_eq!(
+            label("gcc (Ubuntu 13.3.0-6ubuntu2~24.04) 13.3.0"),
+            "GCC 13.3.0"
+        );
+        assert_eq!(label("clang version 21.1.6"), "Clang 21.1.6");
+        assert_eq!(
+            label("Apple clang version 17.0.0 (clang-1700.0.13.5)"),
+            "Clang 17.0.0"
+        );
+        assert_eq!(label(""), "GCC");
+    }
+
+    #[test]
+    fn the_compiler_check_really_compiles() {
+        // `SFCRECOMP_CC` l'emporte sur le choix : rien à essayer dans ce cas.
+        if std::env::var_os("SFCRECOMP_CC").is_some() {
+            return;
+        }
+        for opt_level in [OptLevel::Light, OptLevel::Balanced, OptLevel::Strong] {
+            let options = CompileOptions {
+                opt_level,
+                ..CompileOptions::default()
+            };
+            check_compiler(&options).expect("compilateur C");
+        }
+        let missing = CompileOptions {
+            compiler: Some("compilateur-absent".to_string()),
+            ..CompileOptions::default()
+        };
+        assert!(check_compiler(&missing).is_err());
+        assert!(!detect_compilers().is_empty());
+    }
 }

@@ -26,6 +26,9 @@ use sfcrecomp_core::widescreen::{
 };
 
 mod home;
+mod settings_page;
+
+use settings_page::{Nav, SettingsView};
 
 use self::home::{ADD_FOLDER, FILTERS, Filter, Sort};
 use super::gl::Shape;
@@ -44,7 +47,6 @@ const SC_RETURN: c_int = 40;
 const SC_ESCAPE: c_int = 41;
 const SC_BACKSPACE: c_int = 42;
 const SC_TAB: c_int = 43;
-const SC_F11: c_int = 68;
 const SC_HOME: c_int = 74;
 const SC_PAGEUP: c_int = 75;
 const SC_END: c_int = 77;
@@ -436,11 +438,11 @@ fn bso_summary_from_config(cfg: &sfcrecomp_core::widescreen::WidescreenConfig) -
 /// Charge le DAT local optionnel indiqué par `SFCRECOMP_DAT` (fichier XML
 /// No-Intro/Redump ou TSV, jamais embarqué dans le dépôt). Renvoie la base et
 /// une note affichée dans la fiche quand aucune correspondance n'est possible.
-fn load_local_dat() -> (Option<RomDatabase>, String) {
-    let Some(raw) = std::env::var_os("SFCRECOMP_DAT").filter(|v| !v.is_empty()) else {
+fn load_local_dat(chosen: Option<&Path>) -> (Option<RomDatabase>, String) {
+    let forced = std::env::var_os("SFCRECOMP_DAT").filter(|v| !v.is_empty());
+    let Some(path) = forced.map(PathBuf::from).or(chosen.map(Path::to_path_buf)) else {
         return (None, "Non configuré".to_string());
     };
-    let path = PathBuf::from(raw);
     match RomDatabase::from_file(&path) {
         Ok(db) => (Some(db), String::new()),
         Err(e) => {
@@ -738,7 +740,7 @@ struct LibraryState {
     /// Un élément par entrée de `entries`.
     flags: Vec<EntryFlags>,
     view: LibView,
-    settings_selected: usize,
+    settings: SettingsView,
     status: String,
     status_error: bool,
     status_until: Option<Instant>,
@@ -751,7 +753,6 @@ struct LibraryState {
     hit_sort: Option<Hit>,
     hit_search: Option<Hit>,
     hit_tabs: Vec<Hit>,
-    hit_settings_rows: Vec<Hit>,
     ui_k: f32,
     grid_cols: usize,
     grid_rows: usize,
@@ -1013,7 +1014,7 @@ fn bso_editor_save(editor: &BsoEditorState) -> Result<PathBuf, String> {
 
 impl LibraryState {
     fn new(prefs: LibraryPrefs, entries: Vec<LibraryEntry>) -> Self {
-        let (dat, dat_note) = load_local_dat();
+        let (dat, dat_note) = load_local_dat(None);
         let flags = entries
             .iter()
             .map(|e| entry_flags(&e.path, &prefs))
@@ -1032,7 +1033,7 @@ impl LibraryState {
             sort: Sort::default(),
             flags,
             view: LibView::Library,
-            settings_selected: 0,
+            settings: SettingsView::default(),
             status: String::new(),
             status_error: false,
             status_until: None,
@@ -1045,7 +1046,6 @@ impl LibraryState {
             hit_sort: None,
             hit_search: None,
             hit_tabs: Vec::new(),
-            hit_settings_rows: Vec::new(),
             ui_k: 1.0,
             grid_cols: 3,
             grid_rows: 2,
@@ -1080,9 +1080,18 @@ impl LibraryState {
         self.search_focused = false;
         match tab {
             0 => self.view = LibView::Library,
-            1 => self.view = LibView::Settings,
+            1 => {
+                self.view = LibView::Settings;
+                self.settings.refresh();
+            }
             _ => self.pipeline_open = true,
         }
+    }
+
+    /// Recharge la base de noms, après un changement de fichier.
+    fn reload_dat(&mut self, chosen: Option<&Path>) {
+        (self.dat, self.dat_note) = load_local_dat(chosen);
+        self.detail_for = None;
     }
 
     fn set_status(&mut self, msg: impl Into<String>, error: bool) {
@@ -1144,6 +1153,7 @@ impl LibraryState {
         let current = self.current_entry().map(|e| e.path.clone());
         self.entries = scan_library(&self.prefs.dirs);
         self.refresh_flags();
+        self.settings.refresh();
         self.rebuild();
         if let Some(path) = current {
             if let Some(pos) = self
@@ -1218,6 +1228,10 @@ impl LibraryState {
 
     /// Déplace la sélection de `rows` lignes (molette).
     fn scroll_by(&mut self, rows: isize) {
+        if self.view == LibView::Settings {
+            self.settings.scroll_by(rows);
+            return;
+        }
         let modal = self.pipeline_open || self.project_picker.is_some();
         if let Some(log) = self.log_viewer.as_mut() {
             log.scroll = log.scroll.saturating_add_signed(rows * 3);
@@ -1947,6 +1961,7 @@ impl Frontend {
             return false;
         };
         let profile = sfcrecomp_recomp::discover_override_profile(&rom);
+        let options = self.compile_options();
         let (tx, rx) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_thread = Arc::clone(&cancel);
@@ -1955,6 +1970,7 @@ impl Frontend {
                 &cart,
                 &out_dir,
                 profile.as_deref(),
+                &options,
                 |p| {
                     if cancel_thread.load(Ordering::Relaxed) {
                         return false;
@@ -2380,7 +2396,7 @@ impl Frontend {
                 },
                 "Génération C11 par banque (LoROM / HiROM)".to_string(),
                 format!(
-                    "Compilation C -O2 ({})",
+                    "Compilation C ({})",
                     if cfg!(target_os = "windows") {
                         "sfc_game.dll"
                     } else if cfg!(target_os = "macos") {
@@ -2489,7 +2505,7 @@ impl Frontend {
             ),
             (
                 "Optimisations",
-                "C11 -O2".to_string(),
+                opt_label(self.settings.opt_level).to_string(),
                 "ABI v3",
                 (161, 162, 166),
             ),
@@ -3578,7 +3594,9 @@ impl Frontend {
             SC_PAGEDOWN,
             SC_HOME,
             SC_END,
-            SC_F11,
+            self.settings
+                .bindings
+                .shortcut(crate::bindings::Shortcut::Fullscreen),
             SC_J,
             SC_P,
         ];
@@ -3616,7 +3634,7 @@ impl Frontend {
         const B_J: u32 = 1 << 18;
         const B_P: u32 = 1 << 19;
 
-        let pads = self.poll_gamepads();
+        let pads = self.poll_gamepads(&crate::bindings::DEFAULT_PADS);
         let pad = pads[0];
         let pad_edges = pad & !state.prev_pad;
         state.prev_pad = pad;
@@ -3815,47 +3833,26 @@ impl Frontend {
         }
 
         if state.view == LibView::Settings {
-            const SETTINGS_ROWS: usize = 8;
-            if down {
-                state.settings_selected = (state.settings_selected + 1) % SETTINGS_ROWS;
-            }
-            if up {
-                state.settings_selected =
-                    (state.settings_selected + SETTINGS_ROWS - 1) % SETTINGS_ROWS;
-            }
-            if left || right {
-                let dir = if right { 1 } else { -1 };
-                self.adjust_library_setting(state.settings_selected, dir);
-            }
-            if back || edges & B_S != 0 || edges & B_ESCAPE != 0 {
-                state.view = LibView::Library;
-                state.search_focused = false;
-                self.settings.save();
+            if state.settings.is_capturing() {
+                self.handle_settings_input(state, Nav::default());
                 return None;
             }
-            if let Some((mx, my)) = state.pending_click.take() {
-                let k = state.ui_k.max(0.1);
-                let vx = mx / k;
-                let vy = my / k;
-                if let Some(tab) = Hit::find(&state.hit_tabs, vx, vy) {
-                    state.open_tab(tab);
-                    if state.view == LibView::Library {
-                        self.settings.save();
-                    }
-                    return None;
-                }
-                let rows = state.hit_settings_rows.clone();
-                for hit in &rows {
-                    if hit.contains(vx, vy) {
-                        if state.settings_selected == hit.idx {
-                            self.adjust_library_setting(hit.idx, 1);
-                        } else {
-                            state.settings_selected = hit.idx;
-                        }
-                        break;
-                    }
-                }
+            if back || edges & B_S != 0 {
+                state.view = LibView::Library;
+                state.search_focused = false;
+                return None;
             }
+            let axis = |less: bool, more: bool| i32::from(more) - i32::from(less);
+            let nav = Nav {
+                vertical: axis(up, down),
+                horizontal: axis(left, right),
+                page: axis(
+                    pad_edges & (1 << 10) != 0,
+                    pad_edges & (1 << 11) != 0 || edges & B_TAB != 0,
+                ),
+                confirm,
+            };
+            self.handle_settings_input(state, nav);
             return None;
         }
 
@@ -3914,8 +3911,7 @@ impl Frontend {
             return None;
         }
         if hotkeys_allowed && edges & B_S != 0 {
-            state.view = LibView::Settings;
-            state.settings_selected = 0;
+            state.open_tab(1);
             state.search_focused = false;
             return None;
         }
@@ -3984,7 +3980,7 @@ impl Frontend {
             }
             match Hit::find(&state.hit_sidebar, vx, vy) {
                 Some(ADD_FOLDER) => {
-                    if !self.ask_folder() {
+                    if !self.ask_path(super::Pick::GameFolder) {
                         state.set_status("Le choix de dossier n’est pas disponible ici.", true);
                     }
                     return None;
@@ -4090,19 +4086,6 @@ impl Frontend {
     // Overlay Réglages en jeu (F1) — onglets Vidéo / Entrées / Audio /
     // Recompilateur / Raccourcis
     // -----------------------------------------------------------------------
-
-    /// Lignes de la page Réglages : celles du menu F1, le shader, le thème.
-    fn adjust_library_setting(&mut self, row: usize, dir: i32) {
-        match row {
-            6 => self.overlay_adjust_shader(dir),
-            7 => self.settings.theme = self.settings.theme.other(),
-            _ => {
-                self.menu_selected = row;
-                self.adjust_setting(dir);
-            }
-        }
-        self.settings.save();
-    }
 
     pub(super) fn overlay_row_count(tab: usize) -> usize {
         match tab {
@@ -4224,6 +4207,7 @@ impl Frontend {
             1 => match row {
                 0 | 1 => {
                     self.port_devices[row] = Self::cycle_port_device(self.port_devices[row], dir);
+                    self.settings.ports[row] = self.port_devices[row];
                 }
                 _ => return,
             },
@@ -4268,6 +4252,7 @@ impl Frontend {
                         InputDevice::None,
                     ];
                     self.port_devices[row] = DEVICES[value.min(DEVICES.len() - 1)];
+                    self.settings.ports[row] = self.port_devices[row];
                 }
                 _ => return,
             },
@@ -5122,7 +5107,8 @@ impl Frontend {
                         ui.text_right(
                             right - 8.0,
                             text_y,
-                            "~64 ms (SDL3)",
+                            ["~32 ms", "~64 ms", "~128 ms"]
+                                [usize::from(settings.audio_delay.min(2))],
                             STYLE_SMALL,
                             (161, 162, 166),
                         );
@@ -5140,7 +5126,8 @@ impl Frontend {
                         ui.text_right(right - 8.0, text_y, "v3", STYLE_SMALL, (161, 162, 166));
                     }
                     (3, 2) => {
-                        ui.text_right(right - 8.0, text_y, "C11 -O2", STYLE_SMALL, (161, 162, 166));
+                        let level = opt_label(settings.opt_level);
+                        ui.text_right(right - 8.0, text_y, level, STYLE_SMALL, (161, 162, 166));
                     }
                     (4, _) => {
                         let desc = match row {
@@ -5271,8 +5258,10 @@ impl Frontend {
             eprintln!("sfcrecomp: {message}");
         }
         let mut snes = Snes::new(cart, None);
-        snes.set_port_device(0, InputDevice::Standard);
-        snes.set_port_device(1, InputDevice::Standard);
+        self.port_devices = self.settings.ports;
+        for (port, device) in self.port_devices.iter().enumerate() {
+            snes.set_port_device(port, *device);
+        }
         let mut bso_attached = false;
         if let Some(bso) = discover_bso(rom) {
             if let Ok(text) = fs::read_to_string(&bso) {
@@ -5348,9 +5337,15 @@ impl Frontend {
         prefs.save();
         let entries = scan_library(&prefs.dirs);
         let mut state = LibraryState::new(prefs, entries);
+        if self.settings.dat.is_some() {
+            state.reload_dat(self.settings.dat.as_deref());
+        }
         let start_mode = std::env::var("SFCRECOMP_UI_START").unwrap_or_default();
-        if start_mode.eq_ignore_ascii_case("settings") {
-            state.view = LibView::Settings;
+        if let Some(page) = start_mode.strip_prefix("settings") {
+            // `settings` ou `settings:3` pour une catégorie précise.
+            state.open_tab(1);
+            let page = page.trim_start_matches(':').parse().unwrap_or(0);
+            state.settings.open_page(page);
         }
         if start_mode.eq_ignore_ascii_case("bso") {
             self.open_bso_editor(&mut state);
@@ -5405,8 +5400,8 @@ impl Frontend {
                     state.pending_click = Some(click);
                 }
             }
-            if let Some(dir) = super::take_chosen_folder() {
-                state.add_folder(dir);
+            if let Some((pick, path)) = super::take_chosen() {
+                self.apply_chosen(&mut state, pick, path);
             }
             if frame_no > 0 {
                 state.hover = self.ui_mouse_logical(state.ui_k);
@@ -5503,6 +5498,11 @@ fn draw_badge_right(
         fg,
     );
     w
+}
+
+fn opt_label(level: sfcrecomp_recomp::OptLevel) -> &'static str {
+    let found = super::OPT_LEVELS.iter().find(|(l, ..)| *l == level);
+    found.map_or("", |(_, _, label)| label)
 }
 
 fn progress_step_detail(step: u8) -> &'static str {

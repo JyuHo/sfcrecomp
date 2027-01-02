@@ -76,10 +76,13 @@ Ce plan fixe les priorités ; les jalons M0 à M7 ci-dessous gardent le détail.
 
 ### Points d'arrêt récents (à relire rapidement)
 
+- **2027-01-02 — version 0.2, étape 3** : réglages complets en six catégories
+  (touches et manettes, volume et délai, firmwares DSP, compilateur avec essai,
+  taille de l'interface, rembobinage) — voir `docs/UI.md`. Suite : écran de
+  recompilation, fiche par jeu, menu en jeu, premier lancement.
 - **2027-01-02 — version 0.2, étape 2** : thèmes sombre et clair, nouvel écran
   Bibliothèque (filtres, récents, tri, ajout de dossier, fiche du jeu, choix du
-  moteur, manette) — voir `docs/UI.md`. Suite : réglages complets, écran de
-  recompilation, fiche par jeu, menu en jeu, premier lancement.
+  moteur, manette) — voir `docs/UI.md`.
 - **2027-01-02 — version 0.2, étape 1** : texte vectoriel (Inter et Rubik
   embarquées, accents complets) et formes lissées dans toute l'interface — voir
   `docs/UI.md`.

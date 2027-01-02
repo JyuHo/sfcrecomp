@@ -19,17 +19,23 @@ use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod bindings;
 mod gl;
 mod library;
+mod rewind;
 mod shader;
 mod text;
 mod theme;
 
 use libloading::Library;
+use sfcrecomp_core::cartridge::Coprocessor;
 use sfcrecomp_core::cpu::HaltState;
 use sfcrecomp_core::replay::Replay;
 use sfcrecomp_core::widescreen::WsObj;
 use sfcrecomp_core::{InputDevice, Region, Snes, SuperScopeInput};
+use sfcrecomp_recomp::OptLevel;
+
+use bindings::Shortcut;
 
 const SDL_INIT_AUDIO: u32 = 0x0000_0010;
 const SDL_INIT_VIDEO: u32 = 0x0000_0020;
@@ -51,40 +57,19 @@ const SDL_SCALEMODE_NEAREST: c_int = 0;
 const SDL_SCALEMODE_LINEAR: c_int = 1;
 
 // Scancodes physiques SDL3 (positions USB HID).
-const SC_A: c_int = 4;
-const SC_C: c_int = 6;
-const SC_Q: c_int = 20;
-const SC_S: c_int = 22;
-const SC_W: c_int = 26;
-const SC_X: c_int = 27;
-const SC_Z: c_int = 29;
 const SC_RETURN: c_int = 40;
 const SC_ESCAPE: c_int = 41;
-const SC_BACKSPACE: c_int = 42;
-const SC_SPACE: c_int = 44;
 const SC_RIGHT: c_int = 79;
 const SC_LEFT: c_int = 80;
 const SC_DOWN: c_int = 81;
 const SC_UP: c_int = 82;
 const SC_P: c_int = 19;
-const SC_F1: c_int = 58;
-const SC_F2: c_int = 59;
-const SC_F3: c_int = 60;
-const SC_F11: c_int = 68;
 const SC_TAB: c_int = 43;
 const SC_1: c_int = 30;
 const SC_2: c_int = 31;
 const SC_3: c_int = 32;
 const SC_4: c_int = 33;
 const SC_5: c_int = 34;
-const SC_F4: c_int = 61;
-const SC_F5: c_int = 62;
-const SC_F7: c_int = 64;
-const SC_F8: c_int = 65;
-const SC_F9: c_int = 66;
-const SC_F10: c_int = 67;
-const SC_F12: c_int = 69;
-const SC_F6: c_int = 63;
 const SC_PAGEUP: c_int = 75;
 const SC_PAGEDOWN: c_int = 78;
 
@@ -92,23 +77,6 @@ const SC_PAGEDOWN: c_int = 78;
 const SDL_BUTTON_LMASK: u32 = 0x01;
 const SDL_BUTTON_MMASK: u32 = 0x02;
 const SDL_BUTTON_RMASK: u32 = 0x04;
-
-// Boutons SDL_Gamepad (SDL3).
-const GP_BUTTON_SOUTH: c_int = 0; // Croix (PS) / A (Xbox)
-const GP_BUTTON_EAST: c_int = 1; // Rond (PS) / B (Xbox)
-const GP_BUTTON_WEST: c_int = 2; // Carré (PS) / X (Xbox)
-const GP_BUTTON_NORTH: c_int = 3; // Triangle (PS) / Y (Xbox)
-const GP_BUTTON_BACK: c_int = 4; // Share / Back
-const GP_BUTTON_START: c_int = 6;
-const GP_BUTTON_LEFT_SHOULDER: c_int = 9;
-const GP_BUTTON_RIGHT_SHOULDER: c_int = 10;
-const GP_BUTTON_DPAD_UP: c_int = 11;
-const GP_BUTTON_DPAD_DOWN: c_int = 12;
-const GP_BUTTON_DPAD_LEFT: c_int = 13;
-const GP_BUTTON_DPAD_RIGHT: c_int = 14;
-
-const GP_AXIS_LEFT_TRIGGER: c_int = 4;
-const GP_AXIS_RIGHT_TRIGGER: c_int = 5;
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -330,6 +298,19 @@ type FnGlMakeCurrent = unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8;
 type FnGlSetSwapInterval = unsafe extern "C" fn(c_int) -> u8;
 type FnGlSwapWindow = unsafe extern "C" fn(*mut c_void) -> u8;
 type FnDialogCallback = unsafe extern "C" fn(*mut c_void, *const *const c_char, c_int);
+type FnGetWindowFlags = unsafe extern "C" fn(*mut c_void) -> u64;
+type FnKeyFromScancode = unsafe extern "C" fn(c_int, u16, bool) -> u32;
+type FnKeyName = unsafe extern "C" fn(u32) -> *const c_char;
+type FnOpenUrl = unsafe extern "C" fn(*const c_char) -> bool;
+type FnShowOpenFileDialog = unsafe extern "C" fn(
+    FnDialogCallback,
+    *mut c_void,
+    *mut c_void,
+    *const c_void,
+    c_int,
+    *const c_char,
+    bool,
+);
 type FnShowOpenFolderDialog =
     unsafe extern "C" fn(FnDialogCallback, *mut c_void, *mut c_void, *const c_char, bool);
 type FnGlGetProcAddress = unsafe extern "C" fn(*const c_char) -> *const c_void;
@@ -392,6 +373,11 @@ struct Sdl {
     gl_swap_window: Option<FnGlSwapWindow>,
     gl_get_proc_address: Option<FnGlGetProcAddress>,
     show_open_folder_dialog: Option<FnShowOpenFolderDialog>,
+    show_open_file_dialog: Option<FnShowOpenFileDialog>,
+    get_window_flags: Option<FnGetWindowFlags>,
+    key_from_scancode: Option<FnKeyFromScancode>,
+    key_name: Option<FnKeyName>,
+    open_url: Option<FnOpenUrl>,
 }
 
 impl Sdl {
@@ -469,6 +455,16 @@ impl Sdl {
             .map(|p| unsafe { std::mem::transmute::<*const (), FnGlSwapWindow>(p) });
         let gl_get_proc_address = opt(b"SDL_GL_GetProcAddress\0")
             .map(|p| unsafe { std::mem::transmute::<*const (), FnGlGetProcAddress>(p) });
+        let show_open_file_dialog = opt(b"SDL_ShowOpenFileDialog\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnShowOpenFileDialog>(p) });
+        let get_window_flags = opt(b"SDL_GetWindowFlags\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnGetWindowFlags>(p) });
+        let key_from_scancode = opt(b"SDL_GetKeyFromScancode\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnKeyFromScancode>(p) });
+        let key_name = opt(b"SDL_GetKeyName\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnKeyName>(p) });
+        let open_url = opt(b"SDL_OpenURL\0")
+            .map(|p| unsafe { std::mem::transmute::<*const (), FnOpenUrl>(p) });
         let show_open_folder_dialog = opt(b"SDL_ShowOpenFolderDialog\0")
             .map(|p| unsafe { std::mem::transmute::<*const (), FnShowOpenFolderDialog>(p) });
         let sdl = Self {
@@ -528,6 +524,11 @@ impl Sdl {
             gl_swap_window,
             gl_get_proc_address,
             show_open_folder_dialog,
+            show_open_file_dialog,
+            get_window_flags,
+            key_from_scancode,
+            key_name,
+            open_url,
             _lib: lib,
         };
         Ok(sdl)
@@ -693,6 +694,58 @@ struct Settings {
     /// (relatif au dossier du fichier de configuration).
     shader: Option<String>,
     theme: theme::ThemeMode,
+    /// Volume de 0 à 100.
+    volume: u8,
+    /// Délai du son : 0 court, 1 normal, 2 long.
+    audio_delay: u8,
+    mute_background: bool,
+    vsync: bool,
+    /// Durée du rembobinage en secondes, 0 pour aucun.
+    rewind_seconds: u8,
+    /// Taille de l'interface en pour cent.
+    ui_size: u8,
+    ports: [InputDevice; 2],
+    bindings: bindings::Bindings,
+    /// Compilateur C choisi ; `None` : détection.
+    compiler: Option<String>,
+    opt_level: OptLevel,
+    /// Compilations en parallèle ; 0 : automatique.
+    jobs: u8,
+    /// Base de noms locale (DAT).
+    dat: Option<PathBuf>,
+}
+
+/// Rembobinage : durées proposées, et un état gardé toutes les 12 images.
+const REWIND_CHOICES: [u8; 3] = [0, 10, 30];
+const REWIND_INTERVAL: u64 = 12;
+
+const UI_SIZES: [u8; 3] = [100, 115, 130];
+
+const PORT_DEVICES: [(InputDevice, &str, &str); 5] = [
+    (InputDevice::Standard, "manette", "Manette"),
+    (InputDevice::Mouse, "souris", "Souris"),
+    (InputDevice::Multitap, "multitap", "Multitap"),
+    (InputDevice::SuperScope, "superscope", "SuperScope"),
+    (InputDevice::None, "rien", "Rien"),
+];
+
+const OPT_LEVELS: [(OptLevel, &str, &str); 3] = [
+    (OptLevel::Light, "legere", "Légère"),
+    (OptLevel::Balanced, "equilibree", "Équilibrée"),
+    (OptLevel::Strong, "forte", "Forte"),
+];
+
+fn is_yes(v: &str) -> bool {
+    matches!(v, "1" | "true" | "oui" | "yes")
+}
+
+/// Multiplie les échantillons par le volume (0 à 100).
+fn apply_volume(samples: &mut [i16], volume: u8) {
+    if volume < 100 {
+        for s in samples {
+            *s = (i32::from(*s) * i32::from(volume) / 100) as i16;
+        }
+    }
 }
 
 impl Default for Settings {
@@ -708,6 +761,18 @@ impl Default for Settings {
             audio_enabled: true,
             shader: None,
             theme: theme::ThemeMode::default(),
+            volume: 100,
+            audio_delay: 1,
+            mute_background: true,
+            vsync: true,
+            rewind_seconds: 10,
+            ui_size: 100,
+            ports: [InputDevice::Standard; 2],
+            bindings: bindings::Bindings::default(),
+            compiler: None,
+            opt_level: OptLevel::default(),
+            jobs: 0,
+            dat: None,
         }
     }
 }
@@ -749,6 +814,33 @@ impl Settings {
                 "theme" => {
                     s.theme = theme::ThemeMode::from_config(v).unwrap_or_default();
                 }
+                "volume" => s.volume = v.parse().map_or(s.volume, |n: u8| n.min(100)),
+                "audio_delay" => s.audio_delay = v.parse().map_or(1, |n: u8| n.min(2)),
+                "mute_background" => s.mute_background = is_yes(v),
+                "vsync" => s.vsync = is_yes(v),
+                "rewind_seconds" => {
+                    if let Some(n) = v.parse().ok().filter(|n| REWIND_CHOICES.contains(n)) {
+                        s.rewind_seconds = n;
+                    }
+                }
+                "ui_size" => {
+                    if let Some(n) = v.parse().ok().filter(|n| UI_SIZES.contains(n)) {
+                        s.ui_size = n;
+                    }
+                }
+                "port1" | "port2" => {
+                    if let Some((device, ..)) = PORT_DEVICES.iter().find(|(_, id, _)| *id == v) {
+                        s.ports[usize::from(k.trim() == "port2")] = *device;
+                    }
+                }
+                "compiler" => s.compiler = Some(v.to_string()).filter(|v| !v.is_empty()),
+                "opt_level" => {
+                    if let Some((level, ..)) = OPT_LEVELS.iter().find(|(_, id, _)| *id == v) {
+                        s.opt_level = *level;
+                    }
+                }
+                "jobs" => s.jobs = v.parse().unwrap_or(0),
+                "dat" => s.dat = Some(PathBuf::from(v)).filter(|p| !p.as_os_str().is_empty()),
                 "shader" => {
                     let v = v.trim();
                     s.shader = if v.is_empty() {
@@ -757,7 +849,7 @@ impl Settings {
                         Some(v.to_string())
                     };
                 }
-                _ => {}
+                other => s.bindings.parse_line(other, v),
             }
         }
         s
@@ -781,6 +873,31 @@ impl Settings {
                 out.push_str(&format!("shader={shader}\n"));
             }
         }
+        let port = |device| {
+            let found = PORT_DEVICES.iter().find(|(d, ..)| *d == device);
+            found.map_or("manette", |(_, id, _)| id)
+        };
+        let opt_level = OPT_LEVELS.iter().find(|(l, ..)| *l == self.opt_level);
+        out.push_str(&format!(
+            "volume={}\naudio_delay={}\nmute_background={}\nvsync={}\nrewind_seconds={}\nui_size={}\nport1={}\nport2={}\nopt_level={}\njobs={}\n",
+            self.volume,
+            self.audio_delay,
+            u8::from(self.mute_background),
+            u8::from(self.vsync),
+            self.rewind_seconds,
+            self.ui_size,
+            port(self.ports[0]),
+            port(self.ports[1]),
+            opt_level.map_or("equilibree", |(_, id, _)| id),
+            self.jobs,
+        ));
+        if let Some(compiler) = &self.compiler {
+            out.push_str(&format!("compiler={compiler}\n"));
+        }
+        if let Some(dat) = &self.dat {
+            out.push_str(&format!("dat={}\n", dat.display()));
+        }
+        out.push_str(&self.bindings.to_text());
         out
     }
 
@@ -938,12 +1055,34 @@ fn discover_shader_presets() -> Vec<ShaderPresetEntry> {
     scan_shader_presets_in(&parent.join("shaders"))
 }
 
-/// Dossier choisi dans la fenêtre du système, en attente de lecture.
-static CHOSEN_FOLDER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// Ce qu'on demande à l'utilisateur de choisir dans la fenêtre du système.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pick {
+    GameFolder,
+    Dat,
+    Compiler,
+    Firmware(Coprocessor),
+}
+
+impl Pick {
+    const ALL: [Self; 7] = [
+        Self::GameFolder,
+        Self::Dat,
+        Self::Compiler,
+        Self::Firmware(Coprocessor::Dsp1),
+        Self::Firmware(Coprocessor::Dsp2),
+        Self::Firmware(Coprocessor::Dsp3),
+        Self::Firmware(Coprocessor::Dsp4),
+    ];
+}
+
+/// Dernier choix fait dans la fenêtre du système, en attente de lecture :
+/// indice dans [`Pick::ALL`] et chemin.
+static CHOSEN: std::sync::Mutex<Option<(usize, PathBuf)>> = std::sync::Mutex::new(None);
 
 /// Appelée par SDL, parfois depuis un autre fil ; liste nulle en cas d'erreur
-/// et vide en cas d'annulation.
-unsafe extern "C" fn folder_chosen(_: *mut c_void, files: *const *const c_char, _: c_int) {
+/// et vide en cas d'annulation. `pick` est un indice, pas une adresse.
+unsafe extern "C" fn path_chosen(pick: *mut c_void, files: *const *const c_char, _: c_int) {
     if files.is_null() {
         return;
     }
@@ -954,13 +1093,33 @@ unsafe extern "C" fn folder_chosen(_: *mut c_void, files: *const *const c_char, 
     let path = unsafe { CStr::from_ptr(first) }
         .to_string_lossy()
         .into_owned();
-    if let Ok(mut slot) = CHOSEN_FOLDER.lock() {
-        *slot = Some(PathBuf::from(path));
+    if let Ok(mut slot) = CHOSEN.lock() {
+        *slot = Some((pick as usize, PathBuf::from(path)));
     }
 }
 
-fn take_chosen_folder() -> Option<PathBuf> {
-    CHOSEN_FOLDER.lock().ok()?.take()
+fn take_chosen() -> Option<(Pick, PathBuf)> {
+    let (pick, path) = CHOSEN.lock().ok()?.take()?;
+    Some((*Pick::ALL.get(pick)?, path))
+}
+
+/// Adresse `file://` d'un dossier, pour l'ouvrir dans le gestionnaire de
+/// fichiers.
+fn file_url(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let mut url = String::from(if text.starts_with('/') {
+        "file://"
+    } else {
+        "file:///"
+    });
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"/:-_.~".contains(&b) {
+            url.push(b as char);
+        } else {
+            url.push_str(&format!("%{b:02X}"));
+        }
+    }
+    url
 }
 
 /// Fenêtre SDL3 + texture de rendu + entrées clavier/manette.
@@ -1090,7 +1249,7 @@ impl Frontend {
                         match gl::GlBackend::new(&sdl) {
                             Ok(backend) => {
                                 unsafe {
-                                    let _ = set_swap(1);
+                                    let _ = set_swap(c_int::from(settings.vsync));
                                 }
                                 eprintln!(
                                     "sfcrecomp: backend graphique OpenGL actif ({})",
@@ -1144,7 +1303,7 @@ impl Frontend {
                 return Err(format!("SDL_CreateRenderer a échoué : {e}"));
             }
             unsafe {
-                let _ = (sdl.set_render_vsync)(renderer, 1);
+                let _ = (sdl.set_render_vsync)(renderer, c_int::from(settings.vsync));
                 if settings.fullscreen {
                     let _ = (sdl.set_window_fullscreen)(window, SDL_WINDOW_FULLSCREEN);
                 }
@@ -1194,6 +1353,7 @@ impl Frontend {
                 w: w as f32,
                 h: h as f32,
             },
+            port_devices: settings.ports,
             settings,
             menu_open: false,
             menu_selected: 0,
@@ -1213,7 +1373,6 @@ impl Frontend {
             gamepad_ids: [0; 8],
             gamepad_names: std::array::from_fn(|_| String::new()),
             next_gamepad_scan: Instant::now(),
-            port_devices: [InputDevice::Standard; 2],
             input_debug,
             debug_last_input: 0,
             debug_last_scancodes: [0; 8],
@@ -1351,22 +1510,34 @@ impl Frontend {
             .map(|d| d.join(format!("slot{}.state", slot + 1)))
     }
 
-    /// Ouvre le choix de dossier du système ; la réponse arrive plus tard dans
-    /// [`take_chosen_folder`].
-    fn ask_folder(&self) -> bool {
-        let Some(show) = self.sdl.show_open_folder_dialog else {
-            return false;
-        };
-        unsafe {
-            show(
-                folder_chosen,
-                std::ptr::null_mut(),
-                self.window,
-                std::ptr::null(),
-                false,
-            );
+    /// Ouvre le choix de dossier ou de fichier du système ; la réponse arrive
+    /// plus tard dans [`take_chosen`]. Renvoie `false` si SDL ne le permet pas.
+    fn ask_path(&self, pick: Pick) -> bool {
+        let index = Pick::ALL.iter().position(|p| *p == pick).unwrap_or(0);
+        let tag = index as *mut c_void;
+        let null = std::ptr::null();
+        if pick == Pick::GameFolder {
+            let Some(show) = self.sdl.show_open_folder_dialog else {
+                return false;
+            };
+            unsafe { show(path_chosen, tag, self.window, null, false) };
+        } else {
+            let Some(show) = self.sdl.show_open_file_dialog else {
+                return false;
+            };
+            unsafe { show(path_chosen, tag, self.window, null.cast(), 0, null, false) };
         }
         true
+    }
+
+    /// Ouvre un dossier dans le gestionnaire de fichiers du système.
+    fn open_folder(&self, path: &Path) -> bool {
+        let Ok(url) = CString::new(file_url(path)) else {
+            return false;
+        };
+        self.sdl
+            .open_url
+            .is_some_and(|open| unsafe { open(url.as_ptr()) })
     }
 
     fn show_game_toast(&mut self, msg: impl Into<String>) {
@@ -1396,59 +1567,6 @@ impl Frontend {
         self.settings.save();
     }
 
-    fn adjust_setting(&mut self, dir: i32) {
-        match self.menu_selected {
-            0 => {
-                let n = RES_PRESETS.len() as i32;
-                self.settings.internal_res =
-                    ((self.settings.internal_res as i32 + dir).rem_euclid(n)) as usize;
-            }
-            1 => {
-                self.settings.filter = if dir >= 0 {
-                    self.settings.filter.next()
-                } else {
-                    self.settings.filter.prev()
-                };
-            }
-            2 => {
-                self.settings.aspect = if dir >= 0 {
-                    self.settings.aspect.next()
-                } else {
-                    self.settings.aspect.prev()
-                };
-            }
-            3 => {
-                let n = RES_PRESETS.len() as i32;
-                self.settings.window_preset =
-                    ((self.settings.window_preset as i32 + dir).rem_euclid(n)) as usize;
-                if !self.settings.fullscreen {
-                    self.apply_window_size();
-                }
-            }
-            4 => {
-                self.settings.fullscreen = !self.settings.fullscreen;
-                self.settings.save();
-                unsafe {
-                    let flag = if self.settings.fullscreen {
-                        SDL_WINDOW_FULLSCREEN
-                    } else {
-                        0
-                    };
-                    let _ = (self.sdl.set_window_fullscreen)(self.window, flag);
-                }
-                if !self.settings.fullscreen {
-                    self.apply_window_size();
-                }
-                return;
-            }
-            5 => {
-                self.settings.show_ips = !self.settings.show_ips;
-            }
-            _ => {}
-        }
-        self.settings.save();
-    }
-
     fn handle_hotkeys(&mut self) {
         const H_F1: u32 = 1 << 0;
         const H_F11: u32 = 1 << 1;
@@ -1468,12 +1586,14 @@ impl Frontend {
         const H_2: u32 = 1 << 15;
         const H_3: u32 = 1 << 16;
         const H_4: u32 = 1 << 17;
+        let bindings = self.settings.bindings.clone();
+        let shortcut = |s| bindings.shortcut(s);
         let mut cur = 0u32;
         for (sc, bit) in [
-            (SC_F1, H_F1),
-            (SC_F11, H_F11),
-            (SC_F2, H_F2),
-            (SC_F3, H_F3),
+            (shortcut(Shortcut::Menu), H_F1),
+            (shortcut(Shortcut::Fullscreen), H_F11),
+            (shortcut(Shortcut::Fps), H_F2),
+            (shortcut(Shortcut::Filter), H_F3),
             (SC_ESCAPE, H_ESC),
             (SC_UP, H_UP),
             (SC_DOWN, H_DOWN),
@@ -1481,7 +1601,7 @@ impl Frontend {
             (SC_RIGHT, H_RIGHT),
             (SC_RETURN, H_ENTER),
             (SC_TAB, H_TAB),
-            (SC_F6, H_F6),
+            (shortcut(Shortcut::Debug), H_F6),
             (SC_PAGEUP, H_PGUP),
             (SC_PAGEDOWN, H_PGDN),
             (SC_1, H_1),
@@ -1843,6 +1963,26 @@ impl Frontend {
         self.audio_stream = stream;
     }
 
+    /// Vrai si la fenêtre a le focus, ou si SDL ne sait pas le dire.
+    fn window_focused(&self) -> bool {
+        const SDL_WINDOW_INPUT_FOCUS: u64 = 0x200;
+        self.sdl.get_window_flags.is_none_or(|flags| {
+            let flags = unsafe { flags(self.window) };
+            flags & SDL_WINDOW_INPUT_FOCUS != 0
+        })
+    }
+
+    fn apply_vsync(&self) {
+        let on = c_int::from(self.settings.vsync);
+        unsafe {
+            if self.gl_backend.is_none() {
+                let _ = (self.sdl.set_render_vsync)(self.renderer, on);
+            } else if let Some(set) = self.sdl.gl_set_swap_interval {
+                let _ = set(on);
+            }
+        }
+    }
+
     fn pump_audio(&mut self, snes: &mut Snes) {
         // Toujours vider le buffer du cœur, même sans périphérique audio.
         self.audio_buf.clear();
@@ -1860,17 +2000,20 @@ impl Frontend {
         ) else {
             return;
         };
+        let muted = self.settings.mute_background && !self.window_focused();
+        let volume = if muted { 0 } else { self.settings.volume };
+        apply_volume(&mut self.audio_buf, volume);
         self.audio_pending.extend(self.audio_buf.iter().copied());
-        // File d'attente de sortie (~64 ms de latence cible), sans perte :
+        // File d'attente de sortie (32, 64 ou 128 ms selon le réglage), sans perte :
         // on alimente le flux SDL par morceaux et on garde le surplus en
         // attente. Le ratio de fréquence SDL est ajusté doucement pour
         // résorber les dérives d'horloge A/V.
-        const TARGET_BYTES: usize = 8_192;
+        let target_bytes: usize = 4_096 << self.settings.audio_delay.min(2);
         const MAX_PENDING_I16: usize = 32_040 * 4; // 2 s de stéréo i16
         let stream = self.audio_stream;
         let mut queued = unsafe { queued_fn(stream) }.max(0) as usize;
-        if queued < TARGET_BYTES && !self.audio_pending.is_empty() {
-            let mut n = ((TARGET_BYTES - queued) / 2).min(self.audio_pending.len());
+        if queued < target_bytes && !self.audio_pending.is_empty() {
+            let mut n = ((target_bytes - queued) / 2).min(self.audio_pending.len());
             n &= !1; // multiple de 2 échantillons i16 = trames stéréo entières
             if n > 0 {
                 let slice = self.audio_pending.make_contiguous();
@@ -1885,7 +2028,7 @@ impl Frontend {
         }
         let pending_bytes = self.audio_pending.len() * 2;
         if let Some(set_ratio) = self.sdl.set_audio_stream_frequency_ratio {
-            let ratio = ((queued + pending_bytes) as f32 / TARGET_BYTES as f32).clamp(0.985, 1.015);
+            let ratio = ((queued + pending_bytes) as f32 / target_bytes as f32).clamp(0.985, 1.015);
             unsafe {
                 let _ = set_ratio(stream, ratio);
             }
@@ -1940,50 +2083,68 @@ impl Frontend {
                 self.debug_last_scancodes = mask;
             }
         }
-        // Format joypad SNES : B,Y,Select,Start,Up,Down,Left,Right,A,X,L,R.
-        // Les libellés Z/A diffèrent entre AZERTY et QWERTY : on accepte les
-        // deux positions physiques pour Z (scancodes W et Z) et A (Q et A).
-        let mut j = 0u16;
-        if down(SC_W) || down(SC_Z) {
-            j |= 1 << 0; // B : touche Z (AZERTY physique W, QWERTY physique Z)
-        }
-        if down(SC_Q) || down(SC_A) {
-            j |= 1 << 1; // Y : touche A (AZERTY physique Q, QWERTY physique A)
-        }
-        if down(SC_BACKSPACE) {
-            j |= 1 << 2; // Select
-        }
-        if down(SC_RETURN) {
-            j |= 1 << 3; // Start
-        }
-        if down(SC_UP) {
-            j |= 1 << 4;
-        }
-        if down(SC_DOWN) {
-            j |= 1 << 5;
-        }
-        if down(SC_LEFT) {
-            j |= 1 << 6;
-        }
-        if down(SC_RIGHT) {
-            j |= 1 << 7;
-        }
-        if down(SC_X) {
-            j |= 1 << 8; // A : touche X
-        }
-        if down(SC_S) {
-            j |= 1 << 9; // X : touche S
-        }
-        if down(SC_C) {
-            j |= 1 << 10; // L : touche C
-        }
-        if down(SC_SPACE) {
-            j |= 1 << 11; // R : Espace
-        }
-        j
+        self.settings.bindings.key_mask(down)
     }
 
-    fn poll_gamepads(&mut self) -> [u16; 8] {
+    fn pad_button(&self, gp: *mut c_void) -> impl Fn(c_int) -> bool + '_ {
+        move |b| unsafe { (self.sdl.get_gamepad_button)(gp, b) != 0 }
+    }
+
+    fn pad_axis(&self, gp: *mut c_void) -> impl Fn(c_int) -> i16 + '_ {
+        move |a| unsafe { (self.sdl.get_gamepad_axis)(gp, a) }
+    }
+
+    /// Touches du clavier appuyées, sous forme de positions physiques.
+    fn pressed_keys(&self) -> Vec<u16> {
+        let mut n: c_int = 0;
+        let ptr = unsafe { (self.sdl.get_keyboard_state)(&mut n) };
+        if ptr.is_null() || n <= 0 {
+            return Vec::new();
+        }
+        let keys = unsafe { std::slice::from_raw_parts(ptr, n as usize) };
+        (0..keys.len() as u16)
+            .filter(|&i| keys[i as usize] != 0)
+            .collect()
+    }
+
+    /// Boutons appuyés sur n'importe quelle manette.
+    fn pressed_pad_codes(&self) -> Vec<u16> {
+        let pads = self.gamepads.iter().filter(|p| !p.is_null());
+        pads.flat_map(|&gp| bindings::pressed_pad_codes(self.pad_button(gp), self.pad_axis(gp)))
+            .collect()
+    }
+
+    /// Nom d'une touche selon la disposition du clavier.
+    fn key_name(&self, code: u16) -> String {
+        if code == bindings::NONE {
+            return "Non défini".to_string();
+        }
+        if let Some(name) = bindings::key_label(code) {
+            return name;
+        }
+        let name = self.sdl.key_from_scancode.zip(self.sdl.key_name);
+        let name = name.map_or(String::new(), |(key, name)| unsafe {
+            let text = name(key(c_int::from(code), 0, false));
+            if text.is_null() {
+                String::new()
+            } else {
+                CStr::from_ptr(text).to_string_lossy().into_owned()
+            }
+        });
+        if name.is_empty() {
+            format!("Touche {code}")
+        } else {
+            name
+        }
+    }
+
+    fn shortcut_name(&self, shortcut: Shortcut) -> String {
+        let code = self.settings.bindings.shortcut(shortcut);
+        self.key_name(u16::try_from(code).unwrap_or(bindings::NONE))
+    }
+
+    /// État des manettes, lu avec l'affectation `map`.
+    fn poll_gamepads(&mut self, map: &bindings::PadMap) -> [u16; 8] {
         if Instant::now() >= self.next_gamepad_scan {
             self.try_open_gamepads();
         }
@@ -2001,7 +2162,7 @@ impl Frontend {
                 self.gamepad_names[slot].clear();
                 continue;
             }
-            out[slot] = read_gamepad_mask(&self.sdl, gp);
+            out[slot] = bindings::pad_mask(map, self.pad_button(gp), self.pad_axis(gp));
         }
         out
     }
@@ -2589,15 +2750,15 @@ impl Frontend {
         let mut paused = false;
         self.paused = false;
         let mut prev_state_keys = 0u16;
-        let mut rewind_buf: VecDeque<(u64, Vec<u8>)> = VecDeque::new();
+        let mut rewind_buf = rewind::RewindBuffer::default();
         let rewind_slots = std::env::var("SFCRECOMP_REWIND_SLOTS")
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(16);
+            .unwrap_or(usize::from(self.settings.rewind_seconds) * 60 / REWIND_INTERVAL as usize);
         let rewind_interval = std::env::var("SFCRECOMP_REWIND_INTERVAL")
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(6)
+            .unwrap_or(REWIND_INTERVAL)
             .max(1);
         let mut last_snap_frame = u64::MAX;
         let mut last_rewind: Option<Instant> = None;
@@ -2634,21 +2795,23 @@ impl Frontend {
             const SB_D1: u16 = 1 << 5;
             const SB_F10: u16 = 1 << 10;
             const SB_F12: u16 = 1 << 11;
+            let bindings = self.settings.bindings.clone();
+            let shortcut = |s| bindings.shortcut(s);
             let mut state_mask = 0u16;
             if !self.menu_open && self.debug_view.is_none() {
                 for (sc, bit) in [
-                    (SC_F4, SB_F4),
-                    (SC_F5, SB_F5),
-                    (SC_F7, SB_F7),
-                    (SC_F8, SB_F8),
-                    (SC_F9, SB_F9),
+                    (shortcut(Shortcut::Rewind), SB_F4),
+                    (shortcut(Shortcut::SaveState), SB_F5),
+                    (shortcut(Shortcut::NextFrame), SB_F7),
+                    (shortcut(Shortcut::Pause), SB_F8),
+                    (shortcut(Shortcut::LoadState), SB_F9),
                     (SC_1, SB_D1),
                     (SC_2, SB_D1 << 1),
                     (SC_3, SB_D1 << 2),
                     (SC_4, SB_D1 << 3),
                     (SC_5, SB_D1 << 4),
-                    (SC_F10, SB_F10),
-                    (SC_F12, SB_F12),
+                    (shortcut(Shortcut::Record), SB_F10),
+                    (shortcut(Shortcut::Replay), SB_F12),
                 ] {
                     if self.key_down(sc) {
                         state_mask |= bit;
@@ -2824,7 +2987,11 @@ impl Frontend {
                 paused = !paused;
                 self.paused = paused;
                 if paused {
-                    self.show_game_toast("Pause — F7 : frame suivante, F8 : reprendre");
+                    let next = self.shortcut_name(Shortcut::NextFrame);
+                    let resume = self.shortcut_name(Shortcut::Pause);
+                    self.show_game_toast(format!(
+                        "Pause — {next} : image suivante, {resume} : reprendre"
+                    ));
                 } else {
                     self.show_game_toast("Reprise");
                     next_frame = Instant::now() + frame_period;
@@ -2837,7 +3004,7 @@ impl Frontend {
                     .unwrap_or(true);
                 if repeat {
                     last_rewind = Some(Instant::now());
-                    if let Some((frame, snap)) = rewind_buf.pop_back() {
+                    if let Some((frame, snap)) = rewind_buf.pop() {
                         let ws_config = snes.bus.ppu.widescreen_config().clone();
                         match snes.load_state(&snap) {
                             Ok(()) => {
@@ -2888,7 +3055,8 @@ impl Frontend {
             let pads = if replay_playing {
                 [0u16; 8]
             } else {
-                self.poll_gamepads()
+                let map = self.settings.bindings.pads;
+                self.poll_gamepads(&map)
             };
             let mut mouse_rel: Option<(i16, i16, u32)> = None;
             let mut playback_finished: Option<usize> = None;
@@ -3018,10 +3186,7 @@ impl Frontend {
                 && snes.frames() != last_snap_frame
             {
                 if let Ok(snap) = snes.save_state() {
-                    if rewind_buf.len() >= rewind_slots {
-                        rewind_buf.pop_front();
-                    }
-                    rewind_buf.push_back((snes.frames(), snap));
+                    rewind_buf.push(snes.frames(), snap, rewind_slots);
                     last_snap_frame = snes.frames();
                 }
             }
@@ -3067,51 +3232,6 @@ impl Frontend {
         }
         Ok(())
     }
-}
-
-fn read_gamepad_mask(sdl: &Sdl, gp: *mut c_void) -> u16 {
-    let pressed = |b: c_int| -> bool { unsafe { (sdl.get_gamepad_button)(gp, b) != 0 } };
-    let axis = |a: c_int| -> i16 { unsafe { (sdl.get_gamepad_axis)(gp, a) } };
-    // Disposition SNES (B bas, A droite, Y gauche, X haut) = positions
-    // DualShock 4 (Croix bas, Rond droite, Carré gauche, Triangle haut).
-    let mut j = 0u16;
-    if pressed(GP_BUTTON_SOUTH) {
-        j |= 1 << 0; // B
-    }
-    if pressed(GP_BUTTON_WEST) {
-        j |= 1 << 1; // Y
-    }
-    if pressed(GP_BUTTON_BACK) {
-        j |= 1 << 2; // Select (Share)
-    }
-    if pressed(GP_BUTTON_START) {
-        j |= 1 << 3; // Start (Options)
-    }
-    if pressed(GP_BUTTON_DPAD_UP) {
-        j |= 1 << 4;
-    }
-    if pressed(GP_BUTTON_DPAD_DOWN) {
-        j |= 1 << 5;
-    }
-    if pressed(GP_BUTTON_DPAD_LEFT) {
-        j |= 1 << 6;
-    }
-    if pressed(GP_BUTTON_DPAD_RIGHT) {
-        j |= 1 << 7;
-    }
-    if pressed(GP_BUTTON_EAST) {
-        j |= 1 << 8; // A
-    }
-    if pressed(GP_BUTTON_NORTH) {
-        j |= 1 << 9; // X
-    }
-    if pressed(GP_BUTTON_LEFT_SHOULDER) || axis(GP_AXIS_LEFT_TRIGGER) > 16000 {
-        j |= 1 << 10; // L (L1 ou L2)
-    }
-    if pressed(GP_BUTTON_RIGHT_SHOULDER) || axis(GP_AXIS_RIGHT_TRIGGER) > 16000 {
-        j |= 1 << 11; // R (R1 ou R2)
-    }
-    j
 }
 
 /// Réglages d'affichage issus du `.bso` de la session (clés `o`/`p`).
@@ -3351,22 +3471,70 @@ mod tests {
         content_rect_in_canvas, display_content_rect, display_source_rect, fit_aspect_in,
         normalize_joypad, pointer_to_framebuffer_rect, preset_dims, scan_shader_presets_in,
     };
-    use super::{PathBuf, folder_chosen, take_chosen_folder, theme};
+    use super::{
+        InputDevice, OptLevel, PathBuf, Pick, apply_volume, file_url, path_chosen, take_chosen,
+        theme,
+    };
     use std::ffi::{CString, c_char};
 
     #[test]
-    fn folder_dialog_answers_are_read_once() {
+    fn dialog_answers_are_read_once() {
         let path = CString::new("/jeux/été").unwrap();
         let files = [path.as_ptr(), std::ptr::null()];
         let empty = [std::ptr::null::<c_char>()];
+        let tag = Pick::ALL
+            .iter()
+            .position(|p| *p == Pick::Dat)
+            .map_or(std::ptr::null_mut(), |i| i as *mut _);
         unsafe {
-            folder_chosen(std::ptr::null_mut(), std::ptr::null(), 0);
-            folder_chosen(std::ptr::null_mut(), empty.as_ptr(), 0);
+            path_chosen(tag, std::ptr::null(), 0);
+            path_chosen(tag, empty.as_ptr(), 0);
         }
-        assert_eq!(take_chosen_folder(), None);
-        unsafe { folder_chosen(std::ptr::null_mut(), files.as_ptr(), 0) };
-        assert_eq!(take_chosen_folder(), Some(PathBuf::from("/jeux/été")));
-        assert_eq!(take_chosen_folder(), None);
+        assert_eq!(take_chosen(), None);
+        unsafe { path_chosen(tag, files.as_ptr(), 0) };
+        assert_eq!(take_chosen(), Some((Pick::Dat, PathBuf::from("/jeux/été"))));
+        assert_eq!(take_chosen(), None);
+    }
+
+    #[test]
+    fn folder_addresses_are_escaped() {
+        let url = |p: &str| file_url(&PathBuf::from(p));
+        assert_eq!(url("/home/a/Mes jeux"), "file:///home/a/Mes%20jeux");
+        assert_eq!(url("/é#1"), "file:///%C3%A9%231");
+        assert_eq!(url("C:\\Jeux\\SNES"), "file:///C:/Jeux/SNES");
+    }
+
+    #[test]
+    fn volume_scales_samples() {
+        let mut samples = [1000, -1000, i16::MAX, i16::MIN];
+        apply_volume(&mut samples, 100);
+        assert_eq!(samples, [1000, -1000, i16::MAX, i16::MIN]);
+        apply_volume(&mut samples, 50);
+        assert_eq!(samples, [500, -500, 16383, -16384]);
+        apply_volume(&mut samples, 0);
+        assert_eq!(samples, [0; 4]);
+    }
+
+    #[test]
+    fn new_settings_roundtrip_and_reject_bad_values() {
+        let mut s = Settings {
+            volume: 35,
+            audio_delay: 2,
+            mute_background: false,
+            vsync: false,
+            rewind_seconds: 30,
+            ui_size: 130,
+            ports: [InputDevice::Mouse, InputDevice::SuperScope],
+            compiler: Some("/opt/mon gcc/bin/gcc".to_string()),
+            opt_level: OptLevel::Strong,
+            jobs: 6,
+            dat: Some(PathBuf::from("/bases/a=b.dat")),
+            ..Settings::default()
+        };
+        s.bindings.assign(super::bindings::Target::Key(0), 7);
+        assert_eq!(Settings::parse(&s.serialize()), s);
+        let bad = "volume=900\naudio_delay=x\nrewind_seconds=11\nui_size=3\nport1=?\nopt_level=?\njobs=-1\ndat=\ncompiler=\n";
+        assert_eq!(Settings::parse(bad), Settings::default());
     }
 
     #[test]

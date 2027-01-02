@@ -13,7 +13,8 @@ pub mod runtime;
 pub mod symbols;
 
 pub use compile::{
-    RecompileProgress, RecompileReport, recompile_cart, recompile_cart_with_overrides,
+    CompileOptions, CompilerInfo, OptLevel, RecompileProgress, RecompileReport, check_compiler,
+    detect_compilers, recompile_cart, recompile_cart_with_overrides,
     recompile_cart_with_overrides_and_progress, recompile_cart_with_profile,
     recompile_cart_with_profile_and_progress,
 };

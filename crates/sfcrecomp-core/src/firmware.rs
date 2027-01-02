@@ -77,6 +77,21 @@ pub fn find(dir: &Path, coprocessor: Coprocessor) -> Option<PathBuf> {
     })
 }
 
+/// Copie dans `dir` le firmware choisi par l'utilisateur pour `coprocessor`,
+/// après avoir vérifié sa taille. Un fichier déjà en place est remplacé.
+pub fn install(source: &Path, dir: &Path, coprocessor: Coprocessor) -> Result<PathBuf, String> {
+    let fail = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
+    let prefix = name_prefixes(coprocessor)
+        .first()
+        .ok_or_else(|| format!("{coprocessor} n'utilise aucun firmware"))?;
+    let bytes = fs::read(source).map_err(|e| fail(source, e))?;
+    NecFirmware::from_bytes(&bytes)?;
+    let target = find(dir, coprocessor).unwrap_or_else(|| dir.join(format!("{prefix}.rom")));
+    fs::create_dir_all(dir).map_err(|e| fail(dir, e))?;
+    fs::write(&target, bytes).map_err(|e| fail(&target, e))?;
+    Ok(target)
+}
+
 /// Attache à la cartouche le firmware trouvé dans `dir`, s'il y en a un.
 /// Renvoie son chemin ; un fichier trouvé mais invalide est une erreur.
 pub fn attach_from(cart: &mut Cartridge, dir: &Path) -> Result<Option<PathBuf>, String> {
@@ -150,6 +165,26 @@ mod tests {
         assert_eq!(name(Coprocessor::Dsp2), None);
         assert_eq!(name(Coprocessor::Dsp4).as_deref(), Some("DSP4 (World).bin"));
         assert_eq!(name(Coprocessor::None), None);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn install_checks_the_size_and_replaces_the_file_in_use() {
+        let dir = std::env::temp_dir().join(format!("sfcrecomp_fw_install_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (good, bad) = (dir.join("choisi.dat"), dir.join("court.dat"));
+        fs::write(&good, [1u8; crate::necdsp::FIRMWARE_SIZE]).unwrap();
+        fs::write(&bad, [1u8; 100]).unwrap();
+        let target = dir.join("firmware");
+        assert!(install(&bad, &target, Coprocessor::Dsp2).is_err());
+        assert!(!target.exists());
+        assert!(install(&good, &target, Coprocessor::Sa1).is_err());
+        let path = install(&good, &target, Coprocessor::Dsp2).unwrap();
+        assert_eq!(path, target.join("dsp2.rom"));
+        assert_eq!(find(&target, Coprocessor::Dsp2), Some(path.clone()));
+        fs::rename(&path, target.join("DSP2 (World).bin")).unwrap();
+        let path = install(&good, &target, Coprocessor::Dsp2).unwrap();
+        assert_eq!(path, target.join("DSP2 (World).bin"));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

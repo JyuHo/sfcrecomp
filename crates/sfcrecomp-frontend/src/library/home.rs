@@ -5,29 +5,29 @@ use super::*;
 use crate::text::wrap_text;
 use crate::theme::{Rgb, Theme, Tone};
 
-const TITLE: TextStyle = TextStyle::new(28.0, Face::Title);
-const SUBTITLE: TextStyle = TextStyle::new(22.0, Face::Title);
-const BODY: TextStyle = TextStyle::new(17.0, Face::Regular);
-const STRONG: TextStyle = TextStyle::new(17.0, Face::SemiBold);
-const SMALL: TextStyle = TextStyle::new(15.0, Face::Regular);
-const SMALL_STRONG: TextStyle = TextStyle::new(14.5, Face::SemiBold);
+pub(super) const TITLE: TextStyle = TextStyle::new(28.0, Face::Title);
+pub(super) const SUBTITLE: TextStyle = TextStyle::new(22.0, Face::Title);
+pub(super) const BODY: TextStyle = TextStyle::new(17.0, Face::Regular);
+pub(super) const STRONG: TextStyle = TextStyle::new(17.0, Face::SemiBold);
+pub(super) const SMALL: TextStyle = TextStyle::new(15.0, Face::Regular);
+pub(super) const SMALL_STRONG: TextStyle = TextStyle::new(14.5, Face::SemiBold);
 
-const HEADER_H: f32 = 70.0;
+pub(super) const HEADER_H: f32 = 70.0;
 const FOOTER_H: f32 = 52.0;
 
 /// Zone logique (x, y, largeur, hauteur).
-type Area = (f32, f32, f32, f32);
+pub(super) type Area = (f32, f32, f32, f32);
 
-fn hit(a: Area, idx: usize) -> Hit {
+pub(super) fn hit(a: Area, idx: usize) -> Hit {
     Hit::new(a.0, a.1, a.2, a.3, idx)
 }
 
-fn hovered(state: &LibraryState, a: Area) -> bool {
+pub(super) fn hovered(state: &LibraryState, a: Area) -> bool {
     state.hover.is_some_and(|(x, y)| hit(a, 0).contains(x, y))
 }
 
 /// Ordonnée du sommet des capitales pour centrer un texte dans une zone.
-fn middle(a: Area, style: TextStyle) -> f32 {
+pub(super) fn middle(a: Area, style: TextStyle) -> f32 {
     a.1 + (a.3 - style.cap()) * 0.5
 }
 
@@ -233,7 +233,7 @@ fn draw_tag(ui: &Ui, right: f32, y: f32, text: &str, tone: Tone) {
 }
 
 /// Bouton : plein (action principale) ou discret.
-fn draw_button(ui: &Ui, t: &Theme, a: Area, label: &str, primary: bool, hover: bool) {
+pub(super) fn draw_button(ui: &Ui, t: &Theme, a: Area, label: &str, primary: bool, hover: bool) {
     let radii = [10.0; 4];
     if primary {
         let fill = if hover {
@@ -260,7 +260,7 @@ fn draw_button(ui: &Ui, t: &Theme, a: Area, label: &str, primary: bool, hover: b
 impl Frontend {
     pub(super) fn draw_library(&self, state: &mut LibraryState) {
         let (ww, wh) = self.ui_window_pixels();
-        let k = ui_scale(wh);
+        let k = ui_scale(wh) * f32::from(self.settings.ui_size) / 100.0;
         let (lw, lh) = (ww as f32 / k, wh as f32 / k);
         state.ui_k = k;
         let ui = Ui::new(self, k);
@@ -285,7 +285,7 @@ impl Frontend {
             let side = if lw >= 760.0 { 236.0 } else { 0.0 };
             let detail = if lw >= 1040.0 { 356.0 } else { 0.0 };
             if side > 0.0 {
-                self.draw_sidebar(&ui, t, state, side);
+                self.draw_sidebar(&ui, t, state, side, foot);
             }
             let x = side + 20.0;
             self.draw_grid(&ui, t, state, (x, HEADER_H, lw - detail - x - 20.0, foot));
@@ -304,6 +304,14 @@ impl Frontend {
         if !state.status.is_empty() && !modal {
             self.draw_toast(&ui, t, state, lw, foot);
         }
+        // Ces fenêtres gardent la taille normale : agrandies, elles sortiraient
+        // de l'écran. Les clics suivent leur échelle.
+        let ui = if modal {
+            state.ui_k = ui_scale(wh);
+            Ui::new(self, state.ui_k)
+        } else {
+            ui
+        };
         if state.pipeline_open {
             self.draw_pipeline_modal(&ui, state);
         }
@@ -369,10 +377,12 @@ impl Frontend {
         }
     }
 
-    fn draw_sidebar(&self, ui: &Ui, t: &Theme, state: &mut LibraryState, w: f32) {
+    fn draw_sidebar(&self, ui: &Ui, t: &Theme, state: &mut LibraryState, w: f32, bottom: f32) {
         let mut y = HEADER_H + 20.0;
+        // Les filtres se resserrent quand la fenêtre est basse.
+        let pitch = ((bottom - y - 66.0) / FILTERS.len() as f32).clamp(30.0, 48.0);
         for (i, (filter, label)) in FILTERS.iter().enumerate() {
-            let a = (16.0, y, w - 20.0, 44.0);
+            let a = (16.0, y, w - 20.0, pitch - 4.0);
             let selected = state.filter == i;
             if selected || hovered(state, a) {
                 let fill = if selected { t.raised } else { t.panel };
@@ -387,7 +397,7 @@ impl Frontend {
             let count = format_count(state.count(*filter));
             ui.text_right(a.0 + a.2 - 14.0, middle(a, style), &count, style, color);
             state.hit_sidebar.push(hit(a, i));
-            y += 48.0;
+            y += pitch;
         }
         let a = (16.0, y + 10.0, w - 20.0, 46.0);
         draw_button(ui, t, a, "Ajouter un dossier", false, hovered(state, a));
@@ -424,7 +434,14 @@ impl Frontend {
         );
         state.hit_sort = Some(hit(sort, 0));
 
-        let search_w = (w * 0.36).clamp(180.0, 320.0);
+        // Faute de place, la recherche remplace le titre, déjà donné par le
+        // filtre choisi à gauche.
+        let title = FILTERS[state.filter].1;
+        let mut search_w = (w * 0.36).clamp(180.0, 320.0);
+        let titled = sort.0 - 12.0 - search_w - x >= text_width(title, TITLE) + 16.0;
+        if !titled {
+            search_w = sort.0 - 12.0 - x;
+        }
         let search = (sort.0 - 12.0 - search_w, bar.1, search_w, bar.3);
         let edge = if state.search_focused {
             t.accent
@@ -455,9 +472,9 @@ impl Frontend {
         }
         state.hit_search = Some(hit(search, 0));
 
-        let title = FILTERS[state.filter].1;
-        let title = fit_text(title, TITLE, search.0 - x - 16.0);
-        ui.text(x, middle(bar, TITLE), &title, TITLE, t.text);
+        if titled {
+            ui.text(x, middle(bar, TITLE), title, TITLE, t.text);
+        }
 
         // Grille virtualisée.
         let (gap_x, gap_y) = (12.0, 12.0);
@@ -586,15 +603,18 @@ impl Frontend {
         let flags = state.flags[idx];
 
         // La jaquette se réduit quand la fenêtre est basse.
-        let cover_h = (iw * 9.0 / 16.0).min((h - 516.0).max(96.0));
+        // puis laisse place au titre seul.
         let title = clean_title(&detail.title);
-        draw_cover(
-            ui,
-            (ix, y + 20.0, iw, cover_h),
-            detail.seed,
-            title,
-            TextStyle::new(23.0, Face::Title),
-        );
+        let cover_h = if h >= 560.0 {
+            let cover_h = (iw * 9.0 / 16.0).min((h - 516.0).max(96.0));
+            let style = TextStyle::new(23.0, Face::Title);
+            draw_cover(ui, (ix, y + 20.0, iw, cover_h), detail.seed, title, style);
+            cover_h
+        } else {
+            let title = fit_text(title, SUBTITLE, iw);
+            ui.text(ix, y + 22.0, &title, SUBTITLE, t.text);
+            18.0
+        };
         let mut cy = y + 20.0 + cover_h + 18.0;
         let meta = format!(
             "{}   {}   {}{}",
@@ -725,7 +745,12 @@ impl Frontend {
                 ("L R", "Changer de filtre"),
                 ("B", "Quitter"),
             ],
-            (true, true) => &[("←→", "Modifier"), ("B", "Retour")],
+            (true, true) => &[
+                ("L R", "Changer de catégorie"),
+                ("←→", "Modifier"),
+                ("A", "Valider"),
+                ("B", "Retour"),
+            ],
             (false, false) => &[
                 ("Entrée", "Jouer"),
                 ("R", "Recompiler"),
@@ -737,7 +762,13 @@ impl Frontend {
                 ("S", "Réglages"),
                 ("Échap", "Quitter"),
             ],
-            (false, true) => &[("↑↓", "Choisir"), ("←→", "Modifier"), ("Échap", "Retour")],
+            (false, true) => &[
+                ("Tab", "Catégorie"),
+                ("↑↓", "Choisir"),
+                ("←→", "Modifier"),
+                ("Entrée", "Valider"),
+                ("Échap", "Retour"),
+            ],
         };
         let mut x = 24.0;
         for (key, label) in hints {
@@ -789,63 +820,6 @@ impl Frontend {
         };
         ui.rounded(a.0, a.1, a.2, a.3, [12.0; 4], bg);
         ui.text(a.0 + 20.0, middle(a, BODY), &text, BODY, fg);
-    }
-
-    fn draw_settings_page(&self, ui: &Ui, t: &Theme, state: &mut LibraryState, lw: f32, foot: f32) {
-        let (_, _, resolution) = super::super::RES_PRESETS[self.settings.internal_res];
-        let (ww, wh) = super::super::preset_dims(self.settings.window_preset);
-        let yes = |v: bool| if v { "Oui" } else { "Non" }.to_string();
-        let shader = self
-            .overlay_shader_choices()
-            .into_iter()
-            .find(|(_, p)| p.as_ref().map(|(path, _)| path) == self.shader_preset.as_ref())
-            .map_or("Aucun".to_string(), |(label, _)| label);
-        let rows = [
-            ("Résolution de rendu", resolution.to_string()),
-            ("Filtre", self.settings.filter.label().to_string()),
-            ("Format d’écran", self.settings.aspect.label().to_string()),
-            ("Taille de la fenêtre", format!("{ww} × {wh}")),
-            ("Plein écran", yes(self.settings.fullscreen)),
-            (
-                "Afficher les images par seconde",
-                yes(self.settings.show_ips),
-            ),
-            ("Shader", shader),
-            (
-                "Thème",
-                match self.settings.theme {
-                    crate::theme::ThemeMode::Dark => "Sombre",
-                    crate::theme::ThemeMode::Light => "Clair",
-                }
-                .to_string(),
-            ),
-        ];
-        let w = (lw - 48.0).min(900.0);
-        let x = (lw - w) * 0.5;
-        let mut y = HEADER_H + 28.0;
-        ui.text(x, y, "Réglages", TITLE, t.text);
-        y += 44.0;
-        let row_h = ((foot - y - 16.0) / rows.len() as f32).clamp(40.0, 64.0);
-        state.hit_settings_rows.clear();
-        for (i, (label, value)) in rows.iter().enumerate() {
-            let a = (x, y, w, row_h);
-            let selected = state.settings_selected == i;
-            if selected {
-                ui.rounded(a.0, a.1, a.2, a.3, [12.0; 4], t.raised);
-                ui.rounded(a.0, a.1 + 10.0, 4.0, a.3 - 20.0, [2.0; 4], t.accent);
-            } else {
-                ui.fill(a.0, a.1 + a.3 - 1.0, a.2, 1.0, t.raised);
-            }
-            ui.text(a.0 + 20.0, middle(a, STRONG), label, STRONG, t.text);
-            let cy = a.1 + a.3 * 0.5;
-            let right = a.0 + a.2 - 24.0;
-            icon_chevron_right(ui, right, cy, t.muted);
-            let vw = text_width(&display_text(value), BODY);
-            ui.text_right(right - 18.0, middle(a, BODY), value, BODY, t.text);
-            icon_chevron_left(ui, right - 36.0 - vw, cy, t.muted);
-            state.hit_settings_rows.push(hit(a, i));
-            y += row_h;
-        }
     }
 }
 

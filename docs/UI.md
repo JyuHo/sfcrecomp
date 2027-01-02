@@ -100,14 +100,35 @@ cartouches sont dessinées par le programme, sans aucune image copyrightée.
   (formats Game Genie / Pro Action Replay, voir [CHEATS.md](CHEATS.md))
   découverts automatiquement, SRAM `.srm` persistée, retour bibliothèque sur
   `Échap` (la fermeture de fenêtre quitte l'application).
-- **Réglages globaux** (touche `S` ou onglet `Réglages`) : page dédiée reprenant
-  les réglages vidéo existants (résolution interne, filtre, aspect, taille de
-  fenêtre, plein écran, IPS) avec navigation clavier/souris.
-- **Page Réglages bibliothèque** : réglages globaux (résolution interne,
-  filtre, aspect, taille de fenêtre, plein écran, affichage IPS, shader GLSL
-  avec les mêmes presets `.glslp` que l'overlay F1, et thème), enregistrés à
-  chaque changement dans `settings.conf` (`ws_sprites`/`audio_enabled` restent
-  réglables dans l'overlay en jeu).
+- **Réglages** : touche `S` ou onglet `Réglages`, voir ci-dessous.
+
+## Page Réglages
+
+Six catégories à gauche, une ligne par réglage à droite
+(`library/settings_page.rs`). Tout est enregistré aussitôt dans
+`settings.conf`.
+
+| Catégorie | Réglages |
+|---|---|
+| **Image** | format d'écran, filtre, shader, résolution de rendu, taille de la fenêtre, plein écran, synchronisation verticale, images par seconde ; aperçu du format et du filtre |
+| **Son** | activation, volume, délai (32, 64 ou 128 ms), coupure en arrière-plan |
+| **Manettes** | périphérique de chaque port, touches du clavier, boutons de manette et raccourcis, retour aux touches par défaut |
+| **Jeux et fichiers** | dossiers de jeux, fichiers des puces DSP (copiés dans `<config>/firmware/` après contrôle de leur taille), dossier de configuration, base de noms DAT |
+| **Recompilation** | compilateur C détecté ou choisi, essai réel de compilation, optimisation (`-O1`, `-O2`, `-O3`), compilations en parallèle |
+| **Général** | thème, taille de l'interface (100, 115, 130 %), durée du rembobinage (aucun, 10 s, 30 s) |
+
+- **Clavier** : `Tab` change de catégorie, `↑`/`↓` de ligne, `←`/`→` modifie,
+  `Entrée` valide, `Échap` revient. **Manette** : `L`/`R`, croix, `A`, `B`.
+  Ces menus gardent toujours les touches par défaut.
+- **Changer une touche** : valider la case puis appuyer. `Échap`, un clic ou
+  dix secondes d'attente annulent. Une touche n'a qu'un usage : l'ancienne
+  fonction est libérée et un message le signale.
+- Seules les touches modifiées sont écrites, par position physique :
+  `touche.B=26,29`, `manette.L=9,68` (64 et plus : axes), `raccourci.menu=58`.
+- `SFCRECOMP_CC`, `SFCRECOMP_JOBS`, `SFCRECOMP_DAT` et
+  `SFCRECOMP_REWIND_SLOTS`/`_INTERVAL` gardent la priorité sur ces réglages.
+- Sous Windows, seul MSVC est utilisé : le choix du compilateur et le nombre
+  de compilations en parallèle n'y sont pas proposés.
 
 ## Fenêtre 2 — Overlay Réglages en jeu (F1)
 
@@ -117,8 +138,8 @@ panneau centré avec en-tête `Réglages (F1)`, fermeture `X` et 5 onglets :
 | Onglet | Contrôles |
 |---|---|
 | **Vidéo** | Résolution interne 16:9 (720p / 1080p / 1440p / 4K UHD), Filtre d'image (Nearest / Linéaire / Scanlines CRT), Format d'écran (16:9 Actif 352×224 / 4:3 Natif / Natif 256×239), Mode Sprites BSO (Safe / Unsafe / Clip), Afficher IPS / Télémétrie (interrupteur), Shader GLSL (Aucun / presets `.glslp` sous `<config>/shaders/`) |
-| **Entrées** | Entrée Port 1 et Port 2 : Manette Standard (XInput), Souris SNES, Multitap (4 manettes), SuperScope, Aucun — appliqué immédiatement en jeu (`set_port_device`) |
-| **Audio** | Sortie audio (interrupteur, mute immédiat), fréquence S-DSP 32 040 Hz, tampon audio ~64 ms (SDL3) |
+| **Entrées** | Choix gardé dans `settings.conf`. Entrée Port 1 et Port 2 : Manette Standard (XInput), Souris SNES, Multitap (4 manettes), SuperScope, Aucun — appliqué immédiatement en jeu (`set_port_device`) |
+| **Audio** | Sortie audio (interrupteur, mute immédiat), fréquence S-DSP 32 040 Hz, tampon audio (volume et délai : page Réglages) |
 | **Recompilateur** | Backend (Interpréteur + C11), ABI cible v3, optimisation C11 -O2 |
 | **Raccourcis** | F1/F6 (réglages / viewers debug), F2/F3, F4 (rewind), F5/F9 (sauver/charger slot 1-5), F7/F8 (frame suivante/pause), F10/F12 (replay), F11/Échap, boutons SNES |
 
@@ -322,8 +343,8 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
 - Save states en jeu : `<config>/states/<stem>-<hash>/slot1..5.state`
   (`1`..`5` sélectionne le slot, `F5` sauvegarde, `F9` charge, `F4` maintenu
   rembobine, `F7` avance d'une frame en pause, `F8` pause/reprend) ; voir
-  [SAVE-STATES.md](SAVE-STATES.md). `SFCRECOMP_REWIND_SLOTS` (défaut 16) et
-  `SFCRECOMP_REWIND_INTERVAL` (défaut 6 frames) règlent le tampon de rewind.
+  [SAVE-STATES.md](SAVE-STATES.md). `SFCRECOMP_REWIND_SLOTS` (défaut 50, soit 10 s) et
+  `SFCRECOMP_REWIND_INTERVAL` (défaut 12 frames) règlent le tampon de rewind.
 - Projets recompilés UI : `<config>/recompiled/<stem>-<hash>/` ; ils peuvent
   être passés à `run --recompiled`.
 - Variables de développement/test :
@@ -346,7 +367,7 @@ recherche / quitter), `F11` (plein écran), manette (croix, `A`/`Start`,
     `SFCRECOMP_UI_SCREENSHOT_FRAME=N` (défaut 2) : capture BMP du tampon
     (via `SDL_RenderReadPixels`/`SDL_SaveBMP`, symboles optionnels) pour la
     bibliothèque et pour la session de jeu/overlay ;
-  - `SFCRECOMP_UI_START=settings|pipeline|bso|log|projects` : démarre sur la
+  - `SFCRECOMP_UI_START=settings[:0-5]|pipeline|bso|log|projects` : démarre sur la
     page Réglages, ouvre le pipeline et lance la recompilation, ouvre
     l'éditeur BSO, le journal de recompilation ou la modale des projets C11
     de la première ROM sélectionnée (captures de contrôle) ;
