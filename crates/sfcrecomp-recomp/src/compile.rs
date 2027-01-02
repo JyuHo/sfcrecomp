@@ -178,7 +178,9 @@ fn compile_unix(
     for obj in &jobs {
         cmd.arg(obj);
     }
-    cmd.arg("-o").arg(lib_path);
+    // Le compilateur s'exécute dans `dir` : un chemin relatif y serait faux.
+    cmd.arg("-o")
+        .arg(lib_path.file_name().unwrap_or(lib_path.as_os_str()));
     let out = cmd
         .output()
         .map_err(|e| format!("édition de liens C (`{compiler}`): {e}"))?;
