@@ -3,14 +3,16 @@
 //! Jalon M2 : registres, VRAM 64 Ko, CGRAM, OAM, rendu pixel par pixel
 //! (modes BG 0–7, sprites, fenêtres, color math, mosaic, mode 7, brightness,
 //! pseudo-hi-res/hi-res partiel) et framebuffer RGB24. Le timing fin (VBlank,
-//! HBlank, HDMA, IRQ H/V) est piloté par `Bus`, qui appelle `render_pixel` aux
-//! dots actifs et `prepare_line` au début de chaque ligne visible.
+//! HBlank, HDMA, IRQ H/V) est piloté par `Bus`, qui appelle `render_span` sur
+//! les portions de ligne à registres constants et `prepare_line` au début de
+//! chaque ligne visible. `render_pixel` est la version dot par dot de référence.
 
 use crate::Region;
 use crate::state::{StateReader, StateWriter, region_from_u8, region_to_u8};
 use crate::widescreen::{
     BgWs, WidescreenConfig, WorldTileProvider, WsIgnoreWindow, WsMarkerKind, WsMode, WsObj,
 };
+use std::ops::Range;
 use std::sync::Arc;
 
 /// Marge horizontale (en dots basse résolution) du profil par défaut (`W` =
@@ -39,6 +41,23 @@ enum SpriteWindow {
     /// Widescreen : décodage anneau 9 bits façon bsnes-hd ; `margin` est la
     /// marge horizontale de la trame (≤ [`WIDESCREEN_MAX_MARGIN`]).
     Wide { mode: WsObj, margin: i32 },
+}
+
+/// Parcours du plan Mode 7 le long d'une ligne d'écran (coordonnées 24.8).
+struct Mode7Line {
+    x: i32,
+    y: i32,
+    x_step: i32,
+    y_step: i32,
+}
+
+impl Mode7Line {
+    fn position(&self, x: i32) -> (i32, i32) {
+        (
+            self.x.wrapping_add(self.x_step.wrapping_mul(x)),
+            self.y.wrapping_add(self.y_step.wrapping_mul(x)),
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1100,10 +1119,6 @@ impl Ppu {
             || self.cur_h_clock >= 1096
     }
 
-    fn vram_read_word(&self, addr: u16) -> u16 {
-        self.vram[(addr & 0x7FFF) as usize]
-    }
-
     // -------------------------------------------- pipeline de fetch BG
 
     fn is_double_height(&self) -> bool {
@@ -1122,10 +1137,11 @@ impl Ppu {
         };
         let mask = self.mosaic & 0x0F;
         if mask != 0 && (mask & (1 << layer)) != 0 {
-            let delta = self.mosaic_size() as u16 - self.mosaic_counter as u16;
+            // Négatif si la taille a été réduite en cours de bloc.
+            let delta = u16::from(self.mosaic_size()).wrapping_sub(self.mosaic_counter.into());
             real_y = real_y.wrapping_sub(delta);
             if self.is_double_height() {
-                real_y = real_y.wrapping_sub(delta + if self.field { 1 } else { 0 });
+                real_y = real_y.wrapping_sub(delta.wrapping_add(self.field.into()));
             }
         }
         real_y
@@ -2501,76 +2517,9 @@ impl Ppu {
         if (self.bgmode & 7) != 7 {
             return None;
         }
-        let sign13 = |v: i16| -> i32 {
-            let x = (v as i32) & 0x1FFF;
-            if x & 0x1000 != 0 { x - 0x2000 } else { x }
-        };
-        let clip = |v: i32| -> i32 {
-            if v & 0x2000 != 0 {
-                v | !0x3FF
-            } else {
-                v & 0x3FF
-            }
-        };
-        let hscroll = sign13(self.m7_h_latch);
-        let vscroll = sign13(self.m7_v_latch);
-        let cx = sign13(self.m7x);
-        let cy = sign13(self.m7y);
-        let a = self.m7[0] as i32;
-        let b = self.m7[1] as i32;
-        let c = self.m7[2] as i32;
-        let d = self.m7[3] as i32;
-        let vflip = self.m7sel & 2 != 0;
-        let hflip = self.m7sel & 1 != 0;
-        let scanline = row as i32 + 1;
-        let mut real_y = if vflip { 255 - scanline } else { scanline };
-        // Mosaic (vertical) sur le scanline réel.
-        if self.mosaic >> 4 != 0 && (self.mosaic & 0x80) == 0 {
-            // pas de mosaic mode7 ici
-        }
-        let _ = &mut real_y;
-        let dx = clip(hscroll - cx);
-        let dy = clip(vscroll - cy);
-        let x_value0 = (a.wrapping_mul(dx) & !63)
-            .wrapping_add(b.wrapping_mul(real_y) & !63)
-            .wrapping_add(b.wrapping_mul(dy) & !63)
-            .wrapping_add(cx << 8);
-        let y_value0 = (c.wrapping_mul(dx) & !63)
-            .wrapping_add(d.wrapping_mul(real_y) & !63)
-            .wrapping_add(d.wrapping_mul(dy) & !63)
-            .wrapping_add(cy << 8);
-        let (mut x_step, mut y_step) = (a, c);
-        let mut x_value = x_value0;
-        let mut y_value = y_value0;
-        if hflip {
-            x_value = x_value.wrapping_add(x_step.wrapping_mul(255));
-            y_value = y_value.wrapping_add(y_step.wrapping_mul(255));
-            x_step = -x_step;
-            y_step = -y_step;
-        }
-        let xi = x;
-        x_value = x_value.wrapping_add(x_step.wrapping_mul(xi));
-        y_value = y_value.wrapping_add(y_step.wrapping_mul(xi));
-        let mut tx = x_value >> 8;
-        let mut ty = y_value >> 8;
-        let large_map = self.m7sel & 0x80 != 0;
-        let pixel: u8;
-        if !large_map {
-            tx &= 0x3FF;
-            ty &= 0x3FF;
-            pixel = self.mode7_texel(tx, ty);
-        } else if !(0..=0x3FF).contains(&tx) || !(0..=0x3FF).contains(&ty) {
-            if self.m7sel & 0x40 != 0 {
-                let px = tx.rem_euclid(8) as u16;
-                let py = ty.rem_euclid(8) as u16;
-                let w = self.vram_read_word(py * 8 + px);
-                pixel = (w >> 8) as u8;
-            } else {
-                return None;
-            }
-        } else {
-            pixel = self.mode7_texel(tx, ty);
-        }
+        let m7 = self.mode7_line(row);
+        let (px, py) = m7.position(x);
+        let pixel = self.mode7_pixel(px >> 8, py >> 8);
         if pixel == 0 {
             return None;
         }
@@ -2597,6 +2546,63 @@ impl Ppu {
             rank,
             obj_palette: 0,
         })
+    }
+
+    fn mode7_line(&self, row: usize) -> Mode7Line {
+        let sign13 = |v: i16| (v << 3 >> 3) as i32;
+        let clip = |v: i32| {
+            if v & 0x2000 != 0 {
+                v | !0x3FF
+            } else {
+                v & 0x3FF
+            }
+        };
+        let (cx, cy) = (sign13(self.m7x), sign13(self.m7y));
+        let dx = clip(sign13(self.m7_h_latch) - cx);
+        let dy = clip(sign13(self.m7_v_latch) - cy);
+        let scanline = row as i32 + 1;
+        let y = if self.m7sel & 2 != 0 {
+            255 - scanline
+        } else {
+            scanline
+        };
+        let [a, b, c, d] = self.m7.map(i32::from);
+        let origin = |h: i32, v: i32, center: i32| {
+            (h.wrapping_mul(dx) & !63)
+                .wrapping_add(v.wrapping_mul(y) & !63)
+                .wrapping_add(v.wrapping_mul(dy) & !63)
+                .wrapping_add(center << 8)
+        };
+        let line = Mode7Line {
+            x: origin(a, b, cx),
+            y: origin(c, d, cy),
+            x_step: a,
+            y_step: c,
+        };
+        if self.m7sel & 1 == 0 {
+            return line;
+        }
+        let (x, y) = line.position(255);
+        Mode7Line {
+            x,
+            y,
+            x_step: -a,
+            y_step: -c,
+        }
+    }
+
+    /// Texel aux coordonnées du plan Mode 7, 0 hors de la carte si elle ne se
+    /// répète pas.
+    fn mode7_pixel(&self, tx: i32, ty: i32) -> u8 {
+        let outside = (tx | ty) & !0x3FF != 0;
+        match self.m7sel >> 6 {
+            2 if outside => 0,
+            3 if outside => {
+                let word = self.vram[((ty & 7) * 8 + (tx & 7)) as usize];
+                (word >> 8) as u8
+            }
+            _ => self.mode7_texel(tx, ty),
+        }
     }
 
     fn mode7_texel(&self, tx: i32, ty: i32) -> u8 {
@@ -3844,12 +3850,11 @@ impl Ppu {
         );
     }
 
-    fn scale_channel(c5: u8, brightness: u8) -> u8 {
+    const fn scale_channel(c5: u8, brightness: u8) -> u8 {
         // Calibré sur Mesen : out5 = (c5 * brightness) / 15, puis expansion
         // 5 bits -> 8 bits (c << 3) | (c >> 2).
         let b5 = (c5 as u32 * brightness as u32) / 15;
-        let b5 = b5.min(31) as u8;
-        (b5 << 3) | (b5 >> 2)
+        ((b5 << 3) | (b5 >> 2)) as u8
     }
 
     fn compute_standard_rgb(&mut self, x: usize, row_active: usize) -> (u8, u8, u8) {
@@ -3954,6 +3959,283 @@ impl Ppu {
         (or, og, ob)
     }
 
+    /// Dessine les dots actifs `dots` de la ligne visible `row_active`, tous
+    /// les registres étant constants sur cette portion.
+    pub fn render_span(&mut self, dots: Range<usize>, row_active: usize) {
+        if dots.is_empty() {
+            return;
+        }
+        // Le filtrage des bords (16:9) et la double largeur ont un état par
+        // pixel : ils restent rendus dot par dot.
+        let filtered = (0..4).any(|layer| {
+            matches!(
+                self.effective_bg_policy(layer),
+                Some(BgWs::Disable | BgWs::Crop | BgWs::CropAuto)
+            )
+        });
+        if filtered
+            || (self.high_res_output && self.live_double_width())
+            || row_active >= self.visible_lines
+        {
+            for x in dots {
+                self.render_pixel(x, row_active);
+            }
+            return;
+        }
+
+        if self.live_screen_interlace() {
+            self.interlaced_frame = true;
+        }
+        let mut line = [[0u8; 3]; 256];
+        let line = &mut line[dots.clone()];
+        self.compose_span(dots.start, row_active, line);
+        if self.ts == 0 && self.inidisp & 0x80 == 0 {
+            self.internal_cgram_address = 0;
+        }
+
+        let out_x = dots.start + self.frame_margin;
+        let scanline = row_active + self.row_offset;
+        if !self.high_res_output {
+            let start = (scanline * self.width + out_x) * 3;
+            if let Some(out) = self.fb.get_mut(start..start + line.len() * 3) {
+                out.copy_from_slice(line.as_flattened());
+            }
+        } else {
+            // Image standard doublée en largeur, et en hauteur sans entrelacement.
+            let rows = match (self.live_screen_interlace(), self.field) {
+                (true, field) => {
+                    scanline * 2 + usize::from(field)..scanline * 2 + usize::from(field) + 1
+                }
+                (false, _) => scanline * 2..scanline * 2 + 2,
+            };
+            for y in rows {
+                for (i, &[r, g, b]) in line.iter().enumerate() {
+                    self.write_pixel(y, (out_x + i) * 2, (r, g, b));
+                    self.write_pixel(y, (out_x + i) * 2 + 1, (r, g, b));
+                }
+            }
+        }
+        self.line_drawn = self.line_drawn.max(dots.end + self.frame_margin);
+    }
+
+    /// Compose les pixels natifs à partir du dot `x0`. Équivalent à
+    /// [`Self::compute_standard_rgb`] pixel par pixel.
+    fn compose_span(&self, x0: usize, row: usize, out: &mut [[u8; 3]]) {
+        let brightness = self.inidisp & 0x0F;
+        if self.inidisp & 0x80 != 0 || brightness == 0 {
+            out.fill([0; 3]);
+            return;
+        }
+        let math = |bit: u8| {
+            if self.cgadsub & bit != 0 {
+                PACKED_MATH
+            } else {
+                0
+            }
+        };
+        let backdrop = (self.cgram[0] as Packed & 0x7FFF) | math(0x20);
+        // L'écran secondaire ne se voit qu'à travers les calculs de couleur.
+        let clip_mode = self.above_color_mask();
+        let blending = self.below_color_mask() != 3 && self.cgadsub & 0x3F != 0;
+        let ts = if blending && self.cgwsel & 2 != 0 {
+            self.ts
+        } else {
+            0
+        };
+        let (mut main, mut sub) = ([backdrop; 256], [backdrop; 256]);
+        let (main, sub) = (&mut main[..out.len()], &mut sub[..out.len()]);
+
+        let mut layer_pixels = [0; 256];
+        for layer in 0..5 {
+            let bit = 1u8 << layer;
+            if (self.tm | ts) & bit == 0 {
+                continue;
+            }
+            let pixels = &mut layer_pixels[..out.len()];
+            pixels.fill(0);
+            if layer == 4 {
+                self.sprite_span(x0, pixels);
+            } else if self.bgmode & 7 == 7 {
+                self.mode7_span(layer, x0, row, math(bit), pixels);
+            } else {
+                self.bg_span(layer, x0, math(bit), pixels);
+            }
+            let mut window = [false; 256];
+            let windowed = (self.tmw | self.tsw) & bit != 0
+                && self.window_span(
+                    self.bg_window_group(layer),
+                    self.layer_logic(layer),
+                    x0,
+                    &mut window,
+                );
+            for (screen, enabled, masked) in [
+                (&mut *main, self.tm & bit != 0, self.tmw & bit != 0),
+                (&mut *sub, ts & bit != 0, self.tsw & bit != 0),
+            ] {
+                if !enabled {
+                    continue;
+                }
+                if windowed && masked {
+                    for ((s, &p), &hidden) in screen.iter_mut().zip(&*pixels).zip(&window) {
+                        *s = if hidden { *s } else { (*s).max(p) };
+                    }
+                } else {
+                    for (s, &p) in screen.iter_mut().zip(&*pixels) {
+                        *s = (*s).max(p);
+                    }
+                }
+            }
+        }
+
+        let scale = &BRIGHTNESS[brightness as usize];
+        if clip_mode == 0 && !blending {
+            for (o, &p) in out.iter_mut().zip(&*main) {
+                *o = unpack_color(p).map(|c| scale[c as usize]);
+            }
+            return;
+        }
+        let mut inside = [false; 256];
+        self.window_span(self.wobjsel >> 4, (self.wobjlog >> 2) & 3, x0, &mut inside);
+        for (i, o) in out.iter_mut().enumerate() {
+            let mut color = unpack_color(main[i]);
+            self.apply_color_math_pixel(
+                &mut color,
+                unpack_color(sub[i]),
+                main[i] & PACKED_MATH != 0,
+                inside[i],
+                sub[i] >> 24 != 0,
+            );
+            *o = color.map(|c| scale[c as usize]);
+        }
+    }
+
+    fn layer_logic(&self, layer: usize) -> u8 {
+        if layer < 4 {
+            (self.wbglog >> (layer * 2)) & 3
+        } else {
+            self.wobjlog & 3
+        }
+    }
+
+    /// Masque de fenêtre à partir du dot `x0`. Renvoie `false`, sans toucher à
+    /// `mask`, si aucune fenêtre n'est active.
+    fn window_span(&self, group: u8, logic: u8, x0: usize, mask: &mut [bool; 256]) -> bool {
+        if group & 0x0A == 0 {
+            return false;
+        }
+        for (i, hidden) in mask[..256 - x0].iter_mut().enumerate() {
+            *hidden = self.window_mask_eval((x0 + i) as i32, group, logic, false);
+        }
+        true
+    }
+
+    fn sprite_span(&self, x0: usize, out: &mut [Packed]) {
+        let row = &self.sprite_row[x0 + SPRITE_X_OFFSET..];
+        for (o, &packed) in out.iter_mut().zip(row) {
+            if packed != 0 {
+                let palette = (packed >> 4) & 7;
+                let color = self.cgram[usize::from(128 + palette * 16 + (packed & 0x0F))];
+                let math = self.cgadsub & 0x10 != 0 && palette >= 4;
+                *o = (self.obj_rank(((packed >> 7) & 3) as u8) as Packed) << 24
+                    | if math { PACKED_MATH } else { 0 }
+                    | (color as Packed & 0x7FFF);
+            }
+        }
+    }
+
+    /// Couche de fond en modes 0 à 4 (les modes 5 et 6 passent par la haute
+    /// résolution).
+    fn bg_span(&self, layer: usize, x0: usize, math: Packed, out: &mut [Packed]) {
+        let mode = self.bgmode & 7;
+        let bpp = match (mode, layer) {
+            (0, _) | (1, 2) | (4, 1) => 2,
+            (1 | 2, 0 | 1) | (3, 1) => 4,
+            (3 | 4, 0) => 8,
+            _ => return,
+        };
+        let ranks = [0, 1].map(|p| (self.mode_rank(layer as u8, p) as Packed) << 24 | math);
+        let direct = bpp == 8 && self.cgwsel & 1 != 0;
+        let decode = |column: usize| {
+            let tile = &self.layer_data[layer][column];
+            let word = tile.tilemap_data;
+            let palette = ((word >> 10) & 7) as u8;
+            let rank = ranks[usize::from((word >> 13) & 1)];
+            let base = match bpp {
+                8 => 0,
+                4 => palette * 16,
+                _ if mode == 0 => layer as u8 * 32 + palette * 4,
+                _ => palette * 4,
+            };
+            let mut pixels = [0; 8];
+            let indexes = tile_row_colors(bpp, &tile.chr_data, word & 0x4000 != 0);
+            for (pixel, color) in pixels.iter_mut().zip(indexes) {
+                *pixel = if color == 0 {
+                    0
+                } else if direct {
+                    let (r, g, b) = Self::direct_color(color, palette, false);
+                    rank | pack_color(r, g, b)
+                } else {
+                    rank | (self.cgram[usize::from(base + color)] as Packed & 0x7FFF)
+                };
+            }
+            pixels
+        };
+
+        let fine_scroll = usize::from(self.bg_hofs[layer] & 7);
+        if self.mosaic & (1 << layer) != 0 {
+            let size = usize::from(self.mosaic_size());
+            let mut column = usize::MAX;
+            let mut pixels = [0; 8];
+            for (i, o) in out.iter_mut().enumerate() {
+                let x = (x0 + i) / size * size + fine_scroll;
+                if x >> 3 != column {
+                    column = x >> 3;
+                    pixels = decode(column);
+                }
+                *o = pixels[x & 7];
+            }
+            return;
+        }
+        let start = x0 + fine_scroll;
+        let (first, tiles) = out.split_at_mut((8 - (start & 7)).min(out.len()));
+        for (o, &p) in first.iter_mut().zip(&decode(start >> 3)[start & 7..]) {
+            *o = p;
+        }
+        for (i, chunk) in tiles.chunks_mut(8).enumerate() {
+            chunk.copy_from_slice(&decode((start >> 3) + 1 + i)[..chunk.len()]);
+        }
+    }
+
+    fn mode7_span(&self, layer: usize, x0: usize, row: usize, math: Packed, out: &mut [Packed]) {
+        let extbg = self.setini & 0x40 != 0;
+        if layer > 1 || (layer == 1 && !extbg) {
+            return;
+        }
+        let m7 = self.mode7_line(row);
+        let ranks = [0, 1].map(|p| (self.mode_rank(layer as u8, p) as Packed) << 24 | math);
+        let direct = layer == 0 && self.cgwsel & 1 != 0;
+        let (mut x, mut y) = m7.position(x0 as i32);
+        for o in out {
+            let pixel = self.mode7_pixel(x >> 8, y >> 8);
+            x = x.wrapping_add(m7.x_step);
+            y = y.wrapping_add(m7.y_step);
+            let (color, rank) = match layer {
+                0 => (pixel, ranks[0]),
+                _ => (pixel & 0x7F, ranks[usize::from(pixel >> 7)]),
+            };
+            if color == 0 {
+                continue;
+            }
+            *o = rank
+                | if direct {
+                    let (r, g, b) = Self::direct_color(color, 0, true);
+                    pack_color(r, g, b)
+                } else {
+                    self.cgram[usize::from(color)] as Packed & 0x7FFF
+                };
+        }
+    }
+
     /// Calcule le(s) pixel(s) d'un dot actif de la ligne visible et l'écrit
     /// dans le framebuffer (256×239 ou 512×478 selon le mode hi-res/interlace).
     pub fn render_pixel(&mut self, x: usize, row_active: usize) {
@@ -4010,6 +4292,67 @@ impl Ppu {
     }
 }
 
+/// Pixel composé : rang de priorité (bits 24-31, 0 = fond), participation aux
+/// calculs de couleur (bit 16) et couleur 15 bits. Les rangs des couches étant
+/// tous différents, le pixel visible est simplement le maximum.
+type Packed = u32;
+const PACKED_MATH: Packed = 1 << 16;
+
+/// Canal 8 bits par luminosité puis canal 5 bits.
+const BRIGHTNESS: [[u8; 32]; 16] = {
+    let mut table = [[0; 32]; 16];
+    let mut i = 0;
+    while i < 16 * 32 {
+        table[i / 32][i % 32] = Ppu::scale_channel((i % 32) as u8, (i / 32) as u8);
+        i += 1;
+    }
+    table
+};
+
+fn pack_color(r: u8, g: u8, b: u8) -> Packed {
+    r as Packed | (g as Packed) << 5 | (b as Packed) << 10
+}
+
+fn unpack_color(p: Packed) -> [u8; 3] {
+    [
+        p as u8 & 0x1F,
+        (p >> 5) as u8 & 0x1F,
+        (p >> 10) as u8 & 0x1F,
+    ]
+}
+
+/// Étale les bits d'un octet de plan sur huit pixels, de gauche à droite.
+const PLANE_SPREAD: [u64; 256] = {
+    let mut table = [0; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut bit = 0;
+        while bit < 8 {
+            if i & (0x80 >> bit) != 0 {
+                table[i] |= 1 << (8 * bit);
+            }
+            bit += 1;
+        }
+        i += 1;
+    }
+    table
+};
+
+/// Couleurs des huit pixels d'une ligne de tuile, de gauche à droite.
+fn tile_row_colors(bpp: u8, chr_data: &[u16; 4], hmirror: bool) -> [u8; 8] {
+    let mut row = 0u64;
+    for (g, word) in chr_data.iter().take(bpp as usize / 2).enumerate() {
+        let [low, high] = word.to_le_bytes();
+        row |= PLANE_SPREAD[low as usize] << (2 * g);
+        row |= PLANE_SPREAD[high as usize] << (2 * g + 1);
+    }
+    if hmirror {
+        row.to_be_bytes()
+    } else {
+        row.to_le_bytes()
+    }
+}
+
 fn tile_pixel_color_off(bpp: u8, chr_data: &[u16; 4], offset: usize, shift: u32) -> u8 {
     let mut color = 0u8;
     let groups = match bpp {
@@ -4050,6 +4393,123 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
+
+    /// Le rendu par portions doit être identique au rendu dot par dot, quels
+    /// que soient les registres et le découpage de la ligne.
+    #[test]
+    fn rendu_par_portions_identique_au_rendu_par_dot() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32
+        };
+        let configs = [
+            None,
+            Some(WidescreenConfig::default()),
+            Some(WidescreenConfig {
+                mode: WsMode::All,
+                stretch_window: true,
+                ignore_window: WsIgnoreWindow::All,
+                bg: [BgWs::On, BgWs::Crop, BgWs::CropAuto, BgWs::Disable],
+                ..WidescreenConfig::default()
+            }),
+            Some(WidescreenConfig {
+                mode: WsMode::All,
+                bg: [BgWs::On; 4],
+                ..WidescreenConfig::default()
+            }),
+        ];
+        let mut lit = 0;
+        for case in 0..60 {
+            let mut ppu = Ppu::new(Region::Ntsc);
+            if let Some(config) = &configs[case % configs.len()] {
+                ppu.set_widescreen_config(config.clone());
+                ppu.set_widescreen(true);
+            }
+            ppu.setini = if rnd() % 3 == 0 { rnd() as u8 } else { 0 };
+            ppu.bgmode = rnd() as u8;
+            ppu.field = rnd() & 1 != 0;
+            ppu.begin_frame(224, false);
+            if rnd() % 4 == 0 {
+                // Changement de mode en cours de trame.
+                ppu.setini ^= rnd() as u8 & 0x49;
+                ppu.bgmode = rnd() as u8;
+            }
+            for word in ppu.vram.iter_mut() {
+                *word = (rnd() & rnd()) as u16;
+            }
+            for color in ppu.cgram.iter_mut() {
+                *color = rnd() as u16 & 0x7FFF;
+            }
+            for layer in &mut ppu.layer_data {
+                for tile in layer.iter_mut() {
+                    tile.tilemap_data = rnd() as u16;
+                    for word in &mut tile.chr_data {
+                        *word = (rnd() & rnd()) as u16;
+                    }
+                }
+            }
+            let row = (rnd() % 224) as usize;
+            ppu.prepare_line(row as u16 + 1, row);
+            for pixel in ppu.sprite_row.iter_mut() {
+                if rnd() % 3 == 0 {
+                    *pixel = (rnd() & 0x1F0) as u16 | (1 + rnd() % 15) as u16;
+                }
+            }
+            for _ in 0..1 + rnd() % 3 {
+                ppu.inidisp = if rnd() % 8 == 0 {
+                    rnd() as u8
+                } else {
+                    1 + (rnd() % 15) as u8
+                };
+                ppu.mosaic = if rnd() & 1 == 0 { rnd() as u8 } else { 0 };
+                for hofs in &mut ppu.bg_hofs {
+                    *hofs = rnd() as u16 & 0x3FF;
+                }
+                (ppu.tm, ppu.ts) = (rnd() as u8 & 0x1F, rnd() as u8 & 0x1F);
+                (ppu.tmw, ppu.tsw) = (rnd() as u8 & 0x1F, rnd() as u8 & 0x1F);
+                (ppu.w12sel, ppu.w34sel) = (rnd() as u8, rnd() as u8);
+                (ppu.wobjsel, ppu.wbglog, ppu.wobjlog) = (rnd() as u8, rnd() as u8, rnd() as u8);
+                for bound in &mut ppu.wh {
+                    *bound = rnd() as u8;
+                }
+                (ppu.cgwsel, ppu.cgadsub) = (rnd() as u8, rnd() as u8);
+                ppu.coldata = [rnd(), rnd(), rnd()].map(|c| c as u8 & 0x1F);
+                ppu.m7sel = rnd() as u8;
+                let shift = rnd() % 8;
+                for coefficient in &mut ppu.m7 {
+                    *coefficient = rnd() as i16 >> shift;
+                }
+                (ppu.m7x, ppu.m7y) = (rnd() as i16, rnd() as i16);
+
+                let mut reference = ppu.clone();
+                let mut x = (rnd() % 64) as usize;
+                let start = x;
+                while x < 256 {
+                    let end = (x + 1 + (rnd() % 200) as usize).min(256);
+                    ppu.render_span(x..end, row);
+                    x = end;
+                }
+                for x in start..256 {
+                    reference.render_pixel(x, row);
+                }
+                if let Some(i) = (0..ppu.fb.len()).find(|&i| ppu.fb[i] != reference.fb[i]) {
+                    panic!(
+                        "cas {case} : octet {i} (ligne {row}, mode {}, hi-res {})",
+                        ppu.bgmode & 7,
+                        ppu.high_res_output
+                    );
+                }
+                assert_eq!(ppu.line_drawn, reference.line_drawn, "cas {case}");
+                assert_eq!(ppu.interlaced_frame, reference.interlaced_frame);
+                assert_eq!(ppu.internal_cgram_address, reference.internal_cgram_address);
+                lit += ppu.fb.iter().filter(|&&byte| byte != 0).count();
+            }
+        }
+        assert!(lit > 30_000, "scènes de test trop vides : {lit}");
+    }
 
     /// Fournisseur de test C5 : table monde explicite + compteurs d'appels
     /// et journal des coordonnées demandées.

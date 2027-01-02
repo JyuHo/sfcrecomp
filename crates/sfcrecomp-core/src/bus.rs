@@ -5,6 +5,8 @@
 //! VBlank réels, lecture auto des joypads, timing master-clock avec vitesses
 //! d'accès CPU variables (6/8/12 clocks) et pause DRAM refresh.
 
+use std::ops::Range;
+
 use crate::Region;
 use crate::apu::Apu;
 use crate::cartridge::{Cartridge, Coprocessor, Dsp1Port};
@@ -421,6 +423,10 @@ pub struct Bus {
     recomp_attention: bool,
     pub v_line: u16,
     pub h_dot: u16,
+    /// Prochain dot de la ligne à faire exécuter au PPU (voir `sync_ppu`).
+    ppu_dot: u16,
+    /// Horloge master avant laquelle l'APU n'a rien à exécuter (voir `run_apu`).
+    apu_wake: u64,
     dot_phase: u8,
     refresh_done: bool,
     refresh_position: u16,
@@ -484,7 +490,20 @@ impl Bus {
         }
 
         w.bytes_prefixed(&self.sram);
-        self.ppu.write_state(w);
+        // L'état enregistré est celui d'un PPU à jour.
+        if self.ppu_dot < self.h_dot {
+            let mut ppu = self.ppu.clone();
+            Self::render_dots(
+                &mut ppu,
+                self.v_line,
+                self.frame_vblank_start,
+                self.frame_visible_lines,
+                self.ppu_dot..self.h_dot,
+            );
+            ppu.write_state(w);
+        } else {
+            self.ppu.write_state(w);
+        }
         self.apu.write_state(w);
 
         w.bytes(&self.wram[..]);
@@ -924,6 +943,8 @@ impl Bus {
         self.frames = st.frames;
         self.v_line = st.v_line;
         self.h_dot = st.h_dot;
+        self.ppu_dot = st.h_dot;
+        self.apu_wake = 0;
         self.dot_phase = st.dot_phase;
         self.refresh_done = st.refresh_done;
         self.refresh_position = st.refresh_position;
@@ -1026,6 +1047,8 @@ impl Bus {
             recomp_attention: false,
             v_line: 0,
             h_dot: 0,
+            ppu_dot: 0,
+            apu_wake: 0,
             dot_phase: 0,
             refresh_done: false,
             refresh_position: 538,
@@ -1091,6 +1114,8 @@ impl Bus {
         }
         self.v_line = 0;
         self.h_dot = 0;
+        self.ppu_dot = 0;
+        self.apu_wake = 0;
         self.dot_phase = 0;
         self.refresh_done = false;
         self.refresh_position = 538;
@@ -1256,7 +1281,6 @@ impl Bus {
 
     // ------------------------------------------------------ timing master
 
-    /// Avance l'horloge master de `delta` clocks (PPU, HDMA, IRQ, VBlank…).
     fn current_h_clock(&self) -> u16 {
         self.h_dot * 4 + self.dot_phase as u16
     }
@@ -1329,26 +1353,28 @@ impl Bus {
             self.dot_phase = 0;
             self.process_dot();
             self.h_dot += 1;
-            if self.h_dot == self.current_line_dots() {
+            // Le PPU rattrape son retard au prochain accès ou en fin de ligne.
+            // Les tuiles monde, modifiables hors du bus, imposent un rendu
+            // immédiat.
+            let end_of_line = self.h_dot == self.current_line_dots();
+            if end_of_line || self.ppu.has_world_tile_provider() {
+                self.sync_ppu();
+            }
+            if end_of_line {
                 self.h_dot = 0;
+                self.ppu_dot = 0;
                 self.end_of_line();
             }
         }
     }
 
-    fn finish_odd_clock(&mut self) {
-        if self.dot_phase == 2 {
-            let h_clock = self.h_dot * 4 + 2;
-            self.process_irq_counters(h_clock);
-        } else if self.dot_phase == 4 {
-            self.dot_phase = 0;
-            self.process_dot();
-            self.h_dot += 1;
-            if self.h_dot == self.current_line_dots() {
-                self.h_dot = 0;
-                self.end_of_line();
-            }
+    /// Avance l'horloge master de `delta` clocks (PPU, HDMA, IRQ, VBlank,
+    /// APU…).
+    pub fn advance_master(&mut self, delta: u32) {
+        if !self.advance_quiet(delta) {
+            self.advance_stepwise(delta);
         }
+        self.run_apu();
     }
 
     /// Avance l'horloge master de `delta` clocks en pas de 2 clocks comme
@@ -1356,13 +1382,13 @@ impl Bus {
     /// DRAM refresh (40 clocks) démarre à hClock = 538 - (masterClock & 7)
     /// et ajoute un tick IRQ dupliqué en fin de pause quand elle démarre en
     /// phase 2 (comportement Mesen).
-    pub fn advance_master(&mut self, mut delta: u32) {
+    fn advance_stepwise(&mut self, mut delta: u32) {
         while delta > 0 {
             if delta == 1 {
                 self.dot_phase += 1;
                 self.master_cycles = self.master_cycles.wrapping_add(1);
                 delta = 0;
-                self.finish_odd_clock();
+                self.post_exec_check();
                 continue;
             }
             self.dot_phase += 2;
@@ -1395,13 +1421,56 @@ impl Bus {
                 self.post_exec_check();
             }
         }
-        self.run_apu();
+    }
+
+    /// Avance d'un bloc quand aucun événement ne tombe dans les `delta`
+    /// prochains clocks : mêmes effets que la boucle d'`advance_master`, où
+    /// seul `hcounter` changerait. Renvoie `false`, sans rien modifier, sinon.
+    fn advance_quiet(&mut self, delta: u32) -> bool {
+        let start = u32::from(self.current_h_clock());
+        let end = start + delta;
+        // Début de ligne (compteurs V, NMI), pause DRAM refresh, départ HDMA
+        // (hClock 1104) puis fin de ligne.
+        let limit = if !self.refresh_done {
+            self.refresh_position
+        } else if start < 1104 {
+            1104
+        } else {
+            self.current_line_dots() * 4
+        };
+        if start < 10
+            || end >= u32::from(limit)
+            || (start | delta) & 1 != 0
+            || self.need_irq != 0
+            || self.hdma_init_due
+            || self.ppu.has_world_tile_provider()
+        {
+            return false;
+        }
+        let ticks = ((end + 2) / 4 - (start + 2) / 4) as u16;
+        if ticks != 0 {
+            // Le niveau d'IRQ ne doit ni monter ni dépendre du dot exact.
+            let htime = self.htime & 0x1FF;
+            let h_match = htime.wrapping_sub(self.hcounter).wrapping_sub(1) < ticks;
+            let level = self.irq_enabled
+                && !self.irq_h_enable
+                && (!self.irq_v_enable || (self.vtime & 0x1FF) == self.vcounter);
+            if (self.irq_enabled && self.irq_h_enable && h_match) || (level && !self.irq_level) {
+                return false;
+            }
+            self.irq_level = level;
+            self.hcounter = self.hcounter.wrapping_add(ticks);
+        }
+        self.master_cycles = self.master_cycles.wrapping_add(u64::from(delta));
+        self.h_dot = (end / 4) as u16;
+        self.dot_phase = (end % 4) as u8;
+        true
     }
 
     /// Nombre de dots d'une ligne. Comme Mesen (et le matériel), la ligne 240
     /// des frames impaires sans entrelacement est raccourcie de 4 clocks master
     /// (340 dots au lieu de 341) : ceci aligne la grille PPU PAL sur Mesen.
-    fn current_line_dots(&mut self) -> u16 {
+    fn current_line_dots(&self) -> u16 {
         if self.v_line == 240 && self.odd_frame && (self.ppu.setini & 1) == 0 {
             340
         } else {
@@ -1409,15 +1478,31 @@ impl Bus {
         }
     }
 
+    /// Exécute l'APU jusqu'à l'horloge courante.
     fn run_apu(&mut self) {
+        if self.master_cycles < self.apu_wake {
+            return;
+        }
         let master_hz = match self.region {
             Region::Ntsc => 21_477_270u64,
             Region::Pal => 21_281_370u64,
         };
         // MesenCE (SpcClockSpeedAdjustment par défaut) : 32040 Hz * 32 =
         // 1 025 280 cycles SPC/s, soit un ratio de 0,0954758 unités/clock.
-        let target = (self.master_cycles as u128 * 1_025_280u128 / master_hz as u128) as u64;
-        self.apu.run_until(target);
+        const SPC_HZ: u64 = 1_025_280;
+        let target = Self::scale_clock(self.master_cycles, SPC_HZ, master_hz, false);
+        let next = self.apu.run_until(target);
+        self.apu_wake = Self::scale_clock(next, master_hz, SPC_HZ, true);
+    }
+
+    /// `clock * num / den`, arrondi vers le bas ou vers le haut. Le produit
+    /// tient sur 64 bits pendant environ dix jours d'émulation.
+    fn scale_clock(clock: u64, num: u64, den: u64, round_up: bool) -> u64 {
+        let bias = if round_up { den - 1 } else { 0 };
+        match clock.checked_mul(num).and_then(|p| p.checked_add(bias)) {
+            Some(product) => product / den,
+            None => ((clock as u128 * num as u128 + bias as u128) / den as u128) as u64,
+        }
     }
 
     /// Conversion hClock master -> cycle PPU (`GetCycle` de MesenCE) : les
@@ -1438,28 +1523,43 @@ impl Bus {
         Self::ppu_cycle_from_h_clock(h.wrapping_mul(4).wrapping_add(4))
     }
 
+    /// Fait exécuter au PPU les dots déjà écoulés de la ligne courante. À
+    /// appeler avant tout accès à ses registres : entre deux accès, son état
+    /// est constant et la portion de ligne se dessine d'un bloc.
+    fn sync_ppu(&mut self) {
+        let dots = self.ppu_dot..self.h_dot;
+        self.ppu_dot = self.h_dot;
+        Self::render_dots(
+            &mut self.ppu,
+            self.v_line,
+            self.frame_vblank_start,
+            self.frame_visible_lines,
+            dots,
+        );
+    }
+
+    fn render_dots(ppu: &mut Ppu, v: u16, vblank_start: u16, visible_lines: u16, dots: Range<u16>) {
+        if dots.is_empty() || v >= vblank_start {
+            return;
+        }
+        // Prélecture BG/sprites, y compris sur la ligne 0 cachée.
+        ppu.line_tick(v, Self::ppu_cycle_for_dot(dots.end - 1));
+
+        // Pixels visibles : dots 21..=276 des lignes 1..=N (un pixel x est prêt
+        // à hClock = 4*(x+22) comme Mesen, à la fin du dot x+21).
+        if v >= 1 && v <= visible_lines {
+            let row = (v - 1) as usize;
+            if dots.contains(&21) {
+                ppu.prepare_line(v, row);
+            }
+            let x = |dot: u16| usize::from(dot.clamp(21, 277) - 21);
+            ppu.render_span(x(dots.start)..x(dots.end), row);
+        }
+    }
+
     fn process_dot(&mut self) {
         let v = self.v_line;
         let h = self.h_dot;
-
-        // Pipeline de prélecture PPU (BG/sprites) sur les scanlines visibles
-        // (0..vblank_start), y compris la ligne 0 cachée.
-        if v < self.frame_vblank_start {
-            let hpos = Self::ppu_cycle_for_dot(h);
-            self.ppu.line_tick(v, hpos);
-        }
-
-        // Rendu des pixels visibles : dots 21..=276 pour les lignes 1..=N
-        // (un pixel x est prêt à l'instant hClock = 4*(x+22) comme Mesen ;
-        // process_dot(h) s'exécute à la fin du dot h).
-        if v >= 1 && v <= self.frame_visible_lines && (21..=276).contains(&h) {
-            let row = (v - 1) as usize;
-            if h == 21 {
-                self.ppu.prepare_line(v, row);
-            }
-            let x = (h - 21) as usize;
-            self.ppu.render_pixel(x, row);
-        }
 
         // Événement HdmaStart de Mesen à hClock 1104 (process_dot(275)
         // s'exécute à hClock = 4*(275+1) = 1104) : BeginHdmaTransfer verrouille
@@ -2243,6 +2343,7 @@ impl Bus {
             // décodage partiel `addr & $210F` pour les miroirs de l'open bus
             // PPU1 et renvoie l'open bus CPU sinon.
             0x2000..=0x213F | 0x2181..=0x2FFF => {
+                self.sync_ppu();
                 self.ppu.cur_scanline = self.v_line;
                 self.ppu.cur_h_clock = self.current_h_clock();
                 if addr == 0x2137 && (self.wrio & 0x80) != 0 {
@@ -2330,6 +2431,7 @@ impl Bus {
     fn io_write(&mut self, addr: u16, val: u8) {
         match addr {
             0x2100..=0x213F => {
+                self.sync_ppu();
                 self.ppu.cur_scanline = self.v_line;
                 self.ppu.cur_h_clock = self.current_h_clock();
                 self.ppu.write_reg(addr - 0x2100, val);
@@ -2346,6 +2448,7 @@ impl Bus {
                 let pending = rem * 2 > master_hz;
                 let visible_from = k + if pending { 2 } else { 1 };
                 self.apu.cpu_write_port_timed(idx, val, visible_from);
+                self.apu_wake = 0;
             }
             0x2180 => {
                 self.wram[(self.wmadd & 0x1FFFF) as usize] = val;
@@ -2884,6 +2987,70 @@ mod tests {
         assert!(!bus.take_need_nmi());
         let _ = bus.cpu_read(0x4212);
         assert!(bus.take_need_nmi());
+    }
+
+    /// L'avance d'un bloc et le réveil différé de l'APU doivent donner le même
+    /// état que la progression de 2 clocks en 2 clocks.
+    #[test]
+    fn avance_par_bloc_identique_au_pas_a_pas() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as u32
+        };
+        let timing = |b: &Bus| {
+            (
+                (b.master_cycles, b.v_line, b.h_dot, b.dot_phase),
+                (b.hcounter, b.vcounter, b.need_irq, b.nmi_flag_counter),
+                (b.irq_level, b.irq_flag, b.irq_source, b.nmi_flag),
+                (b.hdma_pending, b.hdma_init_pending, b.refresh_done),
+                b.apu.cycles,
+            )
+        };
+        let state = |b: &Bus| {
+            let mut w = StateWriter::new();
+            b.write_state(&mut w);
+            w.into_bytes()
+        };
+        for region in [Region::Ntsc, Region::Pal] {
+            let mut fast = Bus::new(test_cart(Mapping::LoRom, 0), region);
+            let mut slow = Bus::new(test_cart(Mapping::LoRom, 0), region);
+            let (mut irqs, mut blocks) = (0, 0);
+            for step in 0..60_000 {
+                if rnd() % 40 == 0 {
+                    let (reg, val) = match rnd() % 8 {
+                        0 | 1 => (0x4200, rnd() as u8 & 0xB0),
+                        2 => (0x4207, rnd() as u8),
+                        3 => (0x4208, (rnd() % 8 == 0) as u8),
+                        4 => (0x4209, (u32::from(fast.v_line) + rnd() % 3) as u8),
+                        5 => (0x420A, (fast.v_line >> 8) as u8),
+                        6 => (0x2140 + (rnd() % 4), rnd() as u8),
+                        _ => (0x2100 + (rnd() % 0x34), rnd() as u8),
+                    };
+                    fast.write_byte(reg, val);
+                    slow.write_byte(reg, val);
+                }
+                let delta = 2 * (1 + rnd() % 8);
+                if fast.advance_quiet(delta) {
+                    blocks += 1;
+                } else {
+                    fast.advance_stepwise(delta);
+                }
+                fast.run_apu();
+                slow.advance_stepwise(delta);
+                slow.apu_wake = 0;
+                slow.run_apu();
+                assert_eq!(timing(&fast), timing(&slow), "étape {step}");
+                irqs += usize::from(fast.irq_source);
+                if step % 10_000 == 0 {
+                    assert!(state(&fast) == state(&slow), "état, étape {step}");
+                }
+            }
+            assert!(blocks > 30_000, "trop peu d'avances par bloc : {blocks}");
+            assert!(irqs > 20, "aucune IRQ exercée");
+        }
     }
 
     #[test]

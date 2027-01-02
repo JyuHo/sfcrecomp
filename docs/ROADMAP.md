@@ -60,9 +60,9 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
 |---|---|---|---|
 | 1. Filet de sécurité | Campagnes de parité et matrice de compatibilité (`tools/campagne.py`) | une commande donne un rapport par jeu | livré |
 | 2. Famille DSP | µPD77C25 avec firmware utilisateur, puis HLE DSP-1 complet sans firmware | *Super Mario Kart* et *Pilotwings* jouables | livré |
-| 3. Performance | LTO, profilage par composant, chemins rapides PPU/APU, accès ROM/WRAM directs depuis le C | recompilé au moins 25 % plus rapide (objectif à confirmer par le profilage) | à faire |
-| 4. Version 0.2 | finitions UI-4, SDL3 embarqué, migration des save states | installation et jeu sans terminal, Linux et Windows | à faire |
-| 5. SA-1 | second 65816, interprété puis recompilé | *Super Mario RPG*, *Kirby Super Star* jouables | à faire |
+| 3. Performance | LTO, PPU par portions de ligne, horloge par blocs, réveil différé de l'APU | recompilé au moins 25 % plus rapide | livré (×2,0 à ×2,7) |
+| 4. SA-1 | second 65816, interprété puis recompilé | *Super Mario RPG*, *Kirby Super Star* jouables | à faire |
+| 5. Version 0.2 | finitions UI-4, SDL3 embarqué, migration des save states | installation et jeu sans terminal, Linux et Windows | à faire |
 | 6. SuperFX | GSU interprété puis recompilé | *Star Fox*, *Yoshi's Island* jouables | à faire |
 | 7. Petites puces | CX4, S-DD1, OBC-1, ST010, SPC7110 | un jeu validé par puce | à faire |
 | 8. Plus tard | macOS, Vulkan/`.slangp`, profils 16:9, Satellaview | selon la demande | à faire |
@@ -71,6 +71,9 @@ Ce plan fixe les priorités ; les jalons M0 à M6 ci-dessous gardent le détail.
 
 ### Points d'arrêt récents (à relire rapidement)
 
+- **2027-01-02 — performance** : interpréteur et recompilé 2,0 à 2,7 fois plus
+  rapides, sortie et save states identiques bit à bit — voir
+  `docs/PERFORMANCE.md`.
 - **2027-01-02 — matrice de démarrage** : 3 031 titres passés, mapping corrigé
   pour trois jeux commerciaux (cartouches à port Satellaview, header `$32` sous
   4 Mio) — voir `docs/TESTING.md`.
@@ -121,7 +124,7 @@ Ce plan fixe les priorités ; les jalons M0 à M6 ci-dessous gardent le détail.
   locales identiques **avec entrées manette**.
 - **En cours / prochain** : finitions UI-4 (HiDPI/icônes/dialogues natifs/macOS) et optimisations
   avancées ; prochains coprocesseurs selon le plan directeur (CX4/ST010, S-DD1/SPC7110, SuperFX, SA-1).
-- **Reste M5** : performance, finitions UI-4 et paquet macOS/SDL3 embarqué.
+- **Reste M5** : finitions UI-4 et paquet macOS/SDL3 embarqué.
 
 ---
 
@@ -550,13 +553,13 @@ GoodSNES (*ActRaiser* IPS/BPS vs Python, 200 ROMs smoke OK).
 > `scripts/package-release.sh` (tar.gz + sha256), `scripts/package-release.ps1`
 > (zip + sha256), workflow `.github/workflows/release.yml` (artefacts manuels
 > et release sur tag `v*`) — voir [PACKAGING.md](PACKAGING.md). Restent :
-> performance et finitions UI-4/macOS.
+> finitions UI-4/macOS.
 
 - Quirks de précision : livrés (`c821fef`), limites connues dans
   [QUIRKS.md](QUIRKS.md).
-- Performance : outil de profiling `bench` et métriques livrés ; restent les
-  optimisations avancées (regroupement de blocs, options de compilation) et
-  le budget de rendu 16:9 à documenter au cas par cas.
+- Performance : outil `bench` et chemins rapides PPU/horloge/APU livrés ;
+  restent des pistes (regroupement de blocs, accès ROM/WRAM directs depuis le
+  C) et le budget de rendu 16:9 à documenter au cas par cas.
 - Finitions UI-4 : HiDPI, icônes, boîtes de dialogue natives, paquet macOS et
   SDL3 embarqué (le packaging Linux/Windows et les paquets d'artefacts sont
   livrés).

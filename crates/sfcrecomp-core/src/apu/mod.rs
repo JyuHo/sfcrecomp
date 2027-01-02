@@ -700,13 +700,16 @@ impl Apu {
 
     /// Exécute le SPC700 ou le moniteur IPL jusqu'à ce que `cycles` (horloge
     /// SPC 1 025 280 Hz, alignée sur MesenCE) atteigne `target`.
-    pub fn run_until(&mut self, target: u64) {
+    ///
+    /// Renvoie la plus petite cible qui fera avancer l'APU : d'ici là, et tant
+    /// que le CPU n'écrit pas dans ses ports, un nouvel appel est sans effet.
+    pub fn run_until(&mut self, target: u64) -> u64 {
         let mut guard = 0u32;
         while guard < 100_000 {
             if self.ipl_state != IplState::Running {
                 self.run_monitor_until(target);
                 if self.ipl_state != IplState::Running {
-                    return;
+                    return target + 1;
                 }
             }
             if self.halted {
@@ -719,7 +722,7 @@ impl Apu {
             let instr = TABLE[opcode as usize];
             let base = instr.cycles as u64;
             if self.cycles + base > target {
-                break;
+                return self.cycles + base;
             }
             self.step_instruction_prefetched(opcode, instr, base);
             guard += 1;
@@ -730,6 +733,7 @@ impl Apu {
             self.tick_timers(delta as u32);
             self.advance_dsp(delta as u32);
         }
+        target + 1
     }
 
     /// Un programme SPC peut revenir au moniteur pour recharger du code : il
