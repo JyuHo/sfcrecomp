@@ -111,6 +111,11 @@ Pour C, les trois cas restants semblent être des projectiles du joueur. Pour D,
 les deux restants sont sous l'image, donc invisibles. Les mêmes jeux ont été
 essayés en 16:9. Le retour vers la gauche a été essayé sur A, B et D.
 
+Contrôles du §6 : C et D gardent la trajectoire du héros et n'ont aucun sprite
+figé. Pour B, la trajectoire est identique pendant 330 images, puis prend environ
+une image d'avance ; la cause probable, un ralentissement placé ailleurs, n'est
+pas prouvée.
+
 **Réserves.** Peu d'objets par extrait, un seul niveau, aucune partie jouée par
 une personne. Après un ajustement, la partie diverge : les deux colonnes ne
 comptent pas exactement les mêmes objets.
