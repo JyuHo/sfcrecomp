@@ -642,6 +642,8 @@ Avant de recompiler, l'utilisateur choisit le résultat : jeu d'origine, 16:9
 actif, patch, mods, améliorations. Chaque combinaison est une variante distincte.
 Conception, limites et critères détaillés :
 [RECOMPILATION-OPTIONS.md](RECOMPILATION-OPTIONS.md).
+Algorithme proposé pour le 16:9 actif, avec mesures :
+[ALGORITHME-16-9-ACTIF.md](ALGORITHME-16-9-ACTIF.md).
 
 - **R1** variantes ; **R2** mods ; **R3** observation et découpage en scènes ;
   **R4** 16:9 actif du décor ; **R5** 16:9 actif des objets ; **R6** campagne.
