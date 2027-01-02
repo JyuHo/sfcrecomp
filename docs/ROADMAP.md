@@ -34,6 +34,7 @@
 | **M4** | Recompilateur 65816 → C11 v1 (hybride) | 6–10 sem. | Corpus identique interpréteur vs recompilé ; gain mesuré ; build MSVC — ✅ 2026-12-31 |
 | **M5** | Outils, robustesse, confort | 8–12 sem. (continu) | Widescreen bsnes-hd/BSO, pipeline BPS/IPS + hashs, overrides par jeu, save states, debug, packaging |
 | **M6** | Extension ludothèque (mappings, coprocesseurs) | long terme | Matrice de compatibilité mesurée sur DAT |
+| **M7** | Recompilation à options (16:9 actif, mods, variantes) et export assembleur | long terme | Choix des options avant recompilation ; 16:9 actif vérifié scène par scène |
 
 Total indicatif M0→M4 : ~6–9 mois. M5 et M6 s'étalent ensuite, en parallèle du
 support au cas par cas.
@@ -62,12 +63,16 @@ synthétique Linux/Windows (MSVC), avec passe UBSan du C généré (voir M4).
 | 2. Famille DSP | µPD77C25 avec firmware utilisateur, puis HLE DSP-1 complet sans firmware | *Super Mario Kart* et *Pilotwings* jouables | livré |
 | 3. Performance | LTO, PPU par portions de ligne, horloge par blocs, réveil différé de l'APU | recompilé au moins 25 % plus rapide | livré (×2,0 à ×2,7) |
 | 4. SA-1 | second 65816 interprété, code SNES recompilé | *Super Mario RPG*, *Kirby Super Star* jouables | livré |
-| 5. Version 0.2 | finitions UI-4, SDL3 embarqué, migration des save states | installation et jeu sans terminal, Linux et Windows | à faire |
-| 6. SuperFX | GSU interprété puis recompilé | *Star Fox*, *Yoshi's Island* jouables | à faire |
-| 7. Petites puces | CX4, S-DD1, OBC-1, ST010, SPC7110 | un jeu validé par puce | à faire |
-| 8. Plus tard | macOS, Vulkan/`.slangp`, profils 16:9, Satellaview | selon la demande | à faire |
+| 5. Version 0.2 | nouvelle interface (maquette validée le 2027-01-02) : police vectorielle, thèmes, bibliothèque, réglages, menu en jeu, premier lancement ; SDL3 embarqué, migration des save states | installation, réglages et jeu sans terminal, Linux et Windows | en cours |
+| 6. Version 0.3 | aperçus en direct, vérification automatique après compilation, variantes d'un projet C (M7-R1), export « Désassembler » (M7-D1) | deux variantes d'un jeu coexistent ; export réassemblé en ROM identique | à faire |
+| 7. SuperFX | GSU interprété puis recompilé | *Star Fox*, *Yoshi's Island* jouables | à faire |
+| 8. Petites puces | CX4, S-DD1, OBC-1, ST010, SPC7110 | un jeu validé par puce | à faire |
+| 9. Mods | paquets, ordre, conflits (M7-R2) | mods compatibles activés, incompatibles refusés clairement | à faire |
+| 10. 16:9 actif | analyse automatique, règles vérifiées une par une (M7-R3 à R6) | décor et objets réels dans les marges sur trois jeux locaux | à faire |
+| 11. Version 1.0 | options de recompilation complètes, macOS | l'utilisateur choisit 16:9, mods et améliorations avant de recompiler | à faire |
+| 12. Plus tard | Vulkan/`.slangp`, Satellaview | selon la demande | à faire |
 
-Ce plan fixe les priorités ; les jalons M0 à M6 ci-dessous gardent le détail.
+Ce plan fixe les priorités ; les jalons M0 à M7 ci-dessous gardent le détail.
 
 ### Points d'arrêt récents (à relire rapidement)
 
@@ -127,7 +132,7 @@ Ce plan fixe les priorités ; les jalons M0 à M6 ci-dessous gardent le détail.
   divergentes sur 700 avec entrées). ABI v3 et C généré inchangés ; 16/16 ROMs
   locales identiques **avec entrées manette**.
 - **En cours / prochain** : finitions UI-4 (HiDPI/icônes/dialogues natifs/macOS) et optimisations
-  avancées ; prochains coprocesseurs selon le plan directeur (SuperFX, puis CX4/ST010, S-DD1/SPC7110).
+  avancées ; prochains coprocesseurs selon le plan directeur (SuperFX, puis petites puces).
 - **Reste M5** : finitions UI-4 et paquet macOS/SDL3 embarqué.
 
 ---
@@ -616,6 +621,22 @@ outil utilisable au quotidien.
 
 **Sortie :** couverture mesurée et publiée ; chaque nouveau coprocesseur a ses tests
 et sa validation contre la référence.
+
+## M7 — Recompilation à options et export assembleur (vers la 1.0)
+
+Avant de recompiler, l'utilisateur choisit le résultat : jeu d'origine, 16:9
+actif, patch, mods, améliorations. Chaque combinaison est une variante distincte.
+Conception, limites et critères détaillés :
+[RECOMPILATION-OPTIONS.md](RECOMPILATION-OPTIONS.md).
+
+- **R1** variantes ; **R2** mods ; **R3** observation et découpage en scènes ;
+  **R4** 16:9 actif du décor ; **R5** 16:9 actif des objets ; **R6** campagne.
+- **D1** export assembleur réassemblable à l'identique ; **D2** graphismes et sons
+  non compressés.
+
+**Sortie :** les options se choisissent dans l'interface ; chaque règle 16:9 est
+vérifiée automatiquement et une scène non prouvée reste en 4:3 ; l'image
+d'origine reste identique bit à bit.
 
 ---
 

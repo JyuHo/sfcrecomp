@@ -123,9 +123,10 @@ crates/sfcrecomp-core/   Cœur matériel Rust (cartouche, bus, 65816, PPU, APU/S
 crates/sfcrecomp-frontend/ Frontend SDL3 chargé dynamiquement (vidéo, audio, clavier/manettes, frame pacing)
 crates/sfcrecomp-cli/    Binaire `sfcrecomp` (clap) : run / recompile / test
 crates/sfcrecomp-recomp/ Recompilateur AOT 65816 → C11 (analyse CFG, génération, compilation, runtime ABI)
-docs/ROADMAP.md          Jalons M0–M6, critères de sortie, risques
+docs/ROADMAP.md          Jalons M0–M7, critères de sortie, risques
 docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
 docs/UI.md               Interface graphique option A (bibliothèque SDL3, UI-1)
+docs/RECOMPILATION-OPTIONS.md  Conception : 16:9 actif, mods, variantes, export assembleur
 docs/OVERRIDES.md        Framework d'overrides/hooks par profil sur le C généré (M5-C2)
 docs/OUTILS-AUTEUR.md    Symboles WLA-DX, trace PPU par frame, captures/diffs (M5-C1)
 docs/SAVE-STATES.md      Save states déterministes (format, CLI, frontend, rewind)
