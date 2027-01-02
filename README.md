@@ -119,7 +119,7 @@ docs/ROADMAP.md          Jalons M0–M7, critères de sortie, risques
 docs/TESTING.md          Stratégie de tests, ROMs libres, harnais Mesen2
 docs/UI.md               Interface graphique option A (bibliothèque SDL3, UI-1)
 docs/RECOMPILATION-OPTIONS.md  Conception : 16:9 actif, mods, variantes, export assembleur
-docs/ALGORITHME-16-9-ACTIF.md  Proposition : 16:9, 21:9 et 32:9 par copies décalées, mesures
+docs/ALGORITHME-16-9-ACTIF.md  Proposition : 16:9 et 21:9 actifs, objets dès le bord large, mesures
 docs/OVERRIDES.md        Framework d'overrides/hooks par profil sur le C généré (M5-C2)
 docs/OUTILS-AUTEUR.md    Symboles WLA-DX, trace PPU par frame, captures/diffs (M5-C1)
 docs/SAVE-STATES.md      Save states déterministes (format, CLI, frontend, rewind)

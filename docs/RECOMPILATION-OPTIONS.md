@@ -44,10 +44,11 @@ redessinées et textes libres sont des candidats pour plus tard.
 
 ## 4. Analyse automatique du 16:9 actif
 
-> **Mise à jour (2027-01-02).** Un prototype a montré une voie plus simple et qui
-> ne modifie pas la partie : [ALGORITHME-16-9-ACTIF.md](ALGORITHME-16-9-ACTIF.md).
-> Si elle est retenue, ses étapes E1 à E6 remplacent R3 à R6, et les règles
-> ci-dessous ne servent plus que de complément pour les jeux sans prise.
+> **Mise à jour (2027-01-02).** Un prototype précise cette voie et l'a validée sur
+> quatre jeux : [ALGORITHME-16-9-ACTIF.md](ALGORITHME-16-9-ACTIF.md). Le décor
+> vient de deux machines jumelles ; pour les objets, les tests de naissance, de
+> survie et de dessin sont élargis ensemble. Si elle est retenue, ses étapes E1 à
+> E6 remplacent R3 à R6.
 
 [RECHERCHE-WIDESCREEN-16-9.md](RECHERCHE-WIDESCREEN-16-9.md) conclut qu'aucune
 méthode universelle fiable n'existe. L'algorithme ne cherche donc pas à deviner :

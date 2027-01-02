@@ -1,8 +1,8 @@
-# Algorithme du 16:9 actif : les copies éclaireuses
+# Algorithme du 16:9 actif : élargir les décisions du jeu
 
-*Proposition, 2027-01-02. Validée par un prototype hors dépôt ; rien n'est
-encore intégré au cœur ni à l'interface. Remplace, si elle est retenue, la
-méthode par règles générées du §4 de
+*Proposition, 2027-01-02. Remplace la version « copies éclaireuses » du même
+jour. Validée par un prototype hors dépôt sur quatre jeux ; rien n'est encore
+intégré au cœur ni à l'interface. Complète le §4 de
 [RECOMPILATION-OPTIONS.md](RECOMPILATION-OPTIONS.md).*
 
 ## 1. Réponses courtes
@@ -10,118 +10,146 @@ méthode par règles générées du §4 de
 | Question | Réponse |
 |---|---|
 | Les réglages BSO suffisent-ils ? | Pour le décor déjà parcouru, presque toujours. Pas pour le décor à venir, ni pour les ennemis et objets |
-| Faut-il redessiner les sprites ? | Non. Le jeu les dessine lui-même, dans une copie dont la caméra est décalée |
-| Faut-il patcher la ROM ? | Non. Il faut un petit profil par jeu (adresses de variables), trouvé automatiquement |
-| 21:9 et 32:9 ? | Même méthode. 21:9 réaliste ; 32:9 possible sur une partie des jeux |
+| Faut-il redessiner les sprites ? | Non. Le jeu les crée et les dessine lui-même, plus loin |
+| Faut-il patcher la ROM ? | Non. Quelques instructions sont ajustées pendant l'exécution, d'après un profil par jeu |
+| La partie reste-t-elle identique ? | **Non.** Les ennemis naissent plus tôt, donc agissent plus tôt. C'est le but : l'écran large devient l'écran du jeu |
+| 21:9 et 32:9 ? | 16:9 et 21:9 testés. 32:9 non testé avec cette méthode |
 
-## 2. Principe
+## 2. Pourquoi abandonner les copies pour les objets
 
-À chaque image, la machine est copiée deux fois en mémoire. Dans chaque copie,
-la caméra du jeu est décalée vers la gauche ou vers la droite, puis le jeu
-tourne deux ou trois images. Il charge alors lui-même le décor et place
-lui-même ses objets. On prend la bande latérale de l'image obtenue, puis on
-jette la copie.
+La première version affichait dans les marges les sprites d'une copie dont la
+caméra était décalée. L'image était plus large, mais les objets naissaient
+toujours au bord des 256 pixels d'origine, puis apparaissaient d'un coup dans la
+marge. Il faut changer la décision de naissance dans la vraie partie.
 
-La partie jouée n'est jamais modifiée : ni sa mémoire, ni ses 256 pixels
-centraux, ni ses sauvegardes. C'est la différence avec un élargissement des
-tests d'apparition, qui réveille les ennemis plus tôt et change la partie.
+Le décor, lui, peut venir d'une autre machine : il ne change pas la partie.
 
-## 3. Analyse, une fois par jeu
+## 3. Objets : trois tests à élargir ensemble
 
-1. **Candidats.** Relever les mots de la WRAM égaux au défilement à une
-   constante près (formats entiers et sous-pixel), ainsi que ceux égaux à la
-   vitesse de défilement.
-2. **Intervention.** Décaler chaque candidat dans une copie et regarder ce qui
-   se passe. Une corrélation ne suffit pas : beaucoup de candidats ne sont que
-   des copies du défilement, sans effet sur le jeu.
-3. **Deux groupes.** Retenir un groupe de variables pour les objets et un autre
-   pour le décor ; ce ne sont pas toujours les mêmes.
-4. **Durée de la copie.** Deux images, ou trois pour les moteurs à 30 images/s.
-5. **Scènes variées.** Tester aussi une caméra immobile : certains jeux changent
-   de comportement quand elle se bloque.
+| Test | Rôle | Si on l'oublie |
+|---|---|---|
+| Naissance | créer l'objet quand il approche de l'écran | rien n'apparaît plus tôt |
+| Survie | supprimer l'objet trop éloigné | il naît et disparaît aussitôt |
+| Dessin | envoyer ses sprites, charger ses graphismes | il existe mais reste invisible ou brouillé |
 
-Le résultat est un profil d'adresses, sans code ni donnée du jeu.
+Trois formes de naissance ont été rencontrées :
 
-## 4. Composition d'une image
+1. **Par colonne.** Le niveau est découpé en colonnes de 16 ou 32 pixels ; le jeu
+   lit la colonne située juste après le bord. On ajoute la marge, arrondie à la
+   colonne supérieure. Les boucles qui parcourent toute la largeur doivent aussi
+   compter plus de colonnes.
+2. **Par fenêtre.** Chaque objet de la liste est comparé aux deux bords.
+3. **Au bord de la caméra.** Le jeu crée l'ennemi à « caméra + constante » : c'est
+   la constante qu'il faut repousser.
 
-- **Continuité.** Le défilement de la copie est forcé, ligne par ligne, à celui
-  de l'original plus le décalage. La jointure est exacte, parallaxe et HDMA
-  compris.
-- **Mémoire de marge.** Un jeu charge souvent une seule colonne par image. Les
-  colonnes obtenues par les copies sont conservées ; une copie plus longue avance
-  de 8 pixels par image, de temps en temps, pour remplir la réserve.
-- **Affichage fixe.** Un sprite resté à la même place dans la copie, ou un plan
-  qui ne suit pas la caméra, n'est pas répété dans la marge.
-- **Bord de niveau.** Quand la caméra est proche de 0, la marge gauche n'a rien à
-  montrer. La vue se décentre : la largeur manquante passe à droite.
-- **Confiance.** Chaque colonne annoncée dans la marge est comparée au vrai décor
-  quand la caméra y arrive. Par plan et par côté, on garde la meilleure source :
-  copie, BSO, ou rien.
-- **Garde-fou.** Une copie peut se bloquer ; le nombre d'instructions est borné
-  et la marge revient alors au BSO ou au 4:3.
+La survie et le dessin suivent presque toujours le même motif : « position −
+caméra + marge, comparée à une étendue ». On ajoute L à la marge et 2 L à
+l'étendue, L étant la largeur ajoutée de chaque côté. La référence peut être le
+bord gauche ou le centre de la caméra.
 
-## 5. Mesures du prototype
+Les ajustements doivent être actifs **avant le chargement du niveau**. Activés en
+cours de route, ils sautent les colonnes déjà dépassées.
 
-Quarante jeux commerciaux locaux, commandes automatiques. Vingt-six ont donné
-une scène mesurable ; les autres étaient surtout dans un menu, un titre ou une
-carte. Mesures sur 6 secondes en 21:9 (96 pixels par côté), une scène par jeu.
+## 4. Décor : deux machines jumelles
 
-| Mesure | BSO seul | Copies |
+Deux machines jouent la même partie que l'originale, avec les mêmes entrées et
+les mêmes ajustements d'objets. Seul leur chargeur de décor lit une caméra
+décalée, à gauche pour l'une, à droite pour l'autre. Leur mémoire vidéo fournit
+les tuiles des marges ; l'image est rendue en une fois par la vraie machine.
+
+- **Position précédente.** Beaucoup de chargeurs comparent la caméra à sa
+  position de l'image d'avant. Il faut décaler les deux lectures, sinon des
+  colonnes manquent.
+- **Tous les plans.** Un même code sert souvent à deux plans, avec une base
+  différente : chaque plan doit être décalé.
+- **Montée progressive.** Le décalage augmente au plus d'une colonne par image,
+  et seulement quand le chargeur du jeu tourne.
+- **Bord de niveau.** À gauche du niveau, la vue se décentre et la largeur
+  manquante passe à droite.
+- **Dérive.** Si la caméra d'une jumelle s'écarte de l'originale, une remplaçante
+  repart de l'état réel, monte hors écran, puis prend sa place.
+
+## 5. Trouver les décisions
+
+1. **Naissances tardives.** Relever les sprites qui apparaissent pour la première
+   fois à l'ancien bord.
+2. **Branchements.** Garder ceux qui sont pris juste avant ces naissances et
+   rarement ailleurs.
+3. **Création.** Pour une table d'objets connue, noter l'instruction qui active
+   chaque case et le chemin qui y mène. C'est l'indice le plus direct.
+4. **Dessin.** Suivre le transfert vers la mémoire des sprites jusqu'aux
+   instructions qui écrivent les positions.
+5. **Motifs.** Chercher autour de la caméra les tests de distance du §3.
+
+Ces outils désignent le bon endroit. **Le choix final a demandé une lecture du
+code**, pour chaque jeu. L'automatiser est l'étape suivante : les mêmes motifs
+reviennent, mais quatre jeux ne suffisent pas à garantir la règle.
+
+## 6. Contrôles
+
+La recherche aveugle a produit plusieurs faux succès. Un réglage n'est retenu que
+s'il passe aussi ces contrôles :
+
+- le héros suit la même trajectoire au début de la partie ;
+- aucun sprite ne reste collé à l'ancien bord pendant le défilement ;
+- les images sont regardées, pas seulement mesurées.
+
+## 7. Mesures du prototype
+
+Quatre jeux commerciaux locaux, un niveau chacun, commandes automatiques, 15 à
+25 secondes depuis le début du niveau. « Ancien bord » compte les objets qui
+apparaissent encore à la limite des 256 pixels.
+
+| Jeu, en 21:9 | Original : bord large / marge / ancien bord | Ajusté : bord large / marge / ancien bord |
 |---|---:|---:|
-| Tuiles justes, côté du décor à venir (25 scènes) | 79 % | 90 % |
-| Scènes à 95 % ou plus, même côté | 10 | 15 |
-| Tuiles justes, côté déjà parcouru (23 scènes) | 97 % | 97 % |
+| A (colonnes de 32 px) | 1 / 10 / 3 (autre extrait) | 20 / 2 / 0 |
+| B (colonnes de 32 px) | 0 / 0 / 2 | 3 / 0 / 0 |
+| C (fenêtre) | 0 / 1 / 7 | 10 / 0 / 3 |
+| D (colonnes de 32 px et bord de caméra) | 0 / 1 / 5 | 2 / 1 / 2 |
 
-Sprites retrouvés à la bonne place dans la zone commune aux deux images, sur 25
-scènes contenant des sprites :
+Pour C, les trois cas restants semblent être des projectiles du joueur. Pour D,
+les deux restants sont sous l'image, donc invisibles. Les mêmes jeux ont été
+essayés en 16:9. Le retour vers la gauche a été essayé sur A, B et D.
 
-| Sprites retrouvés | Scènes |
-|---|---:|
-| 90 % ou plus | 10 |
-| 50 à 89 % | 6 |
-| 3 à 49 % | 3 |
-| presque aucun | 6 |
+**Réserves.** Peu d'objets par extrait, un seul niveau, aucune partie jouée par
+une personne. Après un ajustement, la partie diverge : les deux colonnes ne
+comptent pas exactement les mêmes objets.
 
-La recherche des variables prend de quelques secondes à une minute par jeu.
+## 8. Coût
 
-**Réserves.** Une seule scène par jeu. Le choix de la source par plan utilise la
-suite de la séquence, et il est évalué sur cette même séquence : les chiffres
-sont un peu favorables. Les tuiles sont comparées par leur numéro, pas par leur
-dessin : des motifs parasites restent visibles sur une scène pourtant bien
-notée. L'inspection visuelle reste nécessaire.
+Une jumelle coûte environ 3 ms par image avec l'interpréteur, sur la machine de
+développement. Les deux peuvent tourner en parallèle. Les copies de sprites,
+11 à 15 ms par côté dans le prototype, ne servent plus dans trois des quatre
+jeux, et presque plus dans le quatrième.
 
-## 6. Coût
+## 9. Limites
 
-Un fil de calcul par côté, en plus du jeu. Mesures sur la machine de
-développement, interpréteur, hors charge : environ 4 ms par image, 3 ms sans
-rendu. Une copie de deux ou trois images demande donc 7 à 10 ms, pour 16,7 ms
-disponibles. Le chargement d'un save state complet, 5 à 7 ms, doit être remplacé
-par une copie mémoire directe sans les tampons d'image. Le code recompilé
-réduira encore ce coût.
+- **Ralentissements** : plus d'objets vivants demandent plus de calcul au jeu. À
+  compenser par le processeur accéléré, déjà prévu comme option.
+- **Nombre de cases** : la table d'objets et les 128 sprites restent ceux
+  d'origine.
+- **Coordonnées d'écran** : si l'ennemi est placé par rapport à l'écran, il naît
+  plus tôt mais à l'ancien bord. Il faut aussi repousser sa position.
+- **Chargeurs de lignes** : en défilement vertical, certains jeux ne remplissent
+  que l'ancienne largeur. Non résolu.
+- **Salles d'un écran et mode 7** : rien à gagner, ou extension PPU existante.
+- **Bord droit du niveau** : à traiter.
+- **Jeux sans profil** : décor large par le BSO, objets d'origine.
 
-## 7. Limites
+Les profils de jeux commerciaux contiennent des adresses propres à ces jeux : ils
+restent hors du dépôt. L'analyse doit donc les produire sur la machine de
+l'utilisateur.
 
-- **Jeux sans prise** : objets en coordonnées d'écran (jeux de tir) ou variables
-  non trouvées. Repli : décor large seul, sprites d'origine.
-- **Ennemis en attente** : dans la marge, un ennemi que l'original n'a pas encore
-  réveillé reste à sa position de départ, puis s'anime en arrivant à l'écran.
-- **32:9** : 220 pixels par côté. Certains jeux dupliquent le héros ou ne
-  chargent pas assez loin. À réserver aux jeux vérifiés.
-- **Mode 7** : garder l'extension PPU existante.
-- **Salles d'un écran** : rien à montrer, l'image reste en 4:3.
-- **Bord droit du niveau**, plans fixes au contenu jamais affiché, décor animé :
-  à traiter.
-
-## 8. Étapes proposées
+## 10. Étapes proposées
 
 | Étape | Contenu | Terminé quand |
 |---|---|---|
-| E1 | Copie rapide de la machine, rendu par côté en parallèle | partie identique bit à bit avec et sans copies ; 60 images/s tenues |
-| E2 | Profil, composition, mémoire de marge, garde-fou | ROM synthétique : marges identiques à un rendu large de référence |
-| E3 | Analyse automatique et rapport par scène | trois jeux locaux validés en 16:9 puis 21:9 |
-| E4 | Confiance en jeu, vue décentrée, replis | aucun motif parasite visible sur ces trois jeux |
-| E5 | Interface : « 16:9 actif », largeur, résultat attendu pour ce jeu | choix possible avant de recompiler et en jouant |
+| E1 | Ajustement d'instructions par profil, désactivé par défaut | sans profil, image et mémoire identiques bit à bit |
+| E2 | Jumelles en parallèle, montée, vue décentrée | ROM synthétique : marges identiques à un rendu large de référence |
+| E3 | Reconnaissance automatique des motifs du §3 et du chargeur | les quatre profils écrits à la main sont retrouvés |
+| E4 | Contrôles du §6 et replis | aucun sprite fantôme ni colonne manquante sur ces jeux |
+| E5 | Interface : « 16:9 actif », largeur, résultat attendu | choix possible avant de recompiler |
 | E6 | Campagne locale, puis 32:9 | taux de réussite publié sans donnée de jeu |
 
-La méthode agit au niveau de la machine : elle vaut pour l'interpréteur comme
-pour le code recompilé.
+L'ajustement agit sur l'exécution d'une instruction : il faudra le même effet
+dans le code recompilé, vérifié par comparaison avec l'interpréteur.
